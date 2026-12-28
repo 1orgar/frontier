@@ -1,0 +1,1547 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#070708" />
+  <meta name="color-scheme" content="dark" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="FRONTIER" />
+  <meta name="format-detection" content="telephone=no" />
+  <title>FRONTIER · L3/L4 Perimeter Defense &amp; Session Integrity Console</title>
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <link rel="icon" href="/favicon.ico?v=1.1.2" sizes="16x16 32x32 64x64" />
+  <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png?v=1.1.2" />
+  <link rel="icon" type="image/png" sizes="64x64" href="/favicon-64.png?v=1.1.2" />
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=1.1.2" />
+  <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png?v=1.1.2" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <!-- Operator Authentication Overlay -->
+  <div id="login-screen" class="login-overlay">
+    <div class="login-card">
+      <button type="button" class="btn-ghost lang-toggle-btn login-lang-corner" data-lang-toggle title="Switch language (EN / RU)">EN</button>
+      <div class="brand-row">
+        <svg class="brand-emblem" viewBox="0 0 48 48" aria-hidden="true">
+          <defs>
+            <linearGradient id="gGoldLogin" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stop-color="#f0d9ab"/>
+              <stop offset="48%" stop-color="#c8a468"/>
+              <stop offset="100%" stop-color="#8b6b3b"/>
+            </linearGradient>
+            <radialGradient id="gDialLogin" cx="35%" cy="28%" r="72%">
+              <stop offset="0%" stop-color="#23232b"/>
+              <stop offset="70%" stop-color="#0b0b0e"/>
+              <stop offset="100%" stop-color="#050507"/>
+            </radialGradient>
+          </defs>
+          <circle cx="24" cy="24" r="22" fill="url(#gDialLogin)" stroke="url(#gGoldLogin)" stroke-width="1.6"/>
+          <circle cx="24" cy="24" r="18.2" fill="none" stroke="#c8a468" stroke-opacity="0.26" stroke-width="0.85" stroke-dasharray="2 3"/>
+          <rect x="15" y="13.5" width="19" height="3.2" rx="1" fill="url(#gGoldLogin)"/>
+          <rect x="17.5" y="19.8" width="13.5" height="3.2" rx="1" fill="#e5ca97"/>
+          <rect x="15" y="26.1" width="8.5" height="3.2" rx="1" fill="url(#gGoldLogin)"/>
+          <rect x="15" y="32.4" width="4.5" height="3.2" rx="1" fill="#c9c9d0" fill-opacity="0.86"/>
+          <circle cx="32.5" cy="27.7" r="1.75" fill="#e5ca97"/>
+        </svg>
+        <div>
+          <div class="engraved-kicker" data-i18n="login.kicker">L3/L4 Perimeter Defense &amp; Middlebox Resilience</div>
+          <h1>FRONTIER</h1>
+          <p class="subtitle" data-i18n="login.subtitle">Perimeter Shield · Traffic Shaping · Session Integrity</p>
+        </div>
+      </div>
+
+      <div id="login-error" class="alert-error hidden"></div>
+
+      <div id="oidc-login-box" class="oidc-box hidden">
+        <a id="btn-oidc-login" href="/api/auth/oidc/login" class="btn-oidc full-width">
+          <span class="btn-oidc-main">
+            <svg class="oidc-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+              <circle cx="10" cy="10" r="8" stroke="currentColor" stroke-width="1.5"/>
+              <path d="M10 5.5L13.8 10L10 14.5L6.2 10L10 5.5Z" stroke="currentColor" stroke-width="1.4"/>
+            </svg>
+            <span id="oidc-btn-label" data-i18n="login.oidc">Sign in with OIDC</span>
+          </span>
+        </a>
+        <div id="oidc-divider" class="login-divider"><span data-i18n="login.divider">or local access key</span></div>
+      </div>
+
+      <form id="login-form" autocomplete="on">
+        <label for="login-user" data-i18n="login.user">Operator</label>
+        <input id="login-user" name="username" type="text" required autocomplete="username" placeholder="admin" />
+
+        <label for="login-pass" data-i18n="login.pass">Access Key</label>
+        <input id="login-pass" name="password" type="password" required autocomplete="current-password" placeholder="••••••••••••" />
+
+        <button type="submit" id="login-submit" class="btn-primary full-width mt-18" data-i18n="login.submit">Unlock Console (HS256 JWT)</button>
+      </form>
+      <div class="login-footer">PBKDF2-HMAC-SHA256 · RFC 7519 · Zero-Alloc Kernel Plane</div>
+    </div>
+  </div>
+
+  <!-- Main Console Shell -->
+  <div id="app-shell" class="app-shell hidden">
+    <header class="topbar">
+      <div class="topbar-left">
+        <svg class="brand-emblem small" viewBox="0 0 48 48" aria-hidden="true">
+          <defs>
+            <linearGradient id="gGoldHdr" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stop-color="#f0d9ab"/>
+              <stop offset="48%" stop-color="#c8a468"/>
+              <stop offset="100%" stop-color="#8b6b3b"/>
+            </linearGradient>
+            <radialGradient id="gDialHdr" cx="35%" cy="28%" r="72%">
+              <stop offset="0%" stop-color="#23232b"/>
+              <stop offset="70%" stop-color="#0b0b0e"/>
+              <stop offset="100%" stop-color="#050507"/>
+            </radialGradient>
+          </defs>
+          <circle cx="24" cy="24" r="22" fill="url(#gDialHdr)" stroke="url(#gGoldHdr)" stroke-width="1.6"/>
+          <circle cx="24" cy="24" r="18.2" fill="none" stroke="#c8a468" stroke-opacity="0.26" stroke-width="0.85" stroke-dasharray="2 3"/>
+          <rect x="15" y="13.5" width="19" height="3.2" rx="1" fill="url(#gGoldHdr)"/>
+          <rect x="17.5" y="19.8" width="13.5" height="3.2" rx="1" fill="#e5ca97"/>
+          <rect x="15" y="26.1" width="8.5" height="3.2" rx="1" fill="url(#gGoldHdr)"/>
+          <rect x="15" y="32.4" width="4.5" height="3.2" rx="1" fill="#c9c9d0" fill-opacity="0.86"/>
+          <circle cx="32.5" cy="27.7" r="1.75" fill="#e5ca97"/>
+        </svg>
+        <div>
+          <div class="topbar-title">
+            FRONTIER
+            <span class="badge-ver" id="hdr-version">v1.1.2</span>
+          </div>
+          <div class="topbar-sub" id="hdr-conn-status" data-i18n="hdr.sync">Synchronizing with kernel plane...</div>
+        </div>
+      </div>
+
+      <nav class="tabs-nav" aria-label="Console sections">
+        <button class="tab-btn active" data-tab="overview"><span data-i18n="nav.overview">Overview</span></button>
+        <button class="tab-btn" data-tab="xray"><span data-i18n="nav.xray">Packet X-Ray</span> <span id="xray-count-badge" class="pill-count">0</span></button>
+        <button id="nav-tab-analytics" class="tab-btn hidden" data-tab="analytics"><span data-i18n="nav.analytics">Analytics</span> <span id="patterns-count-badge" class="pill-count">CH</span></button>
+        <button class="tab-btn" data-tab="shield"><span data-i18n="nav.shield">Shield</span> <span id="bans-count-badge" class="pill-count danger">0</span></button>
+        <button class="tab-btn" data-tab="params"><span data-i18n="nav.params">Tuning</span></button>
+        <button class="tab-btn" data-tab="logs"><span data-i18n="nav.logs">Event Log</span> <span id="logs-count-badge" class="pill-count">0</span></button>
+      </nav>
+
+      <div class="topbar-right">
+        <button type="button" class="btn-ghost lang-toggle-btn" data-lang-toggle title="Switch language (EN / RU)">EN</button>
+        <button id="btn-export-yaml" class="btn-ghost gold-outline" data-i18n-title="hdr.yaml_title" title="Generate ready-to-save frontier.yaml">YAML</button>
+        <button id="btn-pause" class="btn-ghost live-toggle-btn" data-i18n-title="hdr.pause_title" title="Pause / resume live telemetry polling"><span class="live-dot" id="live-dot"></span><span id="live-lbl">Live 2s</span></button>
+        <div class="jwt-pill" data-i18n-title="hdr.jwt_title" title="Remaining JWT session lifetime">
+          <span class="dot-online"></span>
+          <span id="jwt-user">admin</span>
+          <span id="jwt-auth-tag" class="jwt-sso-tag hidden">SSO</span>
+          <span class="muted" id="jwt-ttl">12h</span>
+        </div>
+        <button id="btn-logout" class="btn-ghost danger-hover" data-i18n="hdr.logout">Sign Out</button>
+      </div>
+    </header>
+
+    <div id="upstream-banner" class="banner-warn hidden"></div>
+    <div id="toast" class="toast hidden"></div>
+
+    <!-- OLED Signal-Path Strip -->
+    <section id="signal-strip" class="signal-strip" aria-label="Signal protection pipeline">
+      <div class="sig-stage">
+        <span class="sig-num">Stage I · Raw Shield</span>
+        <span class="sig-name">SYN &amp; IP Ban Filter</span>
+        <span class="sig-meta" id="sig-st1">prerouting_raw · 0 drops</span>
+      </div>
+      <div class="sig-stage">
+        <span class="sig-num">Stage II · Clamp</span>
+        <span class="sig-name">SYN+ACK TCP Window</span>
+        <span class="sig-meta" id="sig-st2">14..42 B unscaled</span>
+      </div>
+      <div class="sig-stage">
+        <span class="sig-num">Stage III · JA4 &amp; SNI</span>
+        <span class="sig-name">2-Stage SNI + Anti-Prober</span>
+        <span class="sig-meta" id="sig-st3">0 splits · 0 cloaked</span>
+      </div>
+      <div class="sig-stage">
+        <span class="sig-num">Stage IV · Ghost R-2R</span>
+        <span class="sig-name">TTL+PAWS Decoy &amp; Pacer</span>
+        <span class="sig-meta" id="sig-st4">0 SH · 0 decoys</span>
+      </div>
+      <div class="sig-stage">
+        <span class="sig-num">Stage V · H2/WS &amp; H3</span>
+        <span class="sig-name">64 KiB WS + QUIC Shield</span>
+        <span class="sig-meta" id="sig-st5">0 KiB · 0 QUIC</span>
+      </div>
+      <div class="sig-stage">
+        <span class="sig-num">Stage VI · Guard</span>
+        <span class="sig-name">Lifetime RST &amp; FIN Filter</span>
+        <span class="sig-meta" id="sig-st6">0 active · 0 dropped</span>
+      </div>
+    </section>
+
+    <!-- Tab 1: Overview & Oscilloscope -->
+    <main id="tab-overview" class="tab-panel active">
+      <div class="section-bar">
+        <div>
+          <span class="section-kicker">01 · Core Telemetry</span>
+          <h2 class="section-title" data-i18n="ov.s1_title">Node Health &amp; Perimeter KPIs</h2>
+        </div>
+      </div>
+
+      <section class="kpi-grid">
+        <div class="kpi-card">
+          <div class="kpi-label" data-i18n="ov.kpi_status">Node State / Uptime</div>
+          <div class="kpi-value" id="kpi-status">—</div>
+          <div class="kpi-sub" id="kpi-uptime" data-i18n="ov.kpi_uptime_init">nftables: checking...</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label" data-i18n="ov.kpi_threat">Interference Index</div>
+          <div class="kpi-value" id="kpi-threat">0 — Nominal</div>
+          <div class="kpi-sub" id="kpi-subnets">Subnets /24: 0</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label" data-i18n="ov.kpi_delivery">Session Integrity Rate</div>
+          <div class="kpi-value accent-gold" id="kpi-success-rate">100.0%</div>
+          <div class="kpi-sub" id="kpi-desync-totals">0 / 0 completed</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label" data-i18n="ov.kpi_fastpath">Fast-Path &amp; Flows</div>
+          <div class="kpi-value accent-silver" id="kpi-fastpath">0</div>
+          <div class="kpi-sub" id="kpi-active-flows">Active: 0 · RST-guard: 0</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label" data-i18n="ov.kpi_shield">Kernel Shield (Ban + SYN)</div>
+          <div class="kpi-value accent-amber" id="kpi-syn-drops">0</div>
+          <div class="kpi-sub" id="kpi-syn-rate">Bans: 0 · 0.0 drops/s</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label" data-i18n="ov.kpi_raw">SOCK_RAW Emissions</div>
+          <div class="kpi-value" id="kpi-raw-ok">0</div>
+          <div class="kpi-sub" id="kpi-raw-err">SH: 0 · Errors: 0</div>
+        </div>
+      </section>
+
+      <div class="section-bar">
+        <div>
+          <span class="section-kicker">02 · Real-Time Oscilloscope</span>
+          <h2 class="section-title" data-i18n="ov.s2_title">Real-Time Packet &amp; Shaping Oscilloscope</h2>
+        </div>
+        <div class="range-group">
+          <button class="range-btn active" data-points="90" data-i18n="ov.r3m">3 min</button>
+          <button class="range-btn" data-points="450" data-i18n="ov.r15m">15 min</button>
+          <button class="range-btn" data-points="1800" data-i18n="ov.r1h">1 hour</button>
+        </div>
+      </div>
+
+      <section class="charts-grid">
+        <div class="panel-card">
+          <div class="card-header">
+            <h3 data-i18n="ov.ch_pkt_title">NFQUEUE Packet Pipeline (pkt/s)</h3>
+            <div class="legend-inline" id="legend-packets" role="group" aria-label="NFQUEUE series filter">
+              <button type="button" class="legend-btn" data-chart="packets" data-series="inbound_pps" data-i18n-title="ov.leg_tip" title="Click — solo series · Cmd/Ctrl+Click — multi-select"><i class="swatch sw-silver"></i><span data-i18n="ov.leg_in">Inbound</span></button>
+              <button type="button" class="legend-btn" data-chart="packets" data-series="altered_pps" data-i18n-title="ov.leg_tip" title="Click — solo series · Cmd/Ctrl+Click — multi-select"><i class="swatch sw-gold"></i><span data-i18n="ov.leg_alt">Shaped (Win/Slice)</span></button>
+              <button type="button" class="legend-btn" data-chart="packets" data-series="bypass_pps" data-i18n-title="ov.leg_tip" title="Click — solo series · Cmd/Ctrl+Click — multi-select"><i class="swatch sw-green"></i><span>Fast-Path</span></button>
+            </div>
+          </div>
+          <div class="canvas-wrap">
+            <canvas id="chart-packets"></canvas>
+            <div id="tip-packets" class="chart-tooltip hidden"></div>
+          </div>
+        </div>
+
+        <div class="panel-card">
+          <div class="card-header">
+            <h3 data-i18n="ov.ch_syn_title">Shaped Handshakes (/min) &amp; Kernel SYN + Ban Drops (/s)</h3>
+            <div class="legend-inline" id="legend-syn" role="group" aria-label="Shaping &amp; Shield series filter">
+              <button type="button" class="legend-btn" data-chart="syn" data-series="desync_pm" data-i18n-title="ov.leg_tip" title="Click — solo series · Cmd/Ctrl+Click — multi-select"><i class="swatch sw-gold"></i><span data-i18n="ov.leg_sh_pm">Shaped / min</span></button>
+              <button type="button" class="legend-btn" data-chart="syn" data-series="syn_drops_pps" data-i18n-title="ov.leg_tip" title="Click — solo series · Cmd/Ctrl+Click — multi-select"><i class="swatch sw-amber"></i><span data-i18n="ov.leg_syn_s">SYN drops / s</span></button>
+              <button type="button" class="legend-btn" data-chart="syn" data-series="ban_drops_pps" data-i18n-title="ov.leg_tip" title="Click — solo series · Cmd/Ctrl+Click — multi-select"><i class="swatch sw-crimson"></i><span data-i18n="ov.leg_ban_s">Ban drops / s</span></button>
+            </div>
+          </div>
+          <div class="canvas-wrap">
+            <canvas id="chart-syn"></canvas>
+            <div id="tip-syn" class="chart-tooltip hidden"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TLS SNI Routing Matrix -->
+      <div class="section-bar">
+        <div>
+          <span class="section-kicker">03 · SNI Routing Matrix</span>
+          <h2 class="section-title" data-i18n="ov.s3_title">TLS SNI Domain Routing Matrix</h2>
+        </div>
+        <span class="muted" data-i18n="ov.s3_sub">Handshake distribution, HTTP/2 (ALPN h2) adoption &amp; unauthorized scanner SNIs</span>
+      </div>
+      <section class="panel-card">
+        <div class="table-scroll mid-scroll">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th data-i18n="ov.th_sni">SNI Domain</th>
+                <th data-i18n="ov.th_mode">Pipeline Policy</th>
+                <th data-i18n="ov.th_hs">Handshakes</th>
+                <th>HTTP/2 (ALPN h2)</th>
+                <th data-i18n="ov.th_last">Last Seen</th>
+              </tr>
+            </thead>
+            <tbody id="sni-domains-tbody">
+              <tr><td colspan="5" class="empty-cell" data-i18n="ov.sni_empty">Waiting for TLS handshakes...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <div class="section-bar">
+        <div>
+          <span class="section-kicker">04 · Adaptive Traffic Shaping &amp; Heuristics</span>
+          <h2 class="section-title" data-i18n="ov.s4_title">12-Profile L3/L4 Shaping &amp; Transport Anomaly Detectors</h2>
+        </div>
+        <span class="muted" id="lbl-active-mode">Mode: polymorphic</span>
+      </div>
+      <section class="split-grid">
+        <div class="panel-card">
+          <div class="card-header">
+            <h3 data-i18n="ov.strat_matrix">L3/L4 Shaping Profile Matrix</h3>
+            <span class="muted" data-i18n="ov.ucb1_dist">UCB1 + Causal DAG</span>
+          </div>
+          <div id="strategies-bars" class="strategy-list"></div>
+        </div>
+
+        <div class="panel-card">
+          <div class="card-header">
+            <h3 data-i18n="ov.anom_title">Transport Interference &amp; Spoofing Detectors</h3>
+            <span class="muted" data-i18n="ov.anom_sub">Proactive H1–H18 Heuristics</span>
+          </div>
+          <div id="anomalies-grid" class="anomalies-grid"></div>
+        </div>
+      </section>
+
+      <div class="section-bar">
+        <div>
+          <span class="section-kicker">05 · Adaptive Subnet Bandit</span>
+          <h2 class="section-title" data-i18n="ov.s5_title">Client Subnets /24 &amp; /48 (UCB1 Bandit)</h2>
+        </div>
+        <div class="btn-row">
+          <span class="muted" data-i18n="ov.s5_hint">Click a subnet row to inspect individual client IPs, GeoIP &amp; carrier ASN</span>
+          <button type="button" class="btn-ghost" data-toggle-all-ips data-i18n="common.expand_ips">Expand All IPs</button>
+        </div>
+      </div>
+      <section class="panel-card">
+        <div class="table-scroll">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th data-i18n="ov.th_subnet">Subnet</th>
+                <th data-i18n="ov.th_pref_strat">Preferred Profile</th>
+                <th>RTT</th>
+                <th data-i18n="ov.th_ok">OK</th>
+                <th data-i18n="ov.th_fail">Fails</th>
+                <th data-i18n="ov.th_wr">Win-Rate</th>
+                <th data-i18n="ov.th_score">Anomaly Score</th>
+                <th data-i18n="common.action">Action</th>
+              </tr>
+            </thead>
+            <tbody id="subnets-tbody">
+              <tr><td colspan="8" class="empty-cell" data-i18n="ov.sub_empty">No client subnets recorded yet</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+
+    <!-- Tab 1.5: PACKET X-RAY -->
+    <main id="tab-xray" class="tab-panel">
+      <div class="section-bar">
+        <div>
+          <span class="section-kicker">01 · Signal Anatomy Metrics</span>
+          <h2 class="section-title" data-i18n="xr.s1_title">Control Decoys, JA4 Probe Cloaking &amp; QUIC / HTTP/3 Counters</h2>
+        </div>
+      </div>
+
+      <section class="kpi-grid">
+        <div class="kpi-card">
+          <div class="kpi-label">TTL+PAWS &amp; QUIC Decoys</div>
+          <div class="kpi-value accent-gold" id="xr-decoys">0</div>
+          <div class="kpi-sub" data-i18n="xr.sub_decoys">Bounded-TTL control segments</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">JA4 Stealth Cloaked</div>
+          <div class="kpi-value accent-green" id="xr-cloaked">0</div>
+          <div class="kpi-sub" data-i18n="xr.sub_cloaked">Probes routed to cover backend</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label" data-i18n="xr.lbl_paced">Micro-Paced Slices</div>
+          <div class="kpi-value accent-silver" id="xr-paced">0</div>
+          <div class="kpi-sub" data-i18n="xr.sub_paced">0.8..2.2 ms timing wheel</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">QUIC / HTTP/3 (:443)</div>
+          <div class="kpi-value accent-gold" id="xr-quic">0</div>
+          <div class="kpi-sub" id="xr-quic-mode">Mode: protect</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">TLS ECH (0xfe0d)</div>
+          <div class="kpi-value" id="xr-ech">0</div>
+          <div class="kpi-sub">Encrypted Client Hello</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label" data-i18n="xr.lbl_immune">CGNAT Immunity</div>
+          <div class="kpi-value accent-green" id="xr-immune">0</div>
+          <div class="kpi-sub" data-i18n="xr.sub_immune">Verified mobile carrier NATs</div>
+        </div>
+      </section>
+
+      <div class="section-bar">
+        <div>
+          <span class="section-kicker">02 · Zero-Alloc Packet X-Ray</span>
+          <h2 class="section-title" data-i18n="xr.s2_title">Live Byte-Level Handshake Segmentation Inspector</h2>
+        </div>
+        <div class="btn-row">
+          <span class="muted" data-i18n="xr.s2_hint">TCP/TLS &amp; UDP/QUIC slice map, JA4 fingerprints, TTL calibration &amp; carrier GeoIP</span>
+          <button type="button" class="btn-ghost" data-toggle-all-ips data-i18n="common.expand_ips">Expand All IPs</button>
+        </div>
+      </div>
+      <section class="panel-card">
+        <div id="xray-list" class="xray-list">
+          <div class="empty-cell" data-i18n="xr.empty">Waiting for TCP/TLS or UDP/QUIC handshake capture...</div>
+        </div>
+      </section>
+    </main>
+
+    <!-- Tab 2: SHIELD -->
+    <main id="tab-shield" class="tab-panel">
+      <div class="section-bar">
+        <div>
+          <span class="section-kicker">01 · Kernel Shield Telemetry</span>
+          <h2 class="section-title" data-i18n="sh.s1_title">Pre-Conntrack Kernel Firewall Shield Status</h2>
+        </div>
+      </div>
+
+      <section class="kpi-grid">
+        <div class="kpi-card">
+          <div class="kpi-label" data-i18n="sh.kpi_active">Active Bans</div>
+          <div class="kpi-value accent-red" id="sh-active-bans">0</div>
+          <div class="kpi-sub" id="sh-ban-status" data-i18n="sh.status_on">Shield active</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label" data-i18n="sh.kpi_auto">Scanner Auto-Bans</div>
+          <div class="kpi-value accent-gold" id="sh-auto-total">0</div>
+          <div class="kpi-sub" data-i18n="sh.sub_auto">Since daemon startup</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label" data-i18n="sh.kpi_kernel">Kernel Drops (ban_drops)</div>
+          <div class="kpi-value accent-amber" id="sh-kernel-drops">0</div>
+          <div class="kpi-sub">prerouting_raw (0% CPU)</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label" data-i18n="sh.kpi_nfq">NFQUEUE Drops</div>
+          <div class="kpi-value" id="sh-engine-drops">0</div>
+          <div class="kpi-sub" data-i18n="sh.sub_nfq">In-flight packet drops</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">CGNAT Human Immunity</div>
+          <div class="kpi-value accent-green" id="sh-cgnat-immune">0</div>
+          <div class="kpi-sub" data-i18n="sh.sub_cgnat">Protected from auto-ban</div>
+        </div>
+      </section>
+
+      <div class="section-bar">
+        <div>
+          <span class="section-kicker">02 · Ban Control &amp; Auto-Policy</span>
+          <h2 class="section-title" data-i18n="sh.s2_title">Manual Blocklist &amp; Automated Scanner Policy</h2>
+        </div>
+      </div>
+      <section class="split-grid">
+        <div class="panel-card">
+          <div class="card-header">
+            <div>
+              <h3 data-i18n="sh.man_title">Manual IP / CIDR Block</h3>
+              <span class="muted" data-i18n-html="sh.man_sub">Atomic insertion into kernel <code>@ban_ips</code> and <code>@ban_cidrs</code> sets with disk persistence</span>
+            </div>
+          </div>
+          <form id="manual-ban-form">
+            <label for="ban-target" data-i18n="sh.lbl_target">IP Address or CIDR (batch supported — newline or comma separated)</label>
+            <textarea id="ban-target" rows="3" placeholder="198.51.100.77&#10;203.0.113.0/24"></textarea>
+
+            <div class="two-col">
+              <div>
+                <label for="ban-ttl" data-i18n="sh.lbl_ttl">Ban Duration</label>
+                <select id="ban-ttl">
+                  <option value="3600" data-i18n="sh.ttl_1h">1 hour</option>
+                  <option value="21600" data-i18n="sh.ttl_6h">6 hours</option>
+                  <option value="86400" selected data-i18n="sh.ttl_24h">24 hours</option>
+                  <option value="604800" data-i18n="sh.ttl_7d">7 days</option>
+                  <option value="2592000" data-i18n="sh.ttl_30d">30 days</option>
+                  <option value="0" data-i18n="sh.ttl_perm">Permanent</option>
+                </select>
+              </div>
+              <div>
+                <label for="ban-reason" data-i18n="sh.lbl_reason">Reason / Tag</label>
+                <input type="text" id="ban-reason" data-i18n-placeholder="sh.ph_reason" placeholder="Port scanner / unauthorized probe" />
+              </div>
+            </div>
+
+            <button type="submit" class="btn-primary full-width mt-18" data-i18n="sh.btn_ban">Enforce in Linux Kernel</button>
+            <button type="button" id="btn-load-scanners" class="btn-ghost gold-outline full-width mt-12" data-i18n="sh.btn_scanners">
+              Block Known Internet Scanners (Censys / Shodan / Shadowserver · 23 CIDRs)
+            </button>
+          </form>
+
+          <div class="whitelist-note" data-i18n-html="sh.wl_note">
+            <b>Anti-lockout guard:</b> VPN interfaces <code>wg_*</code> (<code>10.0.0.0/8</code>), Tailscale (<code>100.64.0.0/10</code>), Docker (<code>172.16.0.0/12</code>), LAN, and Loopback ranges are hardware-whitelisted and cannot be banned.
+          </div>
+        </div>
+
+        <div class="panel-card">
+          <div class="card-header">
+            <div>
+              <h3 data-i18n="sh.auto_title">Automated Scanner &amp; Probe Mitigation</h3>
+              <span class="muted" data-i18n="sh.auto_sub">Mitigates Shodan/Censys/ZGrab2, non-TLS payloads on :443, SNI enumeration &amp; SYN bursts</span>
+            </div>
+          </div>
+          <form id="autoban-form">
+            <label class="toggle-row">
+              <input type="checkbox" id="ab-enabled" />
+              <span data-i18n-html="sh.ab_en">Enable kernel ban shield (<code>ban.enabled</code>)</span>
+            </label>
+            <label class="toggle-row">
+              <input type="checkbox" id="ab-auto" />
+              <span data-i18n-html="sh.ab_auto">Automatically ban scanners &amp; malformed probes (<code>auto_ban_enabled</code>)</span>
+            </label>
+            <label class="toggle-row">
+              <input type="checkbox" id="ab-cgnat" />
+              <span data-i18n-html="sh.ab_cgnat">Two-factor CGNAT subscriber immunity (<code>cgnat_immunity_enabled</code>)</span>
+            </label>
+
+            <div class="two-col">
+              <div>
+                <label for="ab-ttl" data-i18n-html="sh.ab_ttl">Auto-ban TTL (<code>1h</code>, <code>24h</code>, <code>7d</code>, <code>permanent</code>)</label>
+                <input type="text" id="ab-ttl" placeholder="24h" />
+              </div>
+              <div>
+                <label for="ab-window" data-i18n-html="sh.ab_win">Strike window (<code>5m</code>, <code>10m</code>, <code>1h</code>)</label>
+                <input type="text" id="ab-window" placeholder="10m" />
+              </div>
+            </div>
+
+            <div class="two-col">
+              <div>
+                <label for="ab-nontls" data-i18n="sh.ab_nontls">Strikes: Non-TLS payload on :443 (0=off)</label>
+                <input type="number" id="ab-nontls" min="0" max="100" />
+              </div>
+              <div>
+                <label for="ab-nosni" data-i18n="sh.ab_nosni">Strikes: Direct IP scan / missing SNI (0=off)</label>
+                <input type="number" id="ab-nosni" min="0" max="100" />
+              </div>
+            </div>
+
+            <div class="two-col">
+              <div>
+                <label for="ab-foreign" data-i18n="sh.ab_foreign">Strikes: Unauthorized / foreign SNI (0=off)</label>
+                <input type="number" id="ab-foreign" min="0" max="100" />
+              </div>
+              <div>
+                <label for="ab-syn" data-i18n="sh.ab_syn">Strikes: Half-open TCP SYN flood (0=off)</label>
+                <input type="number" id="ab-syn" min="0" max="100" />
+              </div>
+            </div>
+
+            <div class="two-col">
+              <div>
+                <label for="ab-rawsyn" data-i18n="sh.ab_rawsyn">Strikes: Raw-SYN masscan/zmap ΔTTL (H13, 0=off)</label>
+                <input type="number" id="ab-rawsyn" min="0" max="100" />
+              </div>
+              <div>
+                <label for="ab-drip" data-i18n="sh.ab_drip">Strikes: Incomplete drip TLS ClientHello (H18, 0=off)</label>
+                <input type="number" id="ab-drip" min="0" max="100" />
+              </div>
+            </div>
+
+            <div>
+              <label for="ab-suffixes" data-i18n="sh.ab_suffixes">Allowed Root SNI Domain Suffixes</label>
+              <input type="text" id="ab-suffixes" placeholder="example.com" />
+            </div>
+
+            <div class="whitelist-note" data-i18n-html="sh.sni_jump">
+              Protected (<code>sni_domains</code>) and Fast-Path (<code>bypass_sni_domains</code>) routing is configured under <button type="button" class="inline-link-btn" data-jump-tab="params">Tuning → TLS SNI</button>.
+            </div>
+
+            <button type="submit" class="btn-primary full-width mt-18" data-i18n="sh.btn_save_ab">Save Auto-Ban Policy</button>
+          </form>
+        </div>
+      </section>
+
+      <!-- Scanner Radar -->
+      <div class="section-bar">
+        <div>
+          <span class="section-kicker">03 · Scanner Radar</span>
+          <h2 class="section-title" data-i18n="sh.s3_title">Scanner &amp; Unauthorized Probe Radar</h2>
+        </div>
+        <span class="muted" data-i18n="sh.s3_sub">Suspect hosts observed sending non-TLS payloads, missing SNI, or unauthorized domains</span>
+      </div>
+      <section class="panel-card">
+        <div class="table-scroll mid-scroll">
+          <table class="data-table mono-table">
+            <thead>
+              <tr>
+                <th data-i18n="sh.th_ip">IP Address</th>
+                <th data-i18n="sh.th_reason">Classification</th>
+                <th data-i18n="sh.th_sample">Payload / SNI Sample</th>
+                <th data-i18n="sh.th_strikes">Strikes</th>
+                <th data-i18n="common.time">Time</th>
+                <th data-i18n="common.status">Status</th>
+                <th data-i18n="common.action">Action</th>
+              </tr>
+            </thead>
+            <tbody id="suspects-tbody">
+              <tr><td colspan="7" class="empty-cell" data-i18n="sh.susp_empty">No suspicious scanner activity observed</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- Active Kernel Ban Sets -->
+      <div class="section-bar">
+        <div>
+          <span class="section-kicker">04 · Kernel Ban Sets</span>
+          <h2 class="section-title" data-i18n-html="sh.s4_title">Active Kernel Blocklist (<code>@ban_ips</code> / <code>@ban_cidrs</code>)</h2>
+        </div>
+        <div class="log-controls">
+          <input type="search" id="ban-search" data-i18n-placeholder="sh.ph_search" placeholder="Search IP, CIDR, country or reason..." />
+          <button type="button" id="btn-export-bans" class="btn-ghost" data-i18n="common.export_json">Export JSON</button>
+          <button type="button" id="btn-purge-auto" class="btn-danger-outline" data-i18n="sh.btn_purge">Purge Auto-Bans</button>
+        </div>
+      </div>
+      <section class="panel-card">
+        <div class="table-scroll tall-scroll">
+          <table class="data-table mono-table">
+            <thead>
+              <tr>
+                <th data-i18n="sh.th_target">IP / Subnet</th>
+                <th data-i18n="sh.th_source">Source</th>
+                <th data-i18n="sh.th_ban_reason">Reason</th>
+                <th data-i18n="sh.th_rem_ttl">Remaining TTL</th>
+                <th data-i18n="sh.th_dropped">Engine Drops</th>
+                <th data-i18n="sh.th_created">Created</th>
+                <th data-i18n="common.action">Action</th>
+              </tr>
+            </thead>
+            <tbody id="bans-tbody">
+              <tr><td colspan="7" class="empty-cell" data-i18n="sh.bans_empty">No active bans</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+
+    <!-- Tab 3: Runtime Tuning -->
+    <main id="tab-params" class="tab-panel">
+      <div class="section-bar">
+        <div>
+          <span class="section-kicker">01 · Hot-Reload Calibration</span>
+          <h2 class="section-title"><span data-i18n="cfg.s1_title">Live Frontier Pipeline Calibration</span> <span id="ram-patch-badge" class="tag tag-warn hidden" data-i18n-title="cfg.ram_tip" title="Parameters patched in RAM at runtime — export YAML to persist in frontier.yaml">⚡ RAM PATCH ACTIVE</span></h2>
+        </div>
+        <div class="btn-row">
+          <button type="button" id="btn-reload-cfg" class="btn-ghost" data-i18n="cfg.btn_reload">Reload from Node</button>
+          <button type="button" id="btn-reset-stats" class="btn-danger-outline" data-i18n="cfg.btn_reset">Reset Telemetry</button>
+        </div>
+      </div>
+
+      <div class="panel-card">
+        <div class="preset-bar">
+          <span class="engraved-kicker" data-i18n="cfg.presets_lbl">Calibration Presets:</span>
+          <button type="button" class="btn-ghost" data-preset="balanced" data-i18n="cfg.pr_balanced">Balanced Shield (12-Profile UCB1 + DAG)</button>
+          <button type="button" class="btn-ghost" data-preset="ws_heavy">Maximum WS / H2 Shield (128 KiB)</button>
+          <button type="button" class="btn-ghost" data-preset="guillotine">Record Guillotine (TLS 5B + Pace)</button>
+          <button type="button" class="btn-ghost" data-preset="stealth">Multi-Slice Segmentation</button>
+        </div>
+
+        <form id="config-form" class="config-grid">
+          <div class="cfg-section">
+            <h4 data-i18n="cfg.sec_poly">Adaptive Shaping &amp; Heuristics</h4>
+            <label for="cfg-strategy" data-i18n-html="cfg.lbl_strategy">Segmentation Profile (<code>strategy</code>)</label>
+            <select id="cfg-strategy">
+              <option value="polymorphic" data-i18n="cfg.opt_poly">polymorphic (12-Profile UCB1 + Causal DAG)</option>
+              <option value="single-hole" data-i18n="cfg.opt_s1">single-hole (S1 · SNI-Anchored SACK Hole)</option>
+              <option value="disorder-reverse" data-i18n="cfg.opt_s2">disorder-reverse (S2 · Reverse Segment Order)</option>
+              <option value="dual-hole" data-i18n="cfg.opt_s3">dual-hole (S3 · Dual SACK Holes)</option>
+              <option value="multi-slice" data-i18n="cfg.opt_s4">multi-slice (S4 · Multi-Segment Reverse Slice)</option>
+              <option value="record-guillotine" data-i18n="cfg.opt_s5">record-guillotine (S5 · 5B TLS Record Header Cut)</option>
+              <option value="paced-checkerboard" data-i18n="cfg.opt_s6">paced-checkerboard (S6 · Checkerboard + MicroPacer)</option>
+              <option value="paws-teardown" data-i18n="cfg.opt_s7">paws-teardown (S7 · Periodic Full-TTL PAWS Alert)</option>
+              <option value="window-cascade" data-i18n="cfg.opt_s8">window-cascade (S8 · 3-Step Zero-Loss Window Cascade)</option>
+              <option value="decoy-free-microslice" data-i18n="cfg.opt_s9">decoy-free-microslice (S9 · Decoy-Free IX/ECMP Microslice)</option>
+              <option value="ccs-ack-gate" data-i18n="cfg.opt_s10">ccs-ack-gate (S10 · Wide Window + RTT CCS/Cert Gate)</option>
+              <option value="jitter-frame-morph" data-i18n="cfg.opt_s11">jitter-frame-morph (S11 · Prime-Length Jitter Morphing)</option>
+              <option value="inorder-record-step" data-i18n="cfg.opt_s12">inorder-record-step (S12 · 100% Strict In-Order for PEP)</option>
+            </select>
+
+            <label class="mt-12" data-i18n-html="cfg.lbl_pool">Active Profile Pool in <code>polymorphic</code> (<code>enabled_strategies</code>)</label>
+            <div class="strat-pool-grid" id="cfg-enabled-strats">
+              <label class="toggle-row compact"><input type="checkbox" data-enabled-strat="single_hole" checked /><span><code>single_hole</code></span></label>
+              <label class="toggle-row compact"><input type="checkbox" data-enabled-strat="disorder_reverse" checked /><span><code>disorder_reverse</code></span></label>
+              <label class="toggle-row compact"><input type="checkbox" data-enabled-strat="dual_hole" checked /><span><code>dual_hole</code></span></label>
+              <label class="toggle-row compact"><input type="checkbox" data-enabled-strat="multi_slice" checked /><span><code>multi_slice</code></span></label>
+              <label class="toggle-row compact"><input type="checkbox" data-enabled-strat="record_guillotine" checked /><span><code>record_guillotine</code></span></label>
+              <label class="toggle-row compact"><input type="checkbox" data-enabled-strat="paced_checkerboard" checked /><span><code>paced_checkerboard</code></span></label>
+              <label class="toggle-row compact"><input type="checkbox" data-enabled-strat="paws_teardown" checked /><span><code>paws_teardown</code></span></label>
+              <label class="toggle-row compact"><input type="checkbox" data-enabled-strat="window_cascade" checked /><span><code>window_cascade</code></span></label>
+              <label class="toggle-row compact"><input type="checkbox" data-enabled-strat="decoy_free_microslice" checked /><span><code>decoy_free_microslice</code></span></label>
+              <label class="toggle-row compact"><input type="checkbox" data-enabled-strat="ccs_ack_gate" checked /><span><code>ccs_ack_gate</code></span></label>
+              <label class="toggle-row compact"><input type="checkbox" data-enabled-strat="jitter_frame_morph" checked /><span><code>jitter_frame_morph</code></span></label>
+              <label class="toggle-row compact"><input type="checkbox" data-enabled-strat="inorder_record_step" checked /><span><code>inorder_record_step</code></span></label>
+            </div>
+
+            <label class="toggle-row">
+              <input type="checkbox" id="cfg-randomize" />
+              <span data-i18n-html="cfg.chk_rand">Randomize windows &amp; slice boundaries (<code>randomize</code>)</span>
+            </label>
+            <label class="toggle-row">
+              <input type="checkbox" id="cfg-sni-anchor" />
+              <span data-i18n-html="cfg.chk_sni">Anchor SACK split to TLS SNI offset (<code>sni_anchored_hole</code>)</span>
+            </label>
+            <label class="toggle-row">
+              <input type="checkbox" id="cfg-two-stage" />
+              <span data-i18n-html="cfg.chk_2st">Two-stage ClientHello SNI window split (<code>two_stage_split</code>)</span>
+            </label>
+            <label class="toggle-row">
+              <input type="checkbox" id="cfg-desync-sh" />
+              <span data-i18n-html="cfg.chk_sh">Outbound ServerHello segmentation (<code>desync_server_hello</code>)</span>
+            </label>
+            <label class="toggle-row">
+              <input type="checkbox" id="cfg-bandit" />
+              <span data-i18n-html="cfg.chk_bandit">UCB1 learning across /24 &amp; /48 subnets (<code>subnet_bandit</code>)</span>
+            </label>
+            <label class="toggle-row">
+              <input type="checkbox" id="cfg-drop-rst" />
+              <span data-i18n-html="cfg.chk_rst">Drop forged TCP RST via IP TTL delta (<code>drop_spoofed_rst</code> · H2)</span>
+            </label>
+            <label class="toggle-row">
+              <input type="checkbox" id="cfg-drop-fin" />
+              <span data-i18n-html="cfg.chk_fin">Drop forged TCP FIN / TSopt anomalies (<code>drop_spoofed_fin</code> · H6)</span>
+            </label>
+            <label class="toggle-row">
+              <input type="checkbox" id="cfg-anti-prober" />
+              <span data-i18n-html="cfg.chk_cloak">JA4 stealth cloaking against active probers (<code>anti_prober_cloaking</code>)</span>
+            </label>
+            <label class="toggle-row">
+              <input type="checkbox" id="cfg-replay-trap" />
+              <span data-i18n-html="cfg.chk_replay">ClientHello.Random replay-probe trap (<code>detect_replay_probes</code> · H8)</span>
+            </label>
+            <label class="toggle-row">
+              <input type="checkbox" id="cfg-os-mismatch" />
+              <span data-i18n-html="cfg.chk_osm">Passive OS/SYN ≠ TLS JA4 cross-validator (<code>detect_os_mismatch</code> · H9)</span>
+            </label>
+            <label class="toggle-row">
+              <input type="checkbox" id="cfg-stateless-syn" />
+              <span data-i18n-html="cfg.chk_rawsyn">Stateless masscan/zmap ΔTTL detector (<code>detect_stateless_syn_scanner</code> · H13)</span>
+            </label>
+            <label class="toggle-row">
+              <input type="checkbox" id="cfg-ttl-paws" />
+              <span data-i18n-html="cfg.chk_decoy">Auto-calibrated TTL + PAWS control decoy (<code>ttl_paws_decoy</code>)</span>
+            </label>
+            <label class="toggle-row">
+              <input type="checkbox" id="cfg-micro-pace" />
+              <span data-i18n-html="cfg.chk_pace">RTT-adaptive outbound micro-pacing (<code>micro_pacing_enabled</code> · H10)</span>
+            </label>
+
+            <div class="two-col">
+              <div>
+                <label for="cfg-pace-min" data-i18n="cfg.lbl_pmin">Micro-Pace Min (µs)</label>
+                <input type="number" id="cfg-pace-min" min="0" max="25000" />
+              </div>
+              <div>
+                <label for="cfg-pace-max" data-i18n="cfg.lbl_pmax">Micro-Pace Max (µs)</label>
+                <input type="number" id="cfg-pace-max" min="0" max="25000" />
+              </div>
+            </div>
+
+            <label for="cfg-rst-ttl" data-i18n-html="cfg.lbl_rst_ttl">RST/FIN TTL Delta Threshold (<code>rst_ttl_delta_threshold</code>)</label>
+            <input type="number" id="cfg-rst-ttl" min="2" max="64" />
+          </div>
+
+          <div class="cfg-section">
+            <h4 data-i18n="cfg.sec_win">TCP Window &amp; Burst Shaping</h4>
+            <div class="two-col">
+              <div>
+                <label for="cfg-synack-win" data-i18n="cfg.lbl_sawin">SYN+ACK Window (2..65535)</label>
+                <input type="number" id="cfg-synack-win" min="2" max="65535" />
+              </div>
+              <div>
+                <label for="cfg-ack-win" data-i18n="cfg.lbl_ackwin">Clamped ACK Window</label>
+                <input type="number" id="cfg-ack-win" min="1" max="1024" />
+              </div>
+            </div>
+
+            <div class="two-col">
+              <div>
+                <label for="cfg-synack-min">SYN+ACK Min (&gt;= 2)</label>
+                <input type="number" id="cfg-synack-min" min="2" max="65535" />
+              </div>
+              <div>
+                <label for="cfg-synack-max">SYN+ACK Max (&gt;= 2)</label>
+                <input type="number" id="cfg-synack-max" min="2" max="65535" />
+              </div>
+            </div>
+
+            <div class="two-col">
+              <div>
+                <label for="cfg-ack-min">Clamped ACK Min (&gt;= 1)</label>
+                <input type="number" id="cfg-ack-min" min="1" max="1024" />
+              </div>
+              <div>
+                <label for="cfg-ack-max">Clamped ACK Max</label>
+                <input type="number" id="cfg-ack-max" min="1" max="1024" />
+              </div>
+            </div>
+
+            <div class="two-col">
+              <div>
+                <label for="cfg-hole-start" data-i18n="cfg.lbl_hstart">Hole Start (B)</label>
+                <input type="number" id="cfg-hole-start" min="1" max="4000" />
+              </div>
+              <div>
+                <label for="cfg-hole-end" data-i18n="cfg.lbl_hend">Hole End (B)</label>
+                <input type="number" id="cfg-hole-end" min="16" max="4096" />
+              </div>
+            </div>
+
+            <div class="two-col">
+              <div>
+                <label for="cfg-ws-bytes" data-i18n="cfg.lbl_wsb">Outbound Burst Shaping (B, 0=off)</label>
+                <input type="number" id="cfg-ws-bytes" min="0" max="1048576" />
+              </div>
+              <div>
+                <label for="cfg-ws-pkts" data-i18n="cfg.lbl_wsp">Burst Shaping Packet Ceiling</label>
+                <input type="number" id="cfg-ws-pkts" min="0" max="512" />
+              </div>
+            </div>
+          </div>
+
+          <div class="cfg-section">
+            <h4 data-i18n="cfg.sec_sni">TLS SNI Domain Routing</h4>
+            <label for="cfg-sni-domains" data-i18n-html="cfg.lbl_snid">Protected Shaping Domains (<code>sni_domains</code>)</label>
+            <textarea id="cfg-sni-domains" rows="5" placeholder="example.com&#10;ws.example.com&#10;www.example.com"></textarea>
+
+            <label for="cfg-bypass-domains" data-i18n-html="cfg.lbl_bypd">Direct Kernel Fast-Path Domains (<code>bypass_sni_domains</code>)</label>
+            <textarea id="cfg-bypass-domains" rows="4" placeholder="id.example.com&#10;files.example.com&#10;api.example.com"></textarea>
+
+            <div class="whitelist-note" data-i18n-html="cfg.sni_note">
+              Allowed root SNI suffixes (<code>ban.allowed_sni_suffixes</code>) for scanner filtering are configured under <button type="button" class="inline-link-btn" data-jump-tab="shield">Shield</button>.
+            </div>
+
+            <div class="cfg-subdivider"></div>
+            <h4 data-i18n="cfg.sec_for">Forensic Spool &amp; Segment Rotation (seg / dec)</h4>
+            <label class="toggle-row">
+              <input type="checkbox" id="cfg-forensics-enabled" />
+              <span data-i18n-html="cfg.chk_for">Record session forensic passports &amp; reflex decisions (<code>forensics.enabled</code>)</span>
+            </label>
+
+            <div class="two-col">
+              <div>
+                <label for="cfg-forensics-disk" data-i18n="cfg.lbl_fdisk">Disk Spool Quota (MB)</label>
+                <input type="number" id="cfg-forensics-disk" min="4" max="65536" />
+              </div>
+              <div>
+                <label for="cfg-forensics-sample" data-i18n="cfg.lbl_fsamp">OK Sampling (1:N, anomalies = 100%)</label>
+                <input type="number" id="cfg-forensics-sample" min="1" max="10000" />
+              </div>
+            </div>
+
+            <div class="two-col">
+              <div>
+                <label for="cfg-forensics-rotate" data-i18n="cfg.lbl_frot">Segment Seal Interval (s)</label>
+                <input type="number" id="cfg-forensics-rotate" min="10" max="86400" />
+              </div>
+              <div>
+                <label for="cfg-forensics-seg-mb" data-i18n="cfg.lbl_fmb">Max Segment Size (MB)</label>
+                <input type="number" id="cfg-forensics-seg-mb" min="1" max="512" />
+              </div>
+            </div>
+          </div>
+
+          <div class="cfg-section">
+            <h4 data-i18n="cfg.sec_quic">QUIC / HTTP/3 (:443/udp) &amp; Incident Alerts</h4>
+            <label for="cfg-quic-mode" data-i18n-html="cfg.lbl_qmode">UDP :443 / QUIC Mode (<code>quic.mode</code>)</label>
+            <select id="cfg-quic-mode">
+              <option value="protect" data-i18n="cfg.q_prot">protect (Native HTTP/3 + TTL QUIC Decoy + Scanner Filter)</option>
+              <option value="passthrough" data-i18n="cfg.q_pass">passthrough (Direct UDP :443 + Kernel Ban Shield)</option>
+              <option value="fast-fallback-tcp" data-i18n="cfg.q_fb">fast-fallback-tcp (0 ms ICMP Fallback to TCP/H2)</option>
+            </select>
+
+            <label class="toggle-row">
+              <input type="checkbox" id="cfg-quic-decoy" />
+              <span data-i18n-html="cfg.chk_qdec">Bounded-TTL QUIC Long-Header Decoy (<code>quic.decoy_enabled</code>)</span>
+            </label>
+            <label class="toggle-row">
+              <input type="checkbox" id="cfg-quic-breaker" />
+              <span data-i18n-html="cfg.chk_qbrk">Smart 0 ms QUIC→TCP fallback on UDP blackhole (<code>smart_quic_circuit_breaker</code> · H11)</span>
+            </label>
+
+            <div class="cfg-subdivider"></div>
+
+            <label class="toggle-row">
+              <input type="checkbox" id="cfg-alerts-en" />
+              <span data-i18n-html="cfg.chk_alerts">Incident push alerts on interference &amp; auto-bans (<code>alerts.enabled</code>)</span>
+            </label>
+
+            <div class="two-col">
+              <div>
+                <label for="cfg-tg-token">Telegram Bot Token</label>
+                <input type="password" id="cfg-tg-token" placeholder="123456:ABC... (***)" autocomplete="off" />
+              </div>
+              <div>
+                <label for="cfg-tg-chat">Telegram Chat ID</label>
+                <input type="text" id="cfg-tg-chat" placeholder="-1001234567890" />
+              </div>
+            </div>
+
+            <div class="two-col">
+              <div>
+                <label for="cfg-webhook-url">JSON Webhook URL</label>
+                <input type="text" id="cfg-webhook-url" placeholder="https://hooks.example.com/..." />
+              </div>
+              <div>
+                <label for="cfg-alert-cd" data-i18n="cfg.lbl_alcd">Cooldown (s, &gt;= 15)</label>
+                <input type="number" id="cfg-alert-cd" min="15" max="86400" />
+              </div>
+            </div>
+
+            <label class="toggle-row">
+              <input type="checkbox" id="cfg-al-threat" />
+              <span data-i18n="cfg.chk_althr">Alert when Interference Index reaches 2</span>
+            </label>
+            <label class="toggle-row">
+              <input type="checkbox" id="cfg-al-rst" />
+              <span data-i18n="cfg.chk_alrst">Alert on forged TCP RST/FIN injection wave</span>
+            </label>
+            <label class="toggle-row">
+              <input type="checkbox" id="cfg-al-ban" />
+              <span data-i18n="cfg.chk_alban">Alert on scanner auto-ban surge</span>
+            </label>
+
+            <button type="button" id="btn-test-alert" class="btn-ghost gold-outline full-width mt-12" data-i18n="cfg.btn_test_al">Send Test Alert Notification</button>
+          </div>
+
+          <div class="cfg-submit-footer">
+            <div class="muted" data-i18n-html="cfg.footer_note">Hot-reload updates parameters atomically in RAM with zero dropped connections. Export YAML to persist changes to <code>frontier.yaml</code>.</div>
+            <div class="btn-row">
+              <button type="button" id="btn-cfg-export-inline" class="btn-ghost gold-outline" data-i18n="cfg.btn_exp_yaml">Export YAML</button>
+              <button type="submit" class="btn-primary" data-i18n="cfg.btn_apply">Apply Calibration in RAM</button>
+            </div>
+          </div>
+        </form>
+      </div>
+
+      <div id="cfg-sticky-bar" class="cfg-sticky-bar hidden">
+        <div class="cfg-sticky-text">
+          <span class="dot-warn"></span>
+          <span data-i18n="cfg.unsaved">Unsaved calibration changes</span>
+        </div>
+        <div class="btn-row">
+          <button type="button" id="btn-cfg-discard" class="btn-ghost" data-i18n="cfg.btn_discard">Discard</button>
+          <button type="button" id="btn-cfg-save-sticky" class="btn-primary" data-i18n="cfg.btn_apply_short">Apply in RAM</button>
+        </div>
+      </div>
+    </main>
+
+    <!-- Tab Analytics: Query-Driven ClickHouse Explorer & Strategy Playbook -->
+    <main id="tab-analytics" class="tab-panel">
+      <div class="section-bar">
+        <div>
+          <span class="section-kicker">01 · ClickHouse Native TCP (:9000) &amp; HWM Pipeline</span>
+          <h2 class="section-title" data-i18n="an.s1_title">ClickHouse Retrospective Analytics &amp; Query Explorer</h2>
+        </div>
+        <div class="btn-row">
+          <button type="button" id="btn-an-refresh-facets" class="btn-ghost" data-i18n="an.btn_facets" data-i18n-title="an.tip_facets" title="Refresh distinct ASNs, countries, SNIs, and client OS facets from ClickHouse">Refresh Facets</button>
+          <button type="button" id="btn-an-sync-now" class="btn-ghost gold-outline" data-i18n="an.btn_sync" data-i18n-title="an.tip_sync" title="Seal current active.jsonl in Frontier and immediately ingest sealed segments into ClickHouse">Seal &amp; Ingest to CH</button>
+        </div>
+      </div>
+
+      <section class="kpi-grid">
+        <div class="kpi-card">
+          <div class="kpi-label">ClickHouse Native TCP</div>
+          <div class="kpi-value accent-green" id="ankpi-ch-state">ONLINE</div>
+          <div class="kpi-sub" id="ankpi-ch-sub" data-i18n="an.kpi_hwm_sync">HWM synchronized</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label" data-i18n="an.kpi_ingested">Ingested to ClickHouse</div>
+          <div class="kpi-value accent-gold" id="ankpi-ingested">0</div>
+          <div class="kpi-sub" id="ankpi-dec-ingested">Reflex decisions (dec): 0</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label" data-i18n="an.kpi_lag">Segment Queue (Lag)</div>
+          <div class="kpi-value" id="ankpi-lag">0 B</div>
+          <div class="kpi-sub" id="ankpi-pending-segs">Pending seg: 0 · dec: 0</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label" data-i18n="an.kpi_mmdb">Offline .MMDB Databases</div>
+          <div class="kpi-value accent-silver" id="ankpi-mmdb">READY</div>
+          <div class="kpi-sub" id="ankpi-mmdb-sub">ASN + Country local</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label" data-i18n="an.kpi_spool">Kernel Spool Buffer</div>
+          <div class="kpi-value" id="ankpi-spool">0 KiB</div>
+          <div class="kpi-sub" id="ankpi-spool-sub">Sealed segments: 0</div>
+        </div>
+        <div class="kpi-card kpi-clickable" id="ankpi-pb-card" data-i18n-title="an.tip_pb_card" title="Click to open the Strategy Playbook tab">
+          <div class="kpi-label" data-i18n="an.kpi_pb_mode">Playbook Mode ↗</div>
+          <div class="kpi-value accent-gold" id="ankpi-pb-mode">ADVISORY</div>
+          <div class="kpi-sub" id="ankpi-pb-sub">Active rules: 0</div>
+        </div>
+      </section>
+
+      <nav class="an-major-tabs" id="an-subnav" role="tablist" aria-label="Retrospective analytics views">
+        <button type="button" class="an-major-tab active" role="tab" aria-selected="true" data-an-subtab="explorer">
+          <span class="an-tab-icon" aria-hidden="true">📊</span>
+          <span class="an-tab-copy">
+            <span class="an-tab-title" data-i18n="an.tab_exp">Slice &amp; Dashboard</span>
+            <span class="an-tab-sub" data-i18n="an.tab_exp_sub">ClickHouse filters, timeline &amp; 12 profiles</span>
+          </span>
+        </button>
+        <button type="button" class="an-major-tab" role="tab" aria-selected="false" data-an-subtab="playbook">
+          <span class="an-tab-icon" aria-hidden="true">🧠</span>
+          <span class="an-tab-copy">
+            <span class="an-tab-title"><span data-i18n="an.tab_pb">Strategy Playbook</span> <span id="an-subtab-pb-badge" class="pill-count">0</span></span>
+            <span class="an-tab-sub" data-i18n="an.tab_pb_sub">3-Level Cross-ASN Warm-Start, BGP &amp; pins</span>
+          </span>
+        </button>
+        <button type="button" class="an-major-tab" role="tab" aria-selected="false" data-an-subtab="passports">
+          <span class="an-tab-icon" aria-hidden="true">🔬</span>
+          <span class="an-tab-copy">
+            <span class="an-tab-title"><span data-i18n="an.tab_pass">Passports &amp; dec Journal</span> <span id="an-subtab-ev-badge" class="pill-count">0</span></span>
+            <span class="an-tab-sub" data-i18n="an.tab_pass_sub">Session forensics &amp; causal escalations</span>
+          </span>
+        </button>
+      </nav>
+
+      <div id="an-subpanel-explorer">
+      <div class="section-bar">
+        <div>
+          <span class="section-kicker" data-i18n="an.s2_kicker">02 · Query-Driven Filter Builder (0 background queries)</span>
+          <h2 class="section-title" data-i18n="an.s2_title">Filters &amp; Investigation Presets</h2>
+        </div>
+      </div>
+
+      <section class="panel-card">
+        <div class="preset-bar" id="an-quick-presets">
+          <span class="engraved-kicker" data-i18n="an.q_lbl">Quick Slices:</span>
+          <button type="button" class="btn-ghost" data-an-preset="degraded_asn" data-i18n="an.q_deg">🔥 Degraded ASNs (failures)</button>
+          <button type="button" class="btn-ghost" data-an-preset="freezes_h7" data-i18n="an.q_frz">🧊 16–24 KiB Freezes (H7)</button>
+          <button type="button" class="btn-ghost" data-an-preset="rst_fin" data-i18n="an.q_rst">⚡ Forged RST / FIN</button>
+          <button type="button" class="btn-ghost" data-an-preset="new_h14_18" data-i18n="an.q_h14">🧬 H14–H18 Detectors (TTL/rwnd/ACK)</button>
+          <button type="button" class="btn-ghost" data-an-preset="strategies_cmp" data-i18n="an.q_cmp">🏆 12-Profile Benchmark</button>
+          <button type="button" class="btn-ghost" data-an-preset="scanners" data-i18n="an.q_scan">🤖 External Scanners (:443)</button>
+        </div>
+        <form id="an-query-form" class="an-filter-form">
+          <div class="an-period-row">
+            <span class="muted" data-i18n="an.period">Window:</span>
+            <div class="seg-group" id="an-period-presets">
+              <button type="button" class="seg-btn" data-hours="1" data-i18n="an.p1h">1 HOUR</button>
+              <button type="button" class="seg-btn" data-hours="6" data-i18n="an.p6h">6 HOURS</button>
+              <button type="button" class="seg-btn active" data-hours="24" data-i18n="an.p24h">24 HOURS</button>
+              <button type="button" class="seg-btn" data-hours="168" data-i18n="an.p7d">7 DAYS</button>
+              <button type="button" class="seg-btn" data-hours="720" data-i18n="an.p30d">30 DAYS</button>
+              <button type="button" class="seg-btn" data-hours="0" data-i18n="an.pall">ALL TIME</button>
+            </div>
+          </div>
+
+          <div class="an-filter-grid">
+            <label class="field">
+              <span data-i18n="an.f_asn">Carrier / ASN</span>
+              <select id="an-f-asn">
+                <option value="" data-i18n="an.opt_all_asn">All carriers (any ASN)</option>
+              </select>
+            </label>
+            <label class="field">
+              <span data-i18n="an.f_cc">Country</span>
+              <select id="an-f-country">
+                <option value="" data-i18n="an.opt_all_cc">All countries</option>
+              </select>
+            </label>
+            <label class="field">
+              <span data-i18n="an.f_sub">Client Subnet / IP</span>
+              <input type="text" id="an-f-subnet" data-i18n-placeholder="an.ph_sub" placeholder="e.g. 198.51.100.0/24" />
+            </label>
+            <label class="field">
+              <span data-i18n="an.f_sni">Target Domain (SNI)</span>
+              <input type="text" id="an-f-sni" list="an-sni-datalist" data-i18n-placeholder="an.ph_sni" placeholder="All SNI domains" />
+              <datalist id="an-sni-datalist"></datalist>
+            </label>
+            <label class="field">
+              <span data-i18n="an.f_os">Client OS (TCP SYN)</span>
+              <select id="an-f-os">
+                <option value="" data-i18n="an.opt_all_os">All OS</option>
+              </select>
+            </label>
+            <label class="field">
+              <span data-i18n="an.f_strat">Shaping Profile</span>
+              <select id="an-f-strategy">
+                <option value="" data-i18n="an.opt_all_strat">All 12 profiles</option>
+                <option value="single_hole">single_hole</option>
+                <option value="disorder_reverse">disorder_reverse</option>
+                <option value="dual_hole">dual_hole</option>
+                <option value="multi_slice">multi_slice</option>
+                <option value="record_guillotine">record_guillotine</option>
+                <option value="paced_checkerboard">paced_checkerboard</option>
+                <option value="paws_teardown">paws_teardown</option>
+                <option value="window_cascade">window_cascade</option>
+                <option value="decoy_free_microslice">decoy_free_microslice</option>
+                <option value="ccs_ack_gate">ccs_ack_gate</option>
+                <option value="jitter_frame_morph">jitter_frame_morph</option>
+                <option value="inorder_record_step">inorder_record_step</option>
+              </select>
+            </label>
+            <label class="field">
+              <span data-i18n="an.f_scope">Event Scope</span>
+              <select id="an-f-scope">
+                <option value="clients" data-i18n="an.sc_clients">Client sessions (exclude external scanners)</option>
+                <option value="all" data-i18n="an.sc_all">All events (clients + scanners)</option>
+                <option value="anomalies" data-i18n="an.sc_anom">Transport anomalies &amp; failures only</option>
+                <option value="scanners" data-i18n="an.sc_scan">External scanners only (:443)</option>
+                <option value="kind:byte_budget_freeze" data-i18n="an.sc_h7">Byte-budget freezes (byte_budget_freeze · H7)</option>
+                <option value="kind:spoofed_rst" data-i18n="an.sc_h2">Forged TCP RST (spoofed_rst · H2)</option>
+                <option value="kind:spoofed_fin" data-i18n="an.sc_h6">Forged TCP FIN (spoofed_fin · H6)</option>
+                <option value="kind:post_ch_blackhole" data-i18n="an.sc_h3">Post-ClientHello Blackhole (H3)</option>
+                <option value="kind:hole_stall" data-i18n="an.sc_h4">SACK hole stalls (hole_stall · H4)</option>
+                <option value="kind:decoy_ttl_overreach" data-i18n="an.sc_h14">IX/ECMP decoy TTL overreach (H14)</option>
+                <option value="kind:rwnd_zero_clamp" data-i18n="an.sc_h15">Middlebox TCP rwnd clamp (H15)</option>
+                <option value="kind:ack_ahead_of_snd_nxt" data-i18n="an.sc_h16">Rogue redirect / MITM ACK&gt;SND.NXT (H16)</option>
+                <option value="kind:correlated_followup_probe" data-i18n="an.sc_h17">Coordinated follow-up probes (H17)</option>
+                <option value="kind:incomplete_ch_drip" data-i18n="an.sc_h18">Incomplete drip TLS scanners (H18)</option>
+              </select>
+            </label>
+            <label class="field">
+              <span data-i18n="an.f_grp">Group By</span>
+              <select id="an-f-groupby">
+                <option value="asn" data-i18n="an.gb_asn">By Carrier (ASN)</option>
+                <option value="strategy" data-i18n="an.gb_strat">By 12 Shaping Profiles</option>
+                <option value="subnet" data-i18n="an.gb_sub">By Client Subnet (/24 &amp; /48)</option>
+                <option value="sni" data-i18n="an.gb_sni">By Target Domain (SNI)</option>
+                <option value="os" data-i18n="an.gb_os">By Client OS</option>
+                <option value="timeline" data-i18n="an.gb_tl">By Time (hourly series)</option>
+                <option value="ttl_clusters" data-i18n="an.gb_ttl">By ΔTTL Clusters (RST/FIN)</option>
+                <option value="scanner_sigs" data-i18n="an.gb_sig">By Scanner Signatures</option>
+              </select>
+            </label>
+          </div>
+
+          <div class="an-actions-bar">
+            <div class="an-limit-inline">
+              <span class="muted" data-i18n="an.lim_lbl">Passports limit:</span>
+              <select id="an-f-limit">
+                <option value="100">100</option>
+                <option value="250">250</option>
+                <option value="500">500</option>
+              </select>
+            </div>
+            <div class="btn-row">
+              <button type="button" id="btn-an-reset" class="btn-ghost" data-i18n="an.btn_reset">Reset Filters</button>
+              <button type="button" id="btn-an-export-csv" class="btn-ghost" data-i18n="an.btn_csv">Export CSV</button>
+              <button type="button" id="btn-an-export-jsonl" class="btn-ghost gold-outline" data-i18n="an.btn_jsonl">Export JSONL</button>
+              <button type="submit" id="btn-an-run" class="btn-primary" data-i18n="an.btn_run">Run Query</button>
+            </div>
+          </div>
+        </form>
+      </section>
+
+      <section id="an-empty-prompt" class="panel-card an-empty-card">
+        <div class="an-empty-title" data-i18n="an.empty_title">No ClickHouse query executed yet</div>
+        <div class="muted" data-i18n-html="an.empty_sub">Background analytical queries are disabled by design. Select filters above and click <b>Run Query</b>.</div>
+      </section>
+
+      <div id="an-results-wrap" class="hidden">
+        <section class="kpi-grid an-slice-kpis">
+          <div class="kpi-card">
+            <div class="kpi-label" data-i18n="an.res_total">Events in Slice</div>
+            <div class="kpi-value accent-gold" id="anres-total">0</div>
+            <div class="kpi-sub" id="anres-elapsed">CH query time: 0 ms</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label" data-i18n="an.res_wr">Delivery Win-Rate</div>
+            <div class="kpi-value accent-green" id="anres-winrate">100.0%</div>
+            <div class="kpi-sub" id="anres-okfail">OK: 0 · Fails: 0</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label" data-i18n="an.res_anom">Slice Anomalies</div>
+            <div class="kpi-value accent-amber" id="anres-anoms">0</div>
+            <div class="kpi-sub" id="anres-scanners">Scanners: 0</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label" data-i18n="an.res_net">Network Footprint</div>
+            <div class="kpi-value" id="anres-asns">0 ASNs</div>
+            <div class="kpi-sub" id="anres-ips">Subnets: 0 · IPs: 0</div>
+          </div>
+        </section>
+
+        <div class="section-bar">
+          <div>
+            <span class="section-kicker">03 · Visual Slice Dashboard</span>
+            <h2 class="section-title" data-i18n="an.s3_title">Analytical Slice Visual Dashboard</h2>
+          </div>
+          <span class="muted" id="anres-dash-step">ClickHouse interval aggregation</span>
+        </div>
+        <section class="split-grid">
+          <div class="panel-card">
+            <div class="card-header">
+              <h3 data-i18n="an.tl_title">Sessions, Delivery Failures &amp; Scanners Over Time</h3>
+              <div class="legend-inline" id="legend-an-timeline" role="group" aria-label="Analytics timeline series">
+                <button type="button" class="legend-btn" data-chart="an_timeline" data-series="ok" data-i18n-title="ov.leg_tip" title="Click — solo series · Cmd/Ctrl+Click — multi-select"><i class="swatch sw-green"></i><span data-i18n="an.leg_ok">Success (OK)</span></button>
+                <button type="button" class="legend-btn" data-chart="an_timeline" data-series="fail" data-i18n-title="ov.leg_tip" title="Click — solo series · Cmd/Ctrl+Click — multi-select"><i class="swatch sw-crimson"></i><span data-i18n="an.leg_fail">Failures</span></button>
+                <button type="button" class="legend-btn" data-chart="an_timeline" data-series="scanners" data-i18n-title="ov.leg_tip" title="Click — solo series · Cmd/Ctrl+Click — multi-select"><i class="swatch sw-amber"></i><span data-i18n="an.leg_scan">Scanners</span></button>
+              </div>
+            </div>
+            <div class="canvas-wrap">
+              <canvas id="chart-an-timeline"></canvas>
+              <div id="tip-an-timeline" class="chart-tooltip hidden"></div>
+            </div>
+          </div>
+
+          <div class="panel-card">
+            <div class="card-header">
+              <h3 data-i18n="an.top_title">Top Slice Segments &amp; Event Breakdown</h3>
+              <span class="muted" data-i18n="an.top_sub">Click any row or pill to drill down</span>
+            </div>
+            <div id="an-dash-top-groups" class="strategy-list"></div>
+            <hr class="subtle-hr" />
+            <div id="an-dash-kinds" class="an-kinds-pills"></div>
+          </div>
+        </section>
+
+        <div class="section-bar">
+          <div>
+            <span class="section-kicker">04 · Grouped Analytical Breakdown</span>
+            <h2 class="section-title" id="anres-group-title" data-i18n="an.s4_title">Grouped Slice Breakdown</h2>
+          </div>
+          <div class="btn-row">
+            <button type="button" id="btn-an-toggle-subnets" class="btn-ghost" data-i18n="an.btn_exp_sub">Expand All Subnets</button>
+          </div>
+        </div>
+        <section class="panel-card">
+          <div class="table-scroll">
+            <table class="data-table mono-table">
+              <thead>
+                <tr>
+                  <th data-i18n="an.th_grp">Segment / Carrier ASN</th>
+                  <th data-i18n="an.th_cc">Country</th>
+                  <th data-i18n="an.th_bgp">Subnets / BGP Prefix</th>
+                  <th data-i18n="an.th_tot">Total</th>
+                  <th>OK</th>
+                  <th data-i18n="ov.th_fail">Fails</th>
+                  <th>Win-Rate</th>
+                  <th data-i18n="an.th_rtt">RTT / Retr.</th>
+                  <th data-i18n="an.th_best">Best Profile</th>
+                </tr>
+              </thead>
+              <tbody id="anres-grouped-tbody">
+                <tr><td colspan="9" class="empty-cell" data-i18n="an.grp_empty">No matching records</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <div class="section-bar">
+          <div>
+            <span class="section-kicker">04 · Slice Hypotheses &amp; 12-Profile Matrix</span>
+            <h2 class="section-title" data-i18n="an.pat_title">Discovered Transport Patterns &amp; 12-Profile Matrix</h2>
+          </div>
+        </div>
+        <section id="patterns-grid" class="patterns-grid"></section>
+
+        <section class="split-grid">
+          <div class="panel-card">
+            <div class="card-header">
+              <h3 data-i18n="an.mat_title">12-Profile Slice Performance Matrix</h3>
+              <span class="muted" data-i18n="an.mat_sub">Client handshakes only</span>
+            </div>
+            <div class="table-scroll mid-scroll">
+              <table class="data-table mono-table">
+                <thead>
+                  <tr>
+                    <th data-i18n="an.th_prof">Profile</th>
+                    <th>OK</th>
+                    <th data-i18n="ov.th_fail">Fails</th>
+                    <th>Win-Rate</th>
+                    <th data-i18n="an.th_rtt">RTT / Retr.</th>
+                  </tr>
+                </thead>
+                <tbody id="forensic-strategies-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="panel-card">
+            <div class="card-header">
+              <h3 data-i18n="an.frz_title">Byte-Budget Thresholds (H7) &amp; ΔTTL Clusters</h3>
+              <span class="muted" data-i18n="an.frz_sub">Within selected slice</span>
+            </div>
+            <div id="freeze-buckets-bars" class="strategy-list"></div>
+            <div class="table-scroll mid-scroll" style="margin-top:12px">
+              <table class="data-table mono-table">
+                <thead>
+                  <tr>
+                    <th>ΔTTL</th>
+                    <th data-i18n="an.th_cls">Classification</th>
+                    <th data-i18n="an.th_cnt">Events</th>
+                    <th data-i18n="an.th_sip">Sample IP</th>
+                  </tr>
+                </thead>
+                <tbody id="ttl-clusters-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+      </div>
+      </div>
+
+      <div id="an-subpanel-passports" class="hidden">
+        <div class="section-bar">
+          <div>
+            <span class="section-kicker">05 · Reflex Strategy Decisions (`dec`)</span>
+            <h2 class="section-title" data-i18n="an.dec_title">Real-Time Reflex Escalation Journal</h2>
+          </div>
+          <div class="btn-row">
+            <button type="button" id="btn-an-export-csv-2" class="btn-ghost" data-i18n="an.btn_csv">Export CSV</button>
+            <button type="button" id="btn-an-export-jsonl-2" class="btn-ghost gold-outline" data-i18n="an.btn_jsonl">Export JSONL</button>
+          </div>
+        </div>
+        <section class="panel-card">
+          <div class="table-scroll mid-scroll">
+            <table class="data-table mono-table">
+              <thead>
+                <tr>
+                  <th data-i18n="an.th_seq">#Seq / Time</th>
+                  <th data-i18n="an.th_sub_asn">Subnet / ASN</th>
+                  <th data-i18n="an.th_trig">Trigger</th>
+                  <th data-i18n="an.th_trans">Transition</th>
+                  <th data-i18n="an.th_veto">Quarantine (6h) / Flags</th>
+                </tr>
+              </thead>
+              <tbody id="anres-decisions-tbody">
+                <tr><td colspan="5" class="empty-cell" data-i18n="an.dec_prompt">Run a query on Slice &amp; Dashboard to load reflex decisions</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <div class="section-bar">
+          <div>
+            <span class="section-kicker">06 · Enriched Forensic Passports</span>
+            <h2 class="section-title" data-i18n="an.pass_title">Enriched ClickHouse Session Passports (ASN &amp; GeoIP)</h2>
+          </div>
+        </div>
+        <section class="panel-card">
+          <div class="table-scroll tall-scroll">
+            <table class="data-table mono-table">
+              <thead>
+                <tr>
+                  <th data-i18n="common.time">Time</th>
+                  <th data-i18n="an.th_ev">Event</th>
+                  <th data-i18n="an.th_ip_asn">IP / Carrier ASN</th>
+                  <th data-i18n="an.th_ossni">OS / SNI / Profile</th>
+                  <th>TTL / ΔTTL / RTT</th>
+                  <th data-i18n="an.th_bytes">Bytes / Retr.</th>
+                  <th data-i18n="an.th_flags">Flags / Sample</th>
+                </tr>
+              </thead>
+              <tbody id="forensic-anoms-tbody">
+                <tr><td colspan="7" class="empty-cell" data-i18n="an.pass_prompt">Run a query on Slice &amp; Dashboard to inspect session passports</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+      </div>
+
+      <div id="an-subpanel-playbook" class="hidden">
+      <div class="section-bar">
+        <div>
+          <span class="section-kicker">07 · 3-Level Hierarchical Cross-ASN Playbook &amp; Causal DAG</span>
+          <h2 class="section-title" data-i18n="pb.s1_title">Carrier Strategy Playbook Control (Cross-ASN Warm-Start)</h2>
+        </div>
+        <div class="btn-row">
+          <button type="button" id="btn-pb-refresh" class="btn-ghost" data-i18n="pb.btn_recalc">Recalculate CH Playbook</button>
+          <button type="button" id="btn-pb-apply-rec" class="btn-primary" data-i18n="pb.btn_apply">Apply Playbook to Frontier</button>
+        </div>
+      </div>
+
+      <section class="pb-warmstart-strip" id="pb-warmstart-banner">
+        <div class="pb-ws-tier">
+          <span class="engraved-kicker" data-i18n="pb.t3_kicker">Tier 3 · Cross-ASN Consensus (Unseen ASNs)</span>
+          <div class="pb-ws-val" id="pb-global-pref">Auto-Calibration (12/12)</div>
+          <div class="muted" id="pb-global-mask" data-i18n="pb.t3_sub">Warm-start baseline for newly encountered carriers</div>
+        </div>
+        <div class="pb-ws-tier">
+          <span class="engraved-kicker" data-i18n="pb.t2_kicker">Tier 2 · BGP Umbrella (Carrier Supernets)</span>
+          <div class="pb-ws-val accent-gold" id="pb-bgp-count">0 BGP rules</div>
+          <div class="muted" data-i18n="pb.t2_sub">New /24 pools inside known ISPs inherit parent BGP LPM policy</div>
+        </div>
+        <div class="pb-ws-tier">
+          <span class="engraved-kicker" data-i18n="pb.t1_kicker">Tier 1 · Exact /24 &amp; Operator Pins</span>
+          <div class="pb-ws-val accent-green" id="pb-sub24-count">0 /24 rules</div>
+          <div class="muted" data-i18n="pb.t1_sub">Highest LPM priority + S1–S12 Causal Escalation DAG</div>
+        </div>
+      </section>
+
+      <section class="split-grid">
+        <div class="panel-card">
+          <div class="card-header">
+            <h3 data-i18n="pb.sync_title">Playbook Auto-Sync Loop</h3>
+            <span class="muted" id="pb-hwm-badge">Reflex HWM cursor: 0</span>
+          </div>
+          <div class="an-pb-controls">
+            <label class="switch-row">
+              <input type="checkbox" id="pb-autosync-toggle" />
+              <span data-i18n-html="pb.sync_chk">Enable <b>Auto-Sync</b> (scheduled ClickHouse synthesis preserving manual pins &amp; remaining rule TTLs)</span>
+            </label>
+            <div class="an-pb-inputs">
+              <label class="field">
+                <span data-i18n="pb.min_samp">Min Samples</span>
+                <input type="number" id="pb-min-samples" min="1" max="100000" value="50" />
+              </label>
+              <label class="field">
+                <span data-i18n="pb.interval">Interval (s)</span>
+                <input type="number" id="pb-sync-interval" min="30" max="86400" value="900" />
+              </label>
+              <button type="button" id="btn-pb-save-cfg" class="btn-ghost gold-outline" data-i18n="pb.btn_save_mode">Save Mode</button>
+            </div>
+          </div>
+
+          <hr class="subtle-hr" />
+          <div class="card-header">
+            <h3 data-i18n="pb.pin_title">Manual Subnet / IP Pin (Priority #1)</h3>
+          </div>
+          <div class="an-pb-pin-row">
+            <input type="text" id="pb-pin-cidr" data-i18n-placeholder="pb.ph_cidr" placeholder="CIDR or IP (e.g. 198.51.100.0/24)" />
+            <select id="pb-pin-strategy">
+              <option value="record_guillotine">record_guillotine</option>
+              <option value="paced_checkerboard">paced_checkerboard</option>
+              <option value="paws_teardown">paws_teardown</option>
+              <option value="window_cascade">window_cascade</option>
+              <option value="decoy_free_microslice">decoy_free_microslice</option>
+              <option value="ccs_ack_gate">ccs_ack_gate</option>
+              <option value="jitter_frame_morph">jitter_frame_morph</option>
+              <option value="inorder_record_step">inorder_record_step</option>
+              <option value="multi_slice">multi_slice</option>
+              <option value="dual_hole">dual_hole</option>
+              <option value="disorder_reverse">disorder_reverse</option>
+              <option value="single_hole">single_hole</option>
+            </select>
+            <label class="chk-inline"><input type="checkbox" id="pb-pin-boost" /> 128K Boost</label>
+            <button type="button" id="btn-pb-add-pin" class="btn-ghost gold-outline" data-i18n="pb.btn_pin">Pin Rule</button>
+          </div>
+        </div>
+
+        <div class="panel-card">
+          <div class="card-header">
+            <h3 data-i18n="pb.act_title">Active Playbook in Frontier Kernel</h3>
+            <button type="button" id="btn-pb-clear" class="btn-ghost danger-hover" data-i18n="pb.btn_clear">Clear Non-Pins</button>
+          </div>
+          <div class="table-scroll mid-scroll">
+            <table class="data-table mono-table">
+              <thead>
+                <tr>
+                  <th data-i18n="an.th_sub_asn">Subnet / ASN</th>
+                  <th data-i18n="an.th_prof">Profile</th>
+                  <th data-i18n="pb.th_type_ttl">Scope / TTL</th>
+                  <th data-i18n="common.action">Action</th>
+                </tr>
+              </thead>
+              <tbody id="pb-active-tbody">
+                <tr><td colspan="4" class="empty-cell" data-i18n="pb.act_empty">No active Playbook rules (autonomous 12-arm UCB1 active)</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <section class="panel-card" style="margin-top:14px">
+        <div class="card-header">
+          <h3 data-i18n="pb.rec_title">ClickHouse Recommended Rules (Time-Decayed Synthesis)</h3>
+          <span class="muted" id="pb-rec-meta" data-i18n="pb.rec_hint">Click "Recalculate CH Playbook" to synthesize</span>
+        </div>
+        <div class="table-scroll mid-scroll">
+          <table class="data-table mono-table">
+            <thead>
+              <tr>
+                <th data-i18n="pb.th_tier_cidr">Tier / CIDR</th>
+                <th data-i18n="pb.th_carrier">Country · Carrier (ASN)</th>
+                <th data-i18n="pb.th_rec">Recommended</th>
+                <th data-i18n="pb.th_mask">Allowed Pool (12)</th>
+                <th>128K Boost</th>
+                <th data-i18n="pb.th_samples">Samples / Win-Rate</th>
+                <th data-i18n="pb.th_kstate">Kernel Status</th>
+              </tr>
+            </thead>
+            <tbody id="pb-rec-tbody">
+              <tr><td colspan="7" class="empty-cell" data-i18n="pb.rec_empty">Recommendations not loaded yet</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+      </div>
+    </main>
+
+    <!-- Tab 4: Event & Audit Log -->
+    <main id="tab-logs" class="tab-panel">
+      <div class="section-bar">
+        <div>
+          <span class="section-kicker">01 · Event &amp; Audit Stream</span>
+          <h2 class="section-title" data-i18n="lg.s1_title">Perimeter Defense, Session Integrity &amp; Audit Stream</h2>
+        </div>
+        <div class="log-controls">
+          <input type="search" id="log-search" data-i18n-placeholder="lg.ph_search" placeholder="Search IP, subnet, country, carrier or SNI..." />
+          <button type="button" class="btn-ghost" data-toggle-all-ips data-i18n="common.expand_ips">Expand All IPs</button>
+          <button id="btn-export-logs" class="btn-ghost" data-i18n="common.export_json">Export JSON</button>
+        </div>
+      </div>
+
+      <div class="panel-card">
+        <div class="card-header wrap-gap">
+          <div class="filter-pills">
+            <button class="pill-filter active" data-cat="ALL" data-i18n="lg.cat_all">All</button>
+            <button class="pill-filter" data-cat="DESYNC">Shaping / WS</button>
+            <button class="pill-filter" data-cat="FASTPATH">Fast-Path</button>
+            <button class="pill-filter" data-cat="BAN" data-i18n="lg.cat_ban">Bans</button>
+            <button class="pill-filter" data-cat="ANOMALY" data-i18n="lg.cat_anom">Anomalies</button>
+            <button class="pill-filter" data-cat="AUDIT" data-i18n="lg.cat_audit">Audit</button>
+          </div>
+        </div>
+
+        <div class="table-scroll tall-scroll">
+          <table class="data-table mono-table">
+            <thead>
+              <tr>
+                <th data-i18n="common.time">Time</th>
+                <th data-i18n="lg.th_lvl">Level</th>
+                <th data-i18n="lg.th_cat">Category</th>
+                <th data-i18n="sh.th_source">Source</th>
+                <th data-i18n="lg.th_det">Event Details</th>
+                <th data-i18n="nav.shield">Shield</th>
+              </tr>
+            </thead>
+            <tbody id="logs-tbody">
+              <tr><td colspan="6" class="empty-cell" data-i18n="lg.empty">Waiting for telemetry events...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <!-- Export frontier.yaml Modal -->
+  <div id="yaml-modal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="card-header">
+        <div>
+          <h3 data-i18n-html="ym.title">Active <code>frontier.yaml</code> Configuration</h3>
+          <span class="muted" data-i18n="ym.sub">Generated from live node runtime parameters (API secrets redacted)</span>
+        </div>
+        <div class="btn-row">
+          <button type="button" id="btn-copy-yaml" class="btn-primary" data-i18n="ym.copy">Copy</button>
+          <button type="button" id="btn-close-yaml" class="btn-ghost" data-i18n="ym.close">Close</button>
+        </div>
+      </div>
+      <pre id="yaml-preview" class="modal-pre"></pre>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

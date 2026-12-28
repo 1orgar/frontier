@@ -1,0 +1,6 @@
+target/
+tests/
+.git/
+*.profraw
+*.md
+.DS_Store

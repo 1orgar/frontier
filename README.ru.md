@@ -1,0 +1,208 @@
+<p align="center">
+  <img src="docs/assets/social-preview.png" alt="Frontier v1.1.2 — Система активной защиты сетевого периметра L3/L4, устойчивости к транзитным узлам и целостности транспортных сессий" width="100%" />
+</p>
+
+<h1 align="center">Frontier v1.1.2</h1>
+
+<p align="center">
+  <b>Система активной защиты сетевого периметра L3/L4, 12-профильной устойчивости к транзитным middlebox-узлам (Middlebox Resilience) и целостности транспортных сессий для HAProxy (<code>NFQUEUE</code> + <code>SOCK_RAW</code> + <code>nftables</code> + <code>QUIC / HTTP/3</code> + <code>ClickHouse Native TCP</code>)</b>
+</p>
+
+<p align="center">
+  <a href="README.md">English</a> · <b>Русский</b>
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/Rust-2024_Edition-C8A468?style=flat-square&logo=rust" alt="Rust 2024" />
+  <img src="https://img.shields.io/badge/Hot--Path_Allocs-0_B_%2F_pkt-82C49C?style=flat-square" alt="Zero Alloc" />
+  <img src="https://img.shields.io/badge/Shaping_Profiles-12_(UCB1_%2B_Causal_DAG)-E5CA97?style=flat-square" alt="12 Profiles" />
+  <img src="https://img.shields.io/badge/Heuristics-H1..H18-C8A468?style=flat-square" alt="18 Heuristics" />
+  <img src="https://img.shields.io/badge/Coverage_(llvm--cov)-92%25%2B_(3_crates)-82C49C?style=flat-square" alt="Coverage 92%+" />
+  <img src="https://img.shields.io/badge/Dual--Stack-IPv4_%2B_IPv6_%2B_QUIC-A7B0C0?style=flat-square" alt="Dual Stack" />
+</p>
+
+---
+
+**Frontier** — высокопроизводительная серверная система активной защиты сетевого периметра, **устойчивости к транзитным middlebox-узлам (L3/L4 Middlebox Resilience)** и целостности транспортных сессий на **Rust**, работающая прозрачно перед балансировщиком **HAProxy** (TLS 1.2/1.3, постквантовый `X25519MLKEM768`, `TLS ECH 0xfe0d`, WebSocket поверх RFC 8441 HTTP/2, сквозные TLS-потоки и QUIC/HTTP/3) на едином порту `:443` (`TCP` + `UDP`) без установки клиентских агентов на устройства пользователей.
+
+Система состоит из трёх изолированных микросервисов на чистом Rust:
+1. **`frontier` (ядро обработки трафика, `:9104`)** — отсекает сканеры и невалидные зонды на уровне ядра Linux **до создания записей `conntrack`**, управляет **12 адаптивными профилями L3/L4-шейпинга (`S1–S12`)** с каузальным графом эскалации и **18 детекторами транспортных аномалий (`H1–H18`)** (**`0` аллокаций в куче** на горячем пути, `p50 ~ 417 нс`, `p99 ~ 2.4 мкс`), после чего переводит верифицированное соединение в прямой ядерный **fast-path** (`ct_bypass_mark = 0x40000`), сохраняя пожизненный страж от спуфинга `TCP RST / FIN` и записывая ротируемые сегменты форензики (`seg-*.jsonl`) и решений рефлекса (`dec-*.jsonl`).
+2. **[`frontier-analytics`](frontier-analytics/README.ru.md) (опциональный сервис ретроспективной аналитики, `:9910`)** — регламентно загружает запечатанные сегменты `seg` / `dec` по `High-Water Mark (HWM)` в **ClickHouse по бинарному Native TCP (`:9000`)** с оффлайн-обогащением `ASN`, `Country` и реального родительского `BGP`-префикса из локальных `.mmdb`, предоставляет Query-Driven API расследований (`0` фоновых `SELECT`-запросов) и синтезирует **3-уровневый Cross-ASN Playbook профилей**.
+3. **[`frontier-web`](frontier-web/README.ru.md) (веб-консоль управления и BFF, `:9900`)** — адаптивная десктопная и мобильная PWA-консоль с поддержкой **OIDC / SSO (`Authorization Code + PKCE S256`)** и `HS256 JWT`, автоопределением языка по региону браузера (`EN` по умолчанию + `RU`), осциллограммами реального времени, побайтовым рентгеном рукопожатий (`Packet X-Ray`), управлением ядерным щитом и условным разделом «Аналитика».
+
+---
+
+## Веб-консоль управления `frontier-web` (`v1.1.2`)
+
+| Обзор трафика, осциллограммы, 12 профилей (`S1–S12`) и 18 детекторов (`H1–H18`) | Побайтовый рентген рукопожатий (`Packet X-Ray`) |
+| :---: | :---: |
+| ![Overview](docs/assets/ui-overview.png) | ![Packet X-Ray](docs/assets/ui-xray.png) |
+
+| Ретроспективная аналитика ClickHouse, операторы AS/BGP и паттерны `H14–H18` | 3-уровневый Cross-ASN Warm-Start Playbook (`Global Consensus` + `BGP Umbrella` + `/24`) |
+| :---: | :---: |
+| ![ClickHouse Analytics](docs/assets/ui-analytics.png) | ![Cross-ASN Playbook](docs/assets/ui-playbook.png) |
+
+| Ядерный щит фильтрации (`@ban_ips` / `@ban_cidrs`, `H13` / `H18`) и радар сканеров | Горячая калибровка тракта (`PATCH /api/v1/config`) и пул 12 профилей |
+| :---: | :---: |
+| ![Active Shield](docs/assets/ui-shield.png) | ![Runtime Tuning](docs/assets/ui-settings.png) |
+
+---
+
+## Ключевые подсистемы безопасности и транспорта (`v1.1.2`)
+
+### 1. 12 профилей адаптивного L3/L4-шейпинга (`S1–S12`) и граф каузальной эскалации (`Causal DAG`)
+
+Вместо случайного перебора при сбое доставки `HeuristicsEngine` определяет первопричину деградации по детекторам `H1–H18` и переключает подсеть по детерминированному графу контрмер с наложением 6-часового локального карантина (`local_veto_mask: u16`) на несовместимый класс профилей:
+
+| № | Профиль (`StrategyMode`) | Механика на уровне L3/L4 и TLS Record | Целевая топология / каузальный переход |
+| :--- | :--- | :--- | :--- |
+| **`S1`** | `single_hole` | Вырез одного SNI-якорного SACK-блока + обратная отправка | Базовая сегментация для stateful-реассемблеров |
+| **`S2`** | `disorder_reverse` | Полный обратный порядок сегментов (`0` вырезанных SACK-дыр) | Транзитные тракты с отбросом изолированных SACK-дыр |
+| **`S3`** | `dual_hole` | Два независимых SACK-блока по краям `TLS SNI` | Глубокие буферы реассемблирования `ClientHello` |
+| **`S4`** | `multi_slice` | Многосегментная реверс-нарезка (`41..113 Б`) + контрольный сегмент `TTL+PAWS` | Универсальное многосегментное профилирование |
+| **`S5`** | `record_guillotine` | Разрез строго по `5 Б` заголовкам всех коалесцированных записей TLS + чередование | Парсеры `ServerHello + Certificate` и `H2/H6/H16` инжекции |
+| **`S6`** | `paced_checkerboard` | Чёт/нечет чередование + RTT-адаптивный `MicroPacer` в пост-хендшейке | Длительные мультиплексированные потоки `HTTP/2` и `WebSocket` |
+| **`S7`** | `paws_teardown` | Периодический Full-TTL `RFC 7323 PAWS` (`TSval - 2^30`) TLS-Alert `close_notify` каждые `4 КиБ` | Сброс байтовых счётчиков (`H7`) и активных инжекторов (`H2/H6/H16`) |
+| **`S8`** | `window_cascade` | 3-ступенчатый каскад TCP-окна (`0` потерь) + идемпотентное перекрытие `TCP SEQ` | Сети с фильтрацией узких стартовых окон и ретрансмитов |
+| **`S9`** | `decoy_free_microslice` | **`0` контрольных TTL/PAWS-сегментов**, окно `6..12 Б`, восходящая микро-нарезка | Короткие IX/ECMP-маршруты с перелётом TTL-сегмента до клиента (`H14`) |
+| **`S10`** | `ccs_ack_gate` | Широкое окно `32..64 Б`, мгновенная отдача `ServerHello` и RTT-барьер (`4.5..18 мс`) перед `CCS + Cert` | CPE/BNG-маршрутизаторы с фильтрацией узких `SYN+ACK` окон (`H3`) |
+| **`S11`** | `jitter_frame_morph` | Апериодическая нарезка по простым длинам (`83..521 ± 7 Б`) с микро-джиттером | Пост-хендшейк пороги `16–128 КиБ` (`H7`), зажатие `rwnd` (`H15`) и классификаторы длин |
+| **`S12`** | `inorder_record_step` | **100% строгий In-Order** (`0` SACK-дыр, `0` out-of-order, `0` контрольных сегментов) по `5 Б` TLS Record | Операторские `Split-TCP / Gi-LAN LTE-PEP` прокси (`H12`) и дроп out-of-order сегментов (`H4`) |
+
+---
+
+### 2. Трёхуровневый Cross-ASN Warm-Start Playbook и бесконфликтная иерархия с оперативным рефлексом
+
+Сервис `frontier-analytics` синтезирует из ClickHouse и оффлайн-баз `.mmdb` иерархический `playbook.json`, исключающий «холодный старт» новых подсетей и мобильных CGNAT-пулов с сохранением оставшегося TTL действующих правил:
+- **Уровень 1 (`subnet_24` / `operator_pin`)**: точные правила для активных `/24`, `/48` и ручных `/32` пинов оператора.
+- **Уровень 2 (`bgp_umbrella`)**: агрегация всех `/24` оператора в реальный родительский BGP-супернет (`/12..23` из `asn.mmdb`) до отсечки `min_samples` — любая новая `/24` внутри известного оператора мгновенно наследует проверенный профиль своей AS по Longest Prefix Match.
+- **Уровень 3 (`global_preferred_strategy` + `global_allowed_mask`)**: межпровайдерский консенсус по независимым `ASN` — ещё не встречавшаяся `AS` стартует с лидера глобального рейтинга.
+
+Внутри ядра `frontier` оперативный рефлекс (`reflex-state.json`) и аналитический `playbook.json` работают без конфликтов по 4-уровневому приоритету:
+**`1. Ручной пин оператора` > `2. Локальный 6ч карантин рефлекса (local_veto_mask)` > `3. LPM-правило Playbook (/24 → BGP Umbrella → Global Consensus)` > `4. 12-рукий UCB1 бандит`**.
+
+---
+
+### 3. 18 проактивных детекторов транспортных аномалий, спуфинга и сканеров (`H1–H18`)
+
+| Код | Детектор | Реакция системы защиты |
+| :--- | :--- | :--- |
+| **`H1`** | Всплеск полуоткрытых `SYN` без `ACK` (`unacked_syns_in_window`) | Изолирует SYN-сканеры от индекса вмешательства и активирует авто-бан `SynFlood` |
+| **`H2`** | Инжекция поддельных `TCP RST` по скачку `IP.TTL` / `HopLimit` (`RstGuardTable` `1h`) | `NF_DROP` спуфнутых пакетов разрыва + каузальный переход `S7 → S5 → S10` |
+| **`H3`** | Потеря связности на этапе `SYN+ACK` / `Post-ClientHello` | Подъём пола `SYN+ACK win >= 24..64 Б` и каузальный переход на `S10: ccs_ack_gate` / `S9` |
+| **`H4`** | Стагнация ретрансляций TCP SACK-блока | Вето на SACK-профили и каузальный переход на `S12: inorder_record_step` → `S8` |
+| **`H5`** | Активный сканер без TLS/SNI или с синтетическим отпечатком `JA4` | Прозрачная изоляция зонда на стандартный HTTPS cover-бэкенд (`ja4_cloak`) и авто-бан |
+| **`H6`** | Инжекция поддельных `TCP FIN / FIN+ACK` и нарушение согласованного `TSopt` | `NF_DROP` спуфнутых попыток закрытия сессии + каузальный переход `S7 → S5 → S10` |
+| **`H7`** | Детектор пороговой заморозки потока в окне `16–24 КиБ` | Включение `128K BOOST` (`448 ct packets`) и переход на `S11: jitter_frame_morph` |
+| **`H8`** | Кольцевой фильтр Replay-зондов по 32-байтовому `ClientHello.Random` | Обнаружение повторного воспроизведения перехваченного рукопожатия (`replay_cloak`) |
+| **`H9`** | Пассивная кросс-валидация стека ОС `L3/L4 SYN` против `TLS JA4` (с учётом Gi-LAN SYN-Proxy) | Изоляция raw-socket и синтетических `uTLS`-сканеров (`os_mismatch_cloak`) |
+| **`H10`** | Пассивное измерение `SYN RTT` (`SYN+ACK -> Client ACK`) | Адаптация таймингов `MicroPacer` и RTT-барьера `S10` под оптику и мобильные LTE-каналы |
+| **`H11`** | Детектор деградации `QUIC Initial` на клиентской подсети | Мгновенный откат браузера с `QUIC` на `TCP/H2` за `0 мс` (`ICMP Unreachable`) |
+| **`H12`** | Детектор операторских `Split-TCP / Gi-LAN PEP` прокси-узлов | Вето на out-of-order профили, перекалибровка TTL и переход на `S12` (`PEP MODE`) |
+| **`H13`** | Детектор stateless raw-SYN сканеров `masscan` / `zmap` (`SYN_TTL - RST_TTL == 191 / 127`) | Авто-бан сканера с 1-го пакета до `conntrack` (`auto_stateless_syn`) без ложной эскалации `H2` |
+| **`H14`** | Перелёт контрольного TTL-сегмента до клиента на коротком IX/ECMP маршруте (`decoy_ttl_overreach`) | Отключение TTL/PAWS-сегментов на 24ч для `/24` (`NO-DECOY`) и переход на `S9: decoy_free_microslice` |
+| **`H15`** | Скрытое зажатие TCP Window транзитным узлом (`rwnd <= 256 Б` при `SYN wscale >= 6`, без `RST`) | Включение `128K BOOST` и переход на `S11: jitter_frame_morph` |
+| **`H16`** | Скрытая транзитная инъекция поддельного редиректа / MITM-ответа (`client ACK > server_max_snd_nxt`) | Детекция сторонней инъекции (`HTTP 302` / `TLS Alert`) и каузальный переход на `S7: paws_teardown` |
+| **`H17`** | Координированный доразведывательный зонд из чужой подсети (`<= 15 с` после аномалии на том же `SNI`) | Zero-alloc корреляция и прозрачная изоляция зонда в `Stealth Cloak` (`correlated_followup_cloak`) |
+| **`H18`** | Капельный (drip / slowloris) TLS-сканер с недосланным `ClientHello` (`incomplete_ch_drip`) | Начисление страйков `IncompleteTlsDrip` (`incomplete_ch_strikes`, с CGNAT-иммунитетом абонентов) |
+
+---
+
+### 4. Активный щит `QUIC / HTTP/3`, ядерная фильтрация `nftables` и двухфакторный CGNAT-иммунитет
+- **Защита `UDP :443` (`HAProxy QUIC`)**: фильтрация UDP-сканеров, контрольные дейтаграммы `QUIC Long-Header` (RFC 9000 §5.2 AEAD safe) и предохранитель `H11` (`QUIC -> TCP 0 мс`).
+- **Фильтрация до `conntrack` (`prerouting_raw`)**: сеты `@ban_ips` (`flags timeout`) и `@ban_cidrs` (`flags interval; auto-merge`), персистентность `bans.json` и загрузка **23 CIDR глобальных сканеров** в 1 клик.
+- **Двухфакторный CGNAT-иммунитет**: защищает многоабонентские мобильные NAT-шлюзы (разнообразие `OS` / `TTL` / `JA4` + флаг `mobile: true`) и автоматически исключает облачные хостинги (`hosting: true`).
+
+---
+
+## Быстрый старт: Установка с HAProxy 3.2, ClickHouse и Docker Compose
+
+> Подробная пошаговая инструкция по подготовке ядра Linux, TLS-сертификатов, настройке `haproxy.cfg`, подключению ClickHouse + `.mmdb`, OIDC SSO и диагностике: **[`docs/INSTALL_HAPROXY_DOCKER.ru.md`](docs/INSTALL_HAPROXY_DOCKER.ru.md)** ([English](docs/INSTALL_HAPROXY_DOCKER.md)).
+
+```bash
+# 1. Загрузите ядерные модули Netfilter (Linux 5.10+)
+sudo modprobe nf_tables nf_conntrack nfnetlink_queue
+
+# 2. Подготовьте каталоги сертификатов, данных и оффлайн GeoIP (.mmdb)
+cd deploy
+mkdir -p certs frontier-data/geoip
+cat /etc/letsencrypt/live/example.com/fullchain.pem \
+    /etc/letsencrypt/live/example.com/privkey.pem > certs/site.pem
+chmod 600 certs/site.pem
+
+# 3. Сгенерируйте секреты (.env) и скопируйте шаблон frontier.yaml
+cp .env.example .env
+API_TOK="$(openssl rand -hex 32)"
+JWT_SEC="$(openssl rand -hex 32)"
+sed -i "s|change_me_generate_with_openssl_rand_hex_32|${API_TOK}|" .env
+sed -i "0,/change_me_generate_with_openssl_rand_hex_32/! s|change_me_generate_with_openssl_rand_hex_32|${JWT_SEC}|" .env
+
+cp ../config.example.yaml ./frontier.yaml
+# Укажите ваши домены в sni_domains / bypass_sni_domains и api_token = ${API_TOK} в frontier.yaml,
+# параметры ClickHouse (и при необходимости OIDC SSO) в .env, а апстримы — в haproxy.cfg.
+
+# 4. Соберите и запустите стек
+docker compose up -d --build
+
+# 5. Проверьте статус сервисов и изолированную таблицу nftables
+curl -fsS http://127.0.0.1:9104/healthz
+docker exec frontier nft list table ip frontier
+```
+
+Все три контейнера (`frontier`, `frontier-analytics`, `frontier-web`) работают на базе `alpine:3.21` с `read_only: true`, `no-new-privileges:true` и `cap_drop: [ALL]` (только `frontier` получает минимальные `NET_ADMIN` и `NET_RAW`).
+
+---
+
+## Внутренние REST API (`:9104` и `:9910`)
+
+### Ядро `frontier` (`:9104`)
+| Метод и путь | Описание |
+| :--- | :--- |
+| `GET /healthz` | Статус демона, версия `1.1.2`, `active_flows`, `rst_guards_active`, `active_bans`, `ram_patched` и `nft_table_present` |
+| `GET /metrics` | Метрики Prometheus (`frontier_*`, включая все 12 профилей и 18 детекторов `H1–H18`) |
+| `GET /api/v1/stats` | Полный JSON-срез пакетов, 12 профилей, `MicroPacer`, `QUIC` и счётчиков аномалий |
+| `GET /api/v1/heuristics` | Индекс вмешательства (`0..2`), версия/число правил Playbook, топ `/24` & `/48` подсетей с IP/ОС/RTT и лента событий |
+| `GET /api/v1/decisions` | Кольцевой журнал каузальных переключений профилей оперативным рефлексом (`dec_seq`, `local_veto_mask`) |
+| `GET / PUT /api/v1/playbook` | Чтение и атомарное горячее применение 3-уровневого `StrategyPlaybook` (`?preserve_pins=true`) |
+| `GET /api/v1/forensics/status` | Состояние локального сегментированного спула `seg-*.jsonl` / `dec-*.jsonl` |
+| `POST /api/v1/forensics/seal` | Принудительное запечатывание текущих `active.jsonl` сегментов для немедленной загрузки по HWM |
+| `GET /api/v1/xray` | Побайтовая анатомия последних 32 рукопожатий (`Packet X-Ray`) |
+| `GET / POST /api/v1/bans` | Срез ядерного щита, ручная/пакетная фильтрация, `unban`, `purge-auto`, `load-scanners`, `cgnat-hint` |
+| `GET / PATCH /api/v1/config` | Чтение и горячая RAM-калибровка параметров тракта, пула 12 профилей, авто-бана, QUIC и форензики |
+
+### Аналитический сервис `frontier-analytics` (`:9910`)
+| Метод и путь | Описание |
+| :--- | :--- |
+| `GET /healthz` | Статус Native TCP коннекта к ClickHouse (`:9000`), `HWM` загруженных сегментов, `.mmdb` и `lag_bytes` (`0` запросов к БД) |
+| `GET /api/v1/facets` | Справочники уникальных `ASN`, стран, `SNI` и клиентских ОС из ClickHouse для конструктора фильтров |
+| `POST /api/v1/query` | Ретроспективный аналитический срез: таймлайн, группировка по `ASN`/`BGP`/подсетям/профилям, паттерны `H1–H18`, `dec` и паспорта |
+| `POST /api/v1/export` | Потоковая выгрузка отфильтрованного среза из ClickHouse в форматах `CSV` или `NDJSON` (`.jsonl`) |
+| `POST /api/v1/ingest/trigger` | Внеочередной запуск HWM-загрузки запечатанных сегментов `seg` и `dec` в ClickHouse |
+| `GET /api/v1/playbook/recommendations` | Расчёт 3-уровневого Cross-ASN `StrategyPlaybook` (`subnet_24` + `bgp_umbrella` + `global_preferred_strategy`) |
+| `POST /api/v1/playbook/push` | Обогащение и прямая отправка рассчитанного Playbook в ядро `frontier` (`?preserve_pins=true`) |
+| `GET / PUT /api/v1/playbook/config` | Управление режимом автопилота `Auto-Sync` / `Advisory`, порогом `min_samples` и интервалом синхронизации |
+
+---
+
+## Сборка, CI и проверка покрытия тестами (`>= 90%+` во всех 3 крейтах)
+
+GitHub Actions пайплайн [`.github/workflows/ci.yml`](.github/workflows/ci.yml) проверяет все три сервиса (`frontier`, `frontier-analytics`, `frontier-web`): `rustfmt`, `clippy -D warnings`, синтаксис `app.js` и схемы Grafana, `cargo test --release` (включая гейт `0` heap-аллокаций на горячем пути), покрытие `cargo llvm-cov --fail-under-lines 90` для каждого крейта и сборку всех трёх multi-stage Alpine Docker-образов.
+
+```bash
+# 1. Форматирование и строгий линтинг Clippy (0 предупреждений во всех 3 крейтах)
+cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings
+cargo fmt --manifest-path frontier-analytics/Cargo.toml --all -- --check && cargo clippy --manifest-path frontier-analytics/Cargo.toml --all-targets -- -D warnings
+cargo fmt --manifest-path frontier-web/Cargo.toml --all -- --check && cargo clippy --manifest-path frontier-web/Cargo.toml --all-targets -- -D warnings
+
+# 2. Релизные тесты + проверка 0 heap-аллокаций на горячем пакетном пути
+cargo test --release
+cargo test --manifest-path frontier-analytics/Cargo.toml --release
+cargo test --manifest-path frontier-web/Cargo.toml --release
+
+# 3. Жёсткий гейт покрытия llvm-cov (>= 90% Lines для каждого сервиса)
+cargo llvm-cov --summary-only --fail-under-lines 90
+cargo llvm-cov --manifest-path frontier-analytics/Cargo.toml --summary-only --fail-under-lines 90
+cargo llvm-cov --manifest-path frontier-web/Cargo.toml --summary-only --fail-under-lines 90
+```
+
+Подробный архитектурный доклад по всем подсистемам: **[`FRONTIER_REPORT.ru.md`](FRONTIER_REPORT.ru.md)** ([English](FRONTIER_REPORT.md)).

@@ -1,0 +1,32 @@
+[package]
+name = "frontier-analytics"
+version = "1.1.2"
+edition = "2024"
+description = "Headless ClickHouse Native TCP (:9000) HWM Segment Loader, Offline MMDB ASN Enricher, Query-Driven Analytics API & Strategy Playbook Engine for Frontier"
+license = "MIT"
+
+[lib]
+name = "frontier_analytics"
+path = "src/lib.rs"
+
+[[bin]]
+name = "frontier-analytics"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4.5", features = ["derive", "env"] }
+klickhouse = "0.17"
+libc = "0.2"
+maxminddb = "0.27"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"

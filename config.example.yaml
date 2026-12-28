@@ -1,0 +1,243 @@
+# Frontier — Active L3/L4 Network Perimeter Defense, Middlebox Resilience & Transport Session Integrity Engine for HAProxy (IPv4 + IPv6)
+log_level: "info" # trace | debug | info | warn | error
+
+nfqueue:
+  enabled: true
+  queue_num: 200
+  max_queue_len: 4096
+  netlink_rcvbuf_bytes: 4194304
+  # Fail-Open: if the daemon stops or restarts, :443 traffic continues flowing directly to HAProxy
+  fail_open: true
+  # Packet fwmark applied to SOCK_RAW segments (matched by output chain priority -401 -> notrack)
+  fwmark: 0x40000000
+  # Conntrack mark handing verified sessions over to the direct kernel fast-path
+  ct_bypass_mark: 0x00040000
+  # Per-flow packet ceiling before mandatory handoff to kernel fast-path
+  packet_ceiling: 256
+  # Automatically manage isolated `table ip/ip6 frontier` without flushing global host ruleset
+  auto_nft: true
+  table_name: "frontier"
+
+targets:
+  # Internal IPv4 of the HAProxy container (or public host IP when using host networking)
+  ips:
+    - "172.28.0.10"
+  # Optional HAProxy IPv6 addresses (automatically enables isolated `table ip6 frontier`)
+  ipv6_ips: []
+  ports:
+    - 443
+  # Trusted internal & VPN subnets routed directly via kernel fast-path
+  internal_bypass_cidrs:
+    - "172.28.0.0/16"
+    - "10.0.0.0/8"
+    - "100.64.0.0/10"
+  internal_bypass_ipv6_cidrs:
+    - "fe80::/10"
+    - "fc00::/7"
+  # Excluded tunnel interface prefixes (active in host netns mode)
+  exclude_ifaces:
+    - "wg*"
+    - "tailscale*"
+  # Attach local input/output hooks (required for `network_mode: "service:haproxy"` and host mode)
+  include_local_hooks: true
+
+syn_limiter:
+  # Pre-conntrack kernel SYN-flood protection on :443
+  enabled: true
+  rate_per_minute: 300
+  burst: 60
+  entry_timeout: "1m"
+  exclude_cidrs:
+    - "127.0.0.0/8"
+    - "10.0.0.0/8"
+    - "100.64.0.0/10"
+    - "172.16.0.0/12"
+    - "192.168.0.0/16"
+  exclude_ipv6_cidrs:
+    - "::1/128"
+    - "fe80::/10"
+    - "fc00::/7"
+  # Static CIDR blocklist dropped in prerouting_raw prior to conntrack
+  block_cidrs: []
+  block_ipv6_cidrs: []
+
+ban:
+  # Active kernel IP/CIDR shield (@ban_ips / @ban_cidrs in prerouting_raw before conntrack + NFQUEUE drop)
+  enabled: true
+  auto_ban_enabled: true
+  # Auto-ban duration ("1h", "24h", "7d", or "0s" / "permanent")
+  auto_ban_ttl: "24h"
+  strike_window: "10m"
+  # Auto-ban for non-TLS payloads (plain HTTP, SSH, binary scanners) on :443 (0 = disabled)
+  non_tls_strikes: 2
+  # Auto-ban for direct IP TLS scans without SNI (Shodan, Censys, ZGrab2) (0 = disabled)
+  missing_sni_strikes: 3
+  # Auto-ban for enumerating unauthorized SNI hosts outside sni_domains / bypass_sni_domains / allowed_sni_suffixes (0 = disabled)
+  foreign_sni_strikes: 3
+  # Auto-ban for repeated half-open TCP SYN bursts (0 = disabled)
+  syn_flood_strikes: 3
+  # H13: First-packet auto-ban for stateless raw-socket SYN scanners (masscan / zmap via ΔTTL=191/127, 0 = disabled)
+  stateless_syn_strikes: 1
+  # H18: Auto-ban for drip / slowloris TLS scanners abandoning incomplete ClientHello handshakes (0 = disabled)
+  incomplete_ch_strikes: 4
+  allowed_sni_suffixes:
+    - "example.com"
+  whitelist_cidrs:
+    - "127.0.0.0/8"
+    - "10.0.0.0/8"
+    - "100.64.0.0/10"
+    - "172.16.0.0/12"
+    - "192.168.0.0/16"
+    - "::1/128"
+    - "fe80::/10"
+    - "fc00::/7"
+  persist_path: "/var/lib/frontier/bans.json"
+  # Two-factor CGNAT immunity: verified multi-subscriber mobile carrier gateways are protected from false auto-bans
+  cgnat_immunity_enabled: true
+  cgnat_immunity_ttl: "4h"
+
+desync:
+  # Domains protected with 4-stage L3/L4 handshake integrity & WebSocket/HTTP2 burst shaping
+  sni_domains:
+    - "example.com"
+    - "ws.example.com"
+    - "www.example.com"
+  # Domains immediately promoted to direct kernel fast-path upon SNI verification
+  bypass_sni_domains:
+    - "id.example.com"
+    - "files.example.com"
+    - "api.example.com"
+  # JA4 Stealth Cloaking: synthetic bots and active probes are transparently routed to standard HTTPS backend
+  anti_prober_cloaking: true
+  # Auto-Calibrated TTL + PAWS Decoy: bounded-TTL control segments with RFC 7323 TSval shift (-2^31)
+  ttl_paws_decoy: true
+  # RTT-adaptive micro-pacing of outbound segments in a dedicated zero-alloc timing wheel
+  micro_pacing_enabled: true
+  micro_pace_min_us: 800
+  micro_pace_max_us: 2200
+  # Dynamic randomization of windows and segment lengths against statistical session profiling
+  randomize: true
+  # polymorphic (UCB1 + 3-Level Cross-ASN Playbook + Causal DAG across 12 profiles)
+  # or explicit profile: single-hole | disorder-reverse | dual-hole | multi-slice |
+  # record-guillotine | paced-checkerboard | paws-teardown | window-cascade |
+  # decoy-free-microslice | ccs-ack-gate | jitter-frame-morph | inorder-record-step
+  strategy: "polymorphic"
+  enabled_strategies:
+    - "single_hole"
+    - "disorder_reverse"
+    - "dual_hole"
+    - "multi_slice"
+    - "record_guillotine"
+    - "paced_checkerboard"
+    - "paws_teardown"
+    - "window_cascade"
+    - "decoy_free_microslice"
+    - "ccs_ack_gate"
+    - "jitter_frame_morph"
+    - "inorder_record_step"
+  # Stage 1: Initial unscaled SYN+ACK receive window shaping (14..42 B)
+  synack_window: 24
+  synack_window_min: 14
+  synack_window_max: 42
+  # Stage 2: Metered scaled ACK window opening during TLS record header reception
+  two_stage_split: true
+  # Stage 3: Lossless (0 RTO) outbound ServerHello segmentation
+  desync_server_hello: true
+  # Stage 4: Sub-MSS shaping of initial 64 KiB (or 48 packets) of server responses before fast-path handoff (`0` = disabled)
+  outbound_shaping_bytes: 65536
+  outbound_shaping_packets: 48
+  outbound_split_min_payload: 160
+  outbound_shaping_ttl: "60s"
+  # Must remain >= 1 so iOS/Android stacks never enter Zero-Window Probe backoff
+  clamped_ack_window: 2
+  clamped_ack_window_min: 1
+  clamped_ack_window_max: 4
+  hole_start: 100
+  hole_end: 200
+  sni_anchored_hole: true
+  hole_len_min: 56
+  hole_len_max: 144
+  hole_jitter: 32
+  multi_slice_min: 41
+  multi_slice_max: 113
+  flow_ttl: "15s"
+  # Post-handshake lifetime of recorded client TTL/HopLimit baseline for forged TCP RST/FIN rejection
+  rst_guard_ttl: "1h"
+  max_flows: 65536
+
+heuristics:
+  enabled: true
+  # Proactive NF_DROP rejection of forged TCP RST and TCP FIN injections via IP TTL / IPv6 HopLimit delta
+  # and negotiated RFC 7323 TSopt invariants across the entire connection lifetime
+  drop_spoofed_rst: true
+  drop_spoofed_fin: true
+  rst_ttl_delta_threshold: 5
+  syn_burst_threshold: 24
+  hole_stall_retransmits: 3
+  # Active scanner detection (non-TLS payloads, missing SNI, IP-literal SNI)
+  detect_active_probers: true
+  # H8: Replay-probe detection via 32-byte ClientHello.Random ring filter
+  detect_replay_probes: true
+  # H9: Passive L3/L4 OS fingerprint (TCP SYN) cross-validation against TLS JA4
+  detect_os_mismatch: true
+  # H13: Stateless raw-SYN scanner detector (masscan / zmap: SYN TTL=255-h vs OS RST TTL=64/128-h)
+  detect_stateless_syn_scanner: true
+  # H11: Automatic 30-min subnet fallback from degraded QUIC (UDP :443) to TCP/H2 in 0 ms via ICMP Port Unreachable
+  smart_quic_circuit_breaker: true
+  # Adaptive 12-arm UCB1 profile selection with exponential time-decay across /24 and /48 subnets
+  subnet_bandit: true
+  # Persistence paths for real-time reflex state (Unix-TTL matrix) and L2 StrategyPlaybook
+  persist_path: "/var/lib/frontier/reflex-state.json"
+  playbook_path: "/var/lib/frontier/playbook.json"
+
+quic:
+  # QUIC / HTTP/3 protection mode on UDP :443:
+  #   "protect"           — UDP scanner filtering + bounded-TTL QUIC Long-Header control datagram (RFC 9000 AEAD safe) + ct_bypass fast-path
+  #   "passthrough"       — direct UDP :443 pass-through without NFQUEUE (kernel @ban_ips/@ban_cidrs shield still applies)
+  #   "fast-fallback-tcp" — immediate ICMP port-unreachable on UDP :443 triggering 0 ms client fallback to TCP/H2
+  mode: "protect"
+  decoy_enabled: true
+
+forensics:
+  # Segmented forensic passport spool (`forensics/seg-*.jsonl`) and reflex decision journal (`decisions/dec-*.jsonl`)
+  enabled: true
+  dir: "/var/lib/frontier/forensics"
+  decisions_dir: "/var/lib/frontier/decisions"
+  max_disk_mb: 256
+  max_files: 96
+  # Sampling ratio 1:N for healthy handshakes (1 = 100%; all H1-H18 anomalies, scanners, and `dec` records are logged at 100%)
+  ok_sample_rate: 1
+  flush_interval_ms: 2000
+  # Atomic sealing of active.jsonl -> seg-<ts>.jsonl for High-Water Mark ingestion by frontier-analytics
+  segment_rotate_secs: 300
+  segment_max_mb: 16
+
+alerts:
+  # Incident notifications via Telegram Bot API and/or custom JSON Webhook on threat escalation, forged RST/FIN waves, and auto-bans
+  enabled: false
+  telegram_bot_token: null
+  telegram_chat_id: null
+  webhook_url: null
+  cooldown_secs: 120
+  alert_on_threat: true
+  alert_on_rst_wave: true
+  alert_on_autoban: true
+
+proxy_protocol:
+  # Transparent parsing of inbound HAProxy PROXY protocol v1 and v2 headers
+  parse_inbound: true
+  relay:
+    enabled: false
+    listen: "0.0.0.0:8444"
+    upstream: "172.28.0.10:8443"
+    outbound_version: "v2" # none | v1 | v2
+    randomize_initial_writes: true
+    chunk_min: 37
+    chunk_max: 131
+
+observability:
+  enabled: true
+  listen: "0.0.0.0:9104"
+  # Secret Bearer / X-API-Key token (constant-time verification) protecting the internal control API
+  api_token: null
+  cors_origin: "*"

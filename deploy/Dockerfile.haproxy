@@ -1,0 +1,5 @@
+FROM alpine:3.21
+
+RUN apk add --no-cache haproxy ca-certificates
+
+ENTRYPOINT ["haproxy", "-f", "/usr/local/etc/haproxy/haproxy.cfg", "-W", "-db"]

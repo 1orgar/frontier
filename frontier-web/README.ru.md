@@ -1,0 +1,66 @@
+# Frontier Web v1.1.2 (`frontier-web`)
+
+> **Язык:** [English](README.md) · **Русский**
+
+Адаптивная десктопная и мобильная (PWA) веб-консоль мониторинга сетевого периметра и устойчивости к транзитным middlebox-узлам, сборщик временных рядов телеметрии, асинхронный GeoIP/ASN-обогатитель и **OIDC (PKCE S256) / HS256 JWT** BFF-контроллер для **Frontier** и **Frontier Analytics** на чистом **Rust** (`0` внешних крипто-зависимостей, `0` npm/frontend-фреймворков).
+
+| Вход по OIDC / SSO (`Authorization Code + PKCE S256`) | Главная панель (`12` профилей, `18` детекторов, осциллограммы) |
+| :---: | :---: |
+| ![OIDC SSO Login](../docs/assets/ui-login.png) | ![Overview](../docs/assets/ui-overview.png) |
+
+---
+
+## Ключевые возможности (`v1.1.2`)
+
+- **Двуязычная локализация `EN` / `RU` по региону браузера (`EN` по умолчанию)**:
+  - По умолчанию интерфейс открывается на английском языке (`EN`) и автоматически включает русский язык (`RU`), если основная локаль или регион браузера — русский (`ru`, `ru-RU`, `-RU`), с мгновенным переключателем `EN` / `RU` в шапке и сохранением выбора в `localStorage`.
+- **OIDC / SSO (`Authorization Code + PKCE S256`) и собственная криптография (`src/oidc.rs`, `src/crypto.rs`, `src/auth.rs`)**:
+  - Нативная поддержка OpenID Connect Discovery (`.well-known/openid-configuration`), `PKCE S256`, проверки `state` / `nonce`, `client_secret_basic` / `post` / `none`, фильтрации по ролям/пользователям (`FRONTIER_WEB_OIDC_ALLOWED_ROLES` / `ALLOWED_USERS`), RP-Initiated Logout и отключения локального пароля (`FRONTIER_WEB_LOCAL_AUTH=false`).
+  - Zero-dependency реализация `SHA-256`, `HMAC-SHA256`, `PBKDF2-HMAC-SHA256` и **RFC 7519 HS256 JWT** с серверным отзывом `jti`, CSRF-защитой (`X-Frontier-Web`) и защитой от брутфорса.
+- **Интерактивные Retina-осциллограммы с персистентностью (`static/app.js`, `src/collector.rs`)**:
+  - Часовой кольцевой буфер (`1800` точек с шагом `2 с`, опциональное сохранение на диск `FRONTIER_WEB_TIMESERIES_PATH`) с фильтрацией серий по клику на легенду в стиле Grafana (`solo` и `Cmd/Ctrl + Click`) и кнопкой живой паузы `Live 2s`.
+- **6 рабочих разделов оператора**:
+  1. **Обзор**: 6 KPI-карточек, двухканальные осциллограммы, матрица `SNI`, распределение **12 профилей шейпинга (`S1–S12`)**, все **18 детекторов (`H1–H18`)** и таблица подсетей `/24 & /48` с раскрытием в реальные IP, страну/флаг, провайдера и быстрым переходом в Playbook / Аналитику.
+  2. **Рентген (`Packet X-Ray`)**: побайтовая шкала нарезки последних 32 TCP/TLS и UDP/QUIC рукопожатий (`SYN+ACK win`, `SNI`, контрольные `TTL+PAWS` сегменты, `MicroPacer`, `JA4`, `ECH`).
+  3. **Аналитика (условный раздел при подключённом `frontier-analytics`)**: три архитектурные вкладки (`📊 Срез и Дашборд`, `🧠 Playbook стратегий` с 3-уровневым Cross-ASN Warm-Start и сохранением остаточного TTL правил при Auto-Sync, `🔬 Паспорта и журнал dec`), `0` фоновых запросов к ClickHouse, экспорт CSV/JSONL.
+  4. **Защита**: ручная и пакетная блокировка IP/CIDR в `@ban_ips` / `@ban_cidrs` (с двухшаговым подтверждением опасных действий), пресет 23 CIDR глобальных сканеров, настройка страйков (включая `H13` и `H18`) и радар сканеров.
+  5. **Параметры**: горячая RAM-калибровка (`⚡ RAM-ПАТЧ АКТИВЕН` + нижняя панель несохранённых изменений), управление пулом 12 профилей, QUIC, форензикой, алертами и экспорт готового `frontier.yaml`.
+  6. **Журнал**: объединённый поток событий периметра, аномалий и аудита с копированием IP/CIDR в 1 клик и экспортом JSON.
+
+---
+
+## Переменные окружения
+
+| Переменная | По умолчанию | Описание |
+| :--- | :--- | :--- |
+| `FRONTIER_WEB_LISTEN` | `0.0.0.0:9900` | Адрес и порт веб-интерфейса |
+| `FRONTIER_API_URL` | `http://172.28.0.10:9104` | Внутренний URL API ядра `frontier` |
+| `FRONTIER_API_TOKEN` | — | Секретный Bearer-токен для запросов BFF -> `frontier` |
+| `FRONTIER_ANALYTICS_URL` | — | Опциональный URL `frontier-analytics` (`http://172.28.0.13:9910`); если пусто — раздел «Аналитика» скрыт |
+| `FRONTIER_ANALYTICS_TOKEN` | — | Bearer-токен для запросов BFF -> `frontier-analytics` |
+| `FRONTIER_WEB_LOCAL_AUTH` | `true` | Разрешить локальный вход по логину/паролю (`false` = только OIDC SSO) |
+| `FRONTIER_WEB_USER` | `admin` | Логин локального администратора |
+| `FRONTIER_WEB_PASSWORD` | `frontier-admin` | Пароль локального администратора |
+| `FRONTIER_WEB_JWT_SECRET` | случайный 256-бит ключ | Секрет подписи JWT (`HS256`, рекомендуется `>= 32` символов) |
+| `FRONTIER_WEB_JWT_TTL_SECS` | `43200` (`12 ч`) | Срок действия JWT-сессии |
+| `FRONTIER_WEB_OIDC_ISSUER` | — | URL OIDC Issuer (напр. `https://auth.example.com`) |
+| `FRONTIER_WEB_OIDC_CLIENT_ID` | — | `client_id` OIDC-приложения |
+| `FRONTIER_WEB_OIDC_CLIENT_SECRET` | — | Опциональный `client_secret` (не требуется для Public PKCE клиента) |
+| `FRONTIER_WEB_OIDC_REDIRECT_URI` | авто из `Host` | Явный Redirect URI (`/api/auth/oidc/callback`) |
+| `FRONTIER_WEB_OIDC_POST_LOGOUT_REDIRECT_URI` | — | URL возврата после RP-Initiated Logout |
+| `FRONTIER_WEB_OIDC_ALLOWED_ROLES` | — | CSV-список разрешённых ролей OIDC (пусто = любой аутентифицированный пользователь IdP) |
+| `FRONTIER_WEB_OIDC_ALLOWED_USERS` | — | CSV-список разрешённых email / username / `sub` |
+| `FRONTIER_WEB_TIMESERIES_PATH` | — | Опциональный путь JSON-файла для сохранения часовой осциллограммы между рестартами |
+| `FRONTIER_WEB_POLL_MS` | `2000` | Интервал опроса `frontier` (мс, минимум `250`) |
+| `FRONTIER_WEB_LOG_LEVEL` | `info` | Уровень логирования (`trace`, `debug`, `info`, `warn`, `error`) |
+
+---
+
+## Проверка качества и покрытия тестами (`>= 90%`)
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
+node --check static/app.js
+cargo llvm-cov --summary-only --fail-under-lines 90
+```

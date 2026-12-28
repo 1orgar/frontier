@@ -1,0 +1,659 @@
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+pub const NUM_STRATEGIES: usize = 12;
+pub const ALL_STRATEGIES_MASK: u16 = 0x0FFF;
+pub const ANTI_FREEZE_MASK: u16 = 0x0FF8;
+
+pub const ALL_STRATEGIES: [&str; NUM_STRATEGIES] = [
+    "single_hole",
+    "disorder_reverse",
+    "dual_hole",
+    "multi_slice",
+    "record_guillotine",
+    "paced_checkerboard",
+    "paws_teardown",
+    "window_cascade",
+    "decoy_free_microslice",
+    "ccs_ack_gate",
+    "jitter_frame_morph",
+    "inorder_record_step",
+];
+
+#[inline]
+pub fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[inline]
+pub fn is_scanner_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "stateless_syn_scanner"
+            | "cloaked_probe"
+            | "scanner_payload"
+            | "correlated_followup_probe"
+            | "incomplete_ch_drip"
+    )
+}
+
+#[inline]
+pub fn is_failure_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "synack_blackhole"
+            | "post_ch_blackhole"
+            | "hole_stall"
+            | "byte_budget_freeze"
+            | "spoofed_rst"
+            | "spoofed_fin"
+            | "decoy_ttl_overreach"
+            | "rwnd_zero_clamp"
+            | "ack_ahead_of_snd_nxt"
+    )
+}
+
+/// Detects an operator Gi-LAN SYN-Proxy / Split-TCP LTE-PEP splice where the carrier gateway
+/// originates/proxies TCP `SYN` with `Initial TTL = 255` (`recorded_ttl > 200`), while subsequent
+/// subscriber packets arrive with `Initial TTL = 64` or `128` (`1..=128`) from `0..=8` hops behind the gateway.
+#[inline]
+pub const fn is_carrier_syn_proxy_splice(recorded_ttl: u8, pkt_ttl: u8) -> bool {
+    if recorded_ttl <= 200 || pkt_ttl == 0 || pkt_ttl > 128 {
+        return false;
+    }
+    let pep_hops = 255 - (recorded_ttl as i16);
+    let sub_init: i16 = if pkt_ttl <= 64 { 64 } else { 128 };
+    let sub_hops = sub_init - (pkt_ttl as i16);
+    sub_hops >= pep_hops && (sub_hops - pep_hops) <= 8
+}
+
+/// Evaluates whether a forensic event represents a genuine delivery failure, filtering out
+/// historical `spoofed_rst` / `spoofed_fin` events triggered by a legitimate Carrier Gi-LAN SYN-Proxy splice.
+#[inline]
+pub fn is_effective_failure_row(kind: &str, syn_ttl: u8, anomaly_ttl: u8) -> bool {
+    if !is_failure_kind(kind) {
+        return false;
+    }
+    if matches!(kind, "spoofed_rst" | "spoofed_fin")
+        && is_carrier_syn_proxy_splice(syn_ttl, anomaly_ttl)
+    {
+        return false;
+    }
+    true
+}
+
+#[inline]
+pub fn is_ok_kind(kind: &str) -> bool {
+    matches!(kind, "handshake_ok" | "quic_protected" | "burst_shaped_ok")
+}
+
+/// Raw JSONL line produced by `frontier` in `forensics/seg-*.jsonl`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RawForensicRecord {
+    #[serde(default)]
+    pub id: u64,
+    pub ts_ms: u64,
+    pub kind: String,
+    #[serde(default)]
+    pub is_anomaly: bool,
+    pub client_ip: String,
+    pub subnet: String,
+    #[serde(default)]
+    pub os: String,
+    #[serde(default)]
+    pub sni: String,
+    #[serde(default)]
+    pub strategy: Option<String>,
+    #[serde(default)]
+    pub syn_ttl: u8,
+    #[serde(default)]
+    pub anomaly_ttl: u8,
+    #[serde(default)]
+    pub delta_ttl: i16,
+    #[serde(default)]
+    pub syn_rtt_ms: u16,
+    #[serde(default)]
+    pub synack_win: u16,
+    #[serde(default)]
+    pub shaped_bytes: u32,
+    #[serde(default)]
+    pub retransmits: u8,
+    #[serde(default)]
+    pub ja4_bucket: u8,
+    #[serde(default)]
+    pub flags: Vec<String>,
+    #[serde(default)]
+    pub proto_sig: String,
+    #[serde(default)]
+    pub sample: String,
+}
+
+/// Raw JSONL line produced by `frontier` in `decisions/dec-*.jsonl`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RawDecisionRecord {
+    pub dec_seq: u64,
+    pub ts_ms: u64,
+    pub subnet: String,
+    pub client_ip: String,
+    pub trigger: String,
+    pub old_strategy: String,
+    pub new_strategy: String,
+    #[serde(default)]
+    pub local_veto_mask: u16,
+    #[serde(default)]
+    pub boost_128k: bool,
+    #[serde(default)]
+    pub pep_mode: bool,
+    #[serde(default)]
+    pub quic_breaker: bool,
+    #[serde(default)]
+    pub rtt_ms: u16,
+}
+
+/// Enriched ClickHouse native block row for `frontier.forensic_events`.
+#[derive(klickhouse::Row, Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ForensicChRow {
+    pub ts_ms: u64,
+    pub id: u64,
+    pub kind: String,
+    pub is_anomaly: u8,
+    pub client_ip: String,
+    pub subnet: String,
+    pub asn: u32,
+    pub as_org: String,
+    pub country: String,
+    pub os: String,
+    pub sni: String,
+    pub strategy: String,
+    pub syn_ttl: u8,
+    pub anomaly_ttl: u8,
+    pub delta_ttl: i16,
+    pub syn_rtt_ms: u16,
+    pub synack_win: u16,
+    pub shaped_bytes: u32,
+    pub retransmits: u8,
+    pub ja4_bucket: u8,
+    pub flags: Vec<String>,
+    pub proto_sig: String,
+    pub sample: String,
+    pub segment_name: String,
+}
+
+impl ForensicChRow {
+    pub fn from_raw(
+        raw: RawForensicRecord,
+        asn: u32,
+        as_org: String,
+        country: String,
+        segment_name: String,
+    ) -> Self {
+        Self {
+            ts_ms: raw.ts_ms,
+            id: raw.id,
+            kind: raw.kind,
+            is_anomaly: u8::from(raw.is_anomaly),
+            client_ip: raw.client_ip,
+            subnet: raw.subnet,
+            asn,
+            as_org,
+            country,
+            os: raw.os,
+            sni: raw.sni,
+            strategy: raw.strategy.unwrap_or_default(),
+            syn_ttl: raw.syn_ttl,
+            anomaly_ttl: raw.anomaly_ttl,
+            delta_ttl: raw.delta_ttl,
+            syn_rtt_ms: raw.syn_rtt_ms,
+            synack_win: raw.synack_win,
+            shaped_bytes: raw.shaped_bytes,
+            retransmits: raw.retransmits,
+            ja4_bucket: raw.ja4_bucket,
+            flags: raw.flags,
+            proto_sig: raw.proto_sig,
+            sample: raw.sample,
+            segment_name,
+        }
+    }
+}
+
+/// Enriched ClickHouse native block row for `frontier.strategy_decisions`.
+#[derive(klickhouse::Row, Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DecisionChRow {
+    pub ts_ms: u64,
+    pub dec_seq: u64,
+    pub subnet: String,
+    pub client_ip: String,
+    pub asn: u32,
+    pub as_org: String,
+    pub country: String,
+    pub trigger: String,
+    pub old_strategy: String,
+    pub new_strategy: String,
+    pub local_veto_mask: u16,
+    pub boost_128k: u8,
+    pub pep_mode: u8,
+    pub quic_breaker: u8,
+    pub rtt_ms: u16,
+    pub segment_name: String,
+}
+
+impl DecisionChRow {
+    pub fn from_raw(
+        raw: RawDecisionRecord,
+        asn: u32,
+        as_org: String,
+        country: String,
+        segment_name: String,
+    ) -> Self {
+        Self {
+            ts_ms: raw.ts_ms,
+            dec_seq: raw.dec_seq,
+            subnet: raw.subnet,
+            client_ip: raw.client_ip,
+            asn,
+            as_org,
+            country,
+            trigger: raw.trigger,
+            old_strategy: raw.old_strategy,
+            new_strategy: raw.new_strategy,
+            local_veto_mask: raw.local_veto_mask,
+            boost_128k: u8::from(raw.boost_128k),
+            pep_mode: u8::from(raw.pep_mode),
+            quic_breaker: u8::from(raw.quic_breaker),
+            rtt_ms: raw.rtt_ms,
+            segment_name,
+        }
+    }
+}
+
+#[derive(klickhouse::Row, Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HwmChRow {
+    pub stream: String,
+    pub last_segment: String,
+    pub last_seq: u64,
+    pub rows_ingested: u64,
+    pub updated_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HwmState {
+    pub forensics_segment: String,
+    pub forensics_seq: u64,
+    pub forensics_rows: u64,
+    pub decisions_segment: String,
+    pub decisions_seq: u64,
+    pub decisions_rows: u64,
+    pub updated_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupByDim {
+    #[default]
+    Asn,
+    Strategy,
+    Subnet,
+    Sni,
+    Os,
+    Timeline,
+    TtlClusters,
+    ScannerSigs,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QueryRequest {
+    pub from_ms: Option<u64>,
+    pub to_ms: Option<u64>,
+    pub strategies: Vec<String>,
+    pub kinds: Vec<String>,
+    pub anomalies_only: bool,
+    pub exclude_scanners: bool,
+    pub scanners_only: bool,
+    pub asn: Option<u32>,
+    pub country: Option<String>,
+    pub subnet_or_ip: Option<String>,
+    pub sni: Option<String>,
+    pub os: Option<String>,
+    pub proto_sig: Option<String>,
+    pub min_shaped_bytes: Option<u32>,
+    pub group_by: GroupByDim,
+    pub limit: usize,
+}
+
+impl Default for QueryRequest {
+    fn default() -> Self {
+        let now = now_unix_ms();
+        Self {
+            from_ms: Some(now.saturating_sub(24 * 3_600_000)),
+            to_ms: Some(now.saturating_add(60_000)),
+            strategies: Vec::new(),
+            kinds: Vec::new(),
+            anomalies_only: false,
+            exclude_scanners: false,
+            scanners_only: false,
+            asn: None,
+            country: None,
+            subnet_or_ip: None,
+            sni: None,
+            os: None,
+            proto_sig: None,
+            min_shaped_bytes: None,
+            group_by: GroupByDim::Asn,
+            limit: 120,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct QuerySummary {
+    pub total_events: u64,
+    pub ok_events: u64,
+    pub fail_events: u64,
+    pub anomaly_events: u64,
+    pub scanner_events: u64,
+    pub win_rate_pct: f64,
+    pub unique_ips: u64,
+    pub unique_subnets: u64,
+    pub unique_asns: u64,
+    pub query_elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GroupedRow {
+    pub key: String,
+    pub label: String,
+    pub asn: u32,
+    pub country: String,
+    pub total: u64,
+    pub ok: u64,
+    pub fail: u64,
+    pub anomalies: u64,
+    pub scanners: u64,
+    pub win_rate_pct: f64,
+    pub avg_rtt_ms: u16,
+    pub avg_retransmits: f64,
+    pub best_strategy: String,
+    #[serde(default)]
+    pub subnets_count: u64,
+    #[serde(default)]
+    pub subnets: Vec<String>,
+    #[serde(default)]
+    pub bgp_prefixes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StrategyPerfRow {
+    pub strategy: String,
+    pub ok: u64,
+    pub fail: u64,
+    pub win_rate_pct: f64,
+    pub avg_retransmits: f64,
+    pub avg_rtt_ms: u16,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FreezeBucketRow {
+    pub range_label: String,
+    pub count: u64,
+    pub min_bytes: u32,
+    pub max_bytes: u32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TtlClusterRow {
+    pub delta: i16,
+    pub classification: String,
+    pub count: u64,
+    pub sample_ip: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DiscoveredPattern {
+    pub code: String,
+    pub severity: String,
+    pub title: String,
+    pub evidence: String,
+    pub recommendation: String,
+    pub events_count: u64,
+    pub affected_targets: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AsnFacet {
+    pub asn: u32,
+    pub as_org: String,
+    pub country: String,
+    pub events: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FacetsResponse {
+    pub min_ts_ms: u64,
+    pub max_ts_ms: u64,
+    pub total_events: u64,
+    pub total_decisions: u64,
+    pub asns: Vec<AsnFacet>,
+    pub countries: Vec<String>,
+    pub snis: Vec<String>,
+    pub kinds: Vec<String>,
+    pub os_list: Vec<String>,
+    pub proto_sigs: Vec<String>,
+    pub strategies: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TimelineBucket {
+    pub ts_ms: u64,
+    pub ok: u64,
+    pub fail: u64,
+    pub anomalies: u64,
+    pub scanners: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct KindCountRow {
+    pub kind: String,
+    pub count: u64,
+}
+
+pub fn choose_timeline_step_ms(from_ms: Option<u64>, to_ms: Option<u64>) -> u64 {
+    let span = match (from_ms, to_ms) {
+        (Some(f), Some(t)) if t > f => t - f,
+        (Some(f), None) => now_unix_ms().saturating_sub(f),
+        _ => 24 * 3_600_000,
+    };
+    if span <= 6 * 3_600_000 {
+        300_000 // 5m
+    } else if span <= 48 * 3_600_000 {
+        1_800_000 // 30m
+    } else if span <= 14 * 24 * 3_600_000 {
+        7_200_000 // 2h
+    } else {
+        21_600_000 // 6h
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct QueryResponse {
+    pub summary: QuerySummary,
+    pub group_by: GroupByDim,
+    pub grouped_rows: Vec<GroupedRow>,
+    pub strategy_matrix: Vec<StrategyPerfRow>,
+    pub freeze_buckets: Vec<FreezeBucketRow>,
+    pub ttl_clusters: Vec<TtlClusterRow>,
+    pub discovered_patterns: Vec<DiscoveredPattern>,
+    pub decisions: Vec<DecisionChRow>,
+    pub events: Vec<ForensicChRow>,
+    #[serde(default)]
+    pub timeline_step_ms: u64,
+    #[serde(default)]
+    pub timeline: Vec<TimelineBucket>,
+    #[serde(default)]
+    pub kind_breakdown: Vec<KindCountRow>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PlaybookRule {
+    pub cidr: String,
+    #[serde(default)]
+    pub asn: u32,
+    #[serde(default)]
+    pub as_org: String,
+    #[serde(default)]
+    pub country: String,
+    #[serde(default)]
+    pub bgp_prefix: String,
+    #[serde(default)]
+    pub rule_scope: String,
+    #[serde(default)]
+    pub allowed_strategies_mask: u16,
+    #[serde(default)]
+    pub preferred_strategy: Option<String>,
+    #[serde(default)]
+    pub force_128k_boost: bool,
+    #[serde(default)]
+    pub operator_pinned: bool,
+    #[serde(default)]
+    pub expires_unix_ms: u64,
+    #[serde(default)]
+    pub sample_count: u64,
+    #[serde(default)]
+    pub win_rate_pct: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StrategyPlaybook {
+    pub version: u64,
+    pub generated_unix_ms: u64,
+    pub based_on_dec_hwm: u64,
+    pub source: String,
+    pub global_allowed_mask: u16,
+    pub global_preferred_strategy: Option<String>,
+    pub rules: Vec<PlaybookRule>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlaybookConfig {
+    pub auto_sync_enabled: bool,
+    pub sync_interval_secs: u64,
+    pub min_samples: u64,
+    pub lookback_hours: u64,
+    pub last_sync_ms: u64,
+    pub last_sync_rules: usize,
+    pub last_sync_error: Option<String>,
+}
+
+impl Default for PlaybookConfig {
+    fn default() -> Self {
+        Self {
+            auto_sync_enabled: false,
+            sync_interval_secs: 900,
+            min_samples: 50,
+            lookback_hours: 72,
+            last_sync_ms: 0,
+            last_sync_rules: 0,
+            last_sync_error: None,
+        }
+    }
+}
+
+pub fn classify_ttl_delta(delta: i16) -> &'static str {
+    if (189..=193).contains(&delta) {
+        "Stateless Linux Raw-SYN (255 -> 64, H13)"
+    } else if (194..=201).contains(&delta) {
+        "Операторский Gi-LAN SYN-Proxy / LTE-PEP (255 -> 64)"
+    } else if (125..=129).contains(&delta) {
+        "Stateless Windows Raw-SYN (255 -> 128, H13)"
+    } else if (130..=137).contains(&delta) {
+        "Операторский Gi-LAN SYN-Proxy / PEP (255 -> 128)"
+    } else if delta < -3 {
+        "Ближний транзитный инжектор RST/FIN (TTL выше клиента)"
+    } else if delta > 3 {
+        "Удалённый спуфинг / смена маршрута (TTL ниже клиента)"
+    } else {
+        "Незначительный ECMP джиттер маршрута"
+    }
+}
+
+pub fn freeze_bucket_index(bytes: u32) -> usize {
+    if bytes < 8 * 1024 {
+        0
+    } else if bytes < 12 * 1024 {
+        1
+    } else if bytes < 16 * 1024 {
+        2
+    } else if bytes < 24 * 1024 {
+        3
+    } else if bytes < 64 * 1024 {
+        4
+    } else {
+        5
+    }
+}
+
+pub const FREEZE_BUCKET_LABELS: [&str; 6] = [
+    "0–8 КиБ",
+    "8–12 КиБ",
+    "12–16 КиБ",
+    "16–24 КиБ",
+    "24–64 КиБ",
+    "64+ КиБ",
+];
+
+pub fn format_events_jsonl(events: &[ForensicChRow]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(events.len() * 280);
+    for ev in events {
+        if let Ok(line) = serde_json::to_string(ev) {
+            out.extend_from_slice(line.as_bytes());
+            out.push(b'\n');
+        }
+    }
+    out
+}
+
+pub fn format_events_csv(events: &[ForensicChRow]) -> Vec<u8> {
+    let mut out = String::with_capacity(events.len() * 180 + 160);
+    out.push_str(
+        "ts_ms,kind,is_anomaly,client_ip,subnet,asn,as_org,country,os,sni,strategy,syn_ttl,anomaly_ttl,delta_ttl,syn_rtt_ms,shaped_bytes,retransmits,proto_sig,flags\n",
+    );
+    for ev in events {
+        let esc = |s: &str| {
+            if s.contains([',', '"', '\n', '\r']) {
+                format!("\"{}\"", s.replace('"', "\"\""))
+            } else {
+                s.to_string()
+            }
+        };
+        let flags_str = ev.flags.join("|");
+        out.push_str(&format!(
+            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
+            ev.ts_ms,
+            esc(&ev.kind),
+            ev.is_anomaly,
+            esc(&ev.client_ip),
+            esc(&ev.subnet),
+            ev.asn,
+            esc(&ev.as_org),
+            esc(&ev.country),
+            esc(&ev.os),
+            esc(&ev.sni),
+            esc(&ev.strategy),
+            ev.syn_ttl,
+            ev.anomaly_ttl,
+            ev.delta_ttl,
+            ev.syn_rtt_ms,
+            ev.shaped_bytes,
+            ev.retransmits,
+            esc(&ev.proto_sig),
+            esc(&flags_str),
+        ));
+    }
+    out.into_bytes()
+}

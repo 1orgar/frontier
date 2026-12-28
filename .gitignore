@@ -1,0 +1,15 @@
+/target
+/frontier-web/target
+/frontier-analytics/target
+.DS_Store
+*.zip
+*.profraw
+.env
+deploy/.env
+frontier.yaml
+deploy/frontier.yaml
+deploy/certs/
+deploy/frontier-data/
+bans.json
+reflex-state.json
+playbook.json

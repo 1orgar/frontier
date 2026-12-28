@@ -1,0 +1,1283 @@
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Mutex;
+use std::time::Instant;
+
+use crate::models::{
+    ALL_STRATEGIES, ALL_STRATEGIES_MASK, ANTI_FREEZE_MASK, AsnFacet, DecisionChRow,
+    DiscoveredPattern, FREEZE_BUCKET_LABELS, FacetsResponse, ForensicChRow, FreezeBucketRow,
+    GroupByDim, GroupedRow, HwmChRow, HwmState, KindCountRow, NUM_STRATEGIES, PlaybookConfig,
+    PlaybookRule, QueryRequest, QueryResponse, QuerySummary, StrategyPerfRow, StrategyPlaybook,
+    TimelineBucket, TtlClusterRow, choose_timeline_step_ms, classify_ttl_delta,
+    freeze_bucket_index, is_effective_failure_row, is_ok_kind, is_scanner_kind, now_unix_ms,
+};
+
+const PLAYBOOK_RULE_TTL_MS: u64 = 48 * 3_600_000;
+
+pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Storage & analytical query abstraction implemented by `ClickHouseBackend` (Native TCP `:9000`)
+/// and `MemoryBackend` (deterministic embedded/test engine).
+pub trait AnalyticsBackend: Send + Sync + 'static {
+    fn backend_kind(&self) -> &'static str;
+    fn ping(&self) -> BoxFut<'_, Result<(), String>>;
+    fn init_schema(&self) -> BoxFut<'_, Result<(), String>>;
+    fn load_remote_hwm(&self) -> BoxFut<'_, Result<Option<HwmState>, String>>;
+    fn save_remote_hwm(&self, row: HwmChRow) -> BoxFut<'_, Result<(), String>>;
+    fn insert_forensics(&self, rows: Vec<ForensicChRow>) -> BoxFut<'_, Result<(), String>>;
+    fn insert_decisions(&self, rows: Vec<DecisionChRow>) -> BoxFut<'_, Result<(), String>>;
+    fn query_facets(&self) -> BoxFut<'_, Result<FacetsResponse, String>>;
+    fn execute_query(&self, req: QueryRequest) -> BoxFut<'_, Result<QueryResponse, String>>;
+    fn fetch_playbook_inputs(
+        &self,
+        lookback_hours: u64,
+    ) -> BoxFut<'_, Result<Vec<PlaybookStatInput>, String>>;
+    fn compute_playbook(
+        &self,
+        cfg: PlaybookConfig,
+        based_on_dec_hwm: u64,
+    ) -> BoxFut<'_, Result<StrategyPlaybook, String>>;
+}
+
+/// Hourly per-subnet per-strategy roll-up sample fed into 3-Level Cross-ASN Playbook synthesis.
+#[derive(Debug, Clone, Default)]
+pub struct PlaybookStatInput {
+    pub hour_ms: u64,
+    pub subnet: String,
+    pub asn: u32,
+    pub as_org: String,
+    pub country: String,
+    pub bgp_prefix: String,
+    pub strategy: String,
+    pub ok: u64,
+    pub fail: u64,
+    pub freezes: u64,
+}
+
+#[derive(Default)]
+struct ScopeAcc {
+    asn: u32,
+    as_org: String,
+    country: String,
+    bgp_prefix: String,
+    raw_ok: u64,
+    raw_fail: u64,
+    freezes: u64,
+    last_active_ms: u64,
+    w_ok: [f64; NUM_STRATEGIES],
+    w_fail: [f64; NUM_STRATEGIES],
+    raw_tries: [u64; NUM_STRATEGIES],
+}
+
+impl ScopeAcc {
+    fn synthesize_rule(
+        &self,
+        cidr: String,
+        rule_scope: &str,
+        now_ms: u64,
+        threshold: u64,
+    ) -> Option<PlaybookRule> {
+        let total_samples = self.raw_ok.saturating_add(self.raw_fail);
+        if total_samples < threshold {
+            return None;
+        }
+        let effective_last_ms = if self.last_active_ms > 0 {
+            self.last_active_ms.saturating_add(3_600_000).min(now_ms)
+        } else {
+            now_ms
+        };
+        let expires = effective_last_ms.saturating_add(PLAYBOOK_RULE_TTL_MS);
+        if expires <= now_ms {
+            return None;
+        }
+
+        // Disable arms with >= 3 tries and > 40% weighted failure rate; keep untried/healthy arms open
+        let mut allowed_mask = ALL_STRATEGIES_MASK;
+        let mut best_idx: Option<usize> = None;
+        let mut best_score = -1.0f64;
+
+        #[allow(clippy::needless_range_loop)]
+        for idx in 0..NUM_STRATEGIES {
+            let tries = self.raw_tries[idx];
+            let wok = self.w_ok[idx];
+            let wfail = self.w_fail[idx];
+            let wtot = wok + wfail;
+            if tries >= 3 && wtot > 0.01 && (wfail / wtot) > 0.40 {
+                allowed_mask &= !(1u16 << idx);
+            }
+            if tries > 0 {
+                let score = (wok + 0.75) / (wok + wfail * 2.0 + 1.25);
+                if score > best_score {
+                    best_score = score;
+                    best_idx = Some(idx);
+                }
+            }
+        }
+
+        if allowed_mask == 0 {
+            allowed_mask = ANTI_FREEZE_MASK;
+        }
+        if self.freezes > 0 && (allowed_mask & ANTI_FREEZE_MASK) != 0 {
+            allowed_mask &= ANTI_FREEZE_MASK;
+        }
+
+        let preferred_strategy = best_idx
+            .filter(|&i| (allowed_mask & (1u16 << i)) != 0)
+            .map(|i| ALL_STRATEGIES[i].to_string());
+
+        let win_rate_pct = if total_samples > 0 {
+            ((self.raw_ok as f64 / total_samples as f64) * 1000.0).round() / 10.0
+        } else {
+            100.0
+        };
+
+        Some(PlaybookRule {
+            cidr,
+            asn: self.asn,
+            as_org: self.as_org.clone(),
+            country: self.country.clone(),
+            bgp_prefix: self.bgp_prefix.clone(),
+            rule_scope: rule_scope.to_string(),
+            allowed_strategies_mask: allowed_mask,
+            preferred_strategy,
+            force_128k_boost: self.freezes > 0,
+            operator_pinned: false,
+            expires_unix_ms: expires,
+            sample_count: total_samples,
+            win_rate_pct,
+        })
+    }
+}
+
+/// Synthesizes a 3-Level Hierarchical Cross-ASN `StrategyPlaybook` with exponential time-decay `exp(-age_hours / 6.0)`:
+/// - **Level 1 (`subnet_24`)**: Exact `/24` & `/48` rules for active subnets (`>= min_samples`).
+/// - **Level 2 (`bgp_umbrella`)**: Parent BGP supernet CIDR rules (`/12..23` from `.mmdb`) so brand-new `/24`s
+///   inside a known ISP/mobile operator immediately inherit their carrier's proven strategy via LPM.
+/// - **Level 3 (`global_preferred_strategy` + `global_allowed_mask`)**: Cross-ASN Consensus Prior ranking strategies
+///   across independent ASNs so even a 100% unseen ASN warm-starts on the strongest cross-carrier strategy.
+pub fn build_playbook_from_stats(
+    inputs: &[PlaybookStatInput],
+    min_samples: u64,
+    based_on_dec_hwm: u64,
+    now_ms: u64,
+) -> StrategyPlaybook {
+    let mut by_sub: HashMap<String, ScopeAcc> = HashMap::new();
+    let mut by_bgp: HashMap<String, ScopeAcc> = HashMap::new();
+    let mut by_carrier: HashMap<String, ScopeAcc> = HashMap::new();
+
+    for item in inputs {
+        let sub = item.subnet.trim();
+        if sub.is_empty() {
+            continue;
+        }
+        let age_hours = (now_ms.saturating_sub(item.hour_ms) as f64) / 3_600_000.0;
+        let weight = (-age_hours / 6.0).exp().clamp(0.02, 1.0);
+        let s_idx = ALL_STRATEGIES.iter().position(|&s| s == item.strategy);
+
+        let accumulate = |acc: &mut ScopeAcc| {
+            if acc.asn == 0 && item.asn > 0 {
+                acc.asn = item.asn;
+            }
+            if acc.as_org.is_empty() && !item.as_org.is_empty() {
+                acc.as_org = item.as_org.clone();
+            }
+            if acc.country.is_empty() && !item.country.is_empty() {
+                acc.country = item.country.clone();
+            }
+            if acc.bgp_prefix.is_empty() && !item.bgp_prefix.is_empty() {
+                acc.bgp_prefix = item.bgp_prefix.clone();
+            }
+            acc.raw_ok = acc.raw_ok.saturating_add(item.ok);
+            acc.raw_fail = acc.raw_fail.saturating_add(item.fail);
+            acc.freezes = acc.freezes.saturating_add(item.freezes);
+            if item.ok.saturating_add(item.fail) > 0 {
+                acc.last_active_ms = acc.last_active_ms.max(item.hour_ms);
+            }
+            if let Some(si) = s_idx {
+                acc.w_ok[si] += (item.ok as f64) * weight;
+                acc.w_fail[si] += (item.fail as f64) * weight;
+                acc.raw_tries[si] = acc.raw_tries[si].saturating_add(item.ok + item.fail);
+            }
+        };
+
+        accumulate(by_sub.entry(sub.to_string()).or_default());
+
+        let bgp = item.bgp_prefix.trim();
+        if !bgp.is_empty() && bgp != sub {
+            accumulate(by_bgp.entry(bgp.to_string()).or_default());
+        }
+
+        let carrier_key = if item.asn > 0 {
+            format!("AS{}", item.asn)
+        } else if !bgp.is_empty() {
+            bgp.to_string()
+        } else {
+            sub.to_string()
+        };
+        accumulate(by_carrier.entry(carrier_key).or_default());
+    }
+
+    let threshold = min_samples.max(1);
+    let mut rules = Vec::new();
+
+    for (subnet, acc) in &by_sub {
+        if let Some(rule) = acc.synthesize_rule(subnet.clone(), "subnet_24", now_ms, threshold) {
+            rules.push(rule);
+        }
+    }
+    for (bgp_cidr, acc) in &by_bgp {
+        if by_sub.contains_key(bgp_cidr) {
+            continue;
+        }
+        if let Some(rule) = acc.synthesize_rule(bgp_cidr.clone(), "bgp_umbrella", now_ms, threshold)
+        {
+            rules.push(rule);
+        }
+    }
+
+    // Level 3: Cross-ASN Consensus Prior across independent ASNs/carriers
+    let mut global_allowed_mask = ALL_STRATEGIES_MASK;
+    let mut global_preferred_strategy: Option<String> = None;
+    let mut best_consensus_score = -1.0f64;
+
+    for (idx, &strat_name) in ALL_STRATEGIES.iter().enumerate() {
+        let mut winning_carriers = 0usize;
+        let mut failing_carriers = 0usize;
+        let mut sum_wok = 0.0f64;
+        let mut sum_wfail = 0.0f64;
+        let mut sum_tries = 0u64;
+
+        for c_acc in by_carrier.values() {
+            let tries = c_acc.raw_tries[idx];
+            if tries == 0 {
+                continue;
+            }
+            let wok = c_acc.w_ok[idx];
+            let wfail = c_acc.w_fail[idx];
+            let wtot = wok + wfail;
+            sum_wok += wok;
+            sum_wfail += wfail;
+            sum_tries = sum_tries.saturating_add(tries);
+            if tries >= 2 && wtot > 0.01 && (wok / wtot) >= 0.75 {
+                winning_carriers += 1;
+            }
+            if tries >= 3 && wtot > 0.01 && (wfail / wtot) > 0.45 {
+                failing_carriers += 1;
+            }
+        }
+
+        if failing_carriers >= 2 && failing_carriers > winning_carriers {
+            global_allowed_mask &= !(1u16 << idx);
+        }
+
+        if sum_tries >= threshold.min(5) && (global_allowed_mask & (1u16 << idx)) != 0 {
+            let bayesian = (sum_wok + 1.0) / (sum_wok + sum_wfail * 2.0 + 2.0);
+            // Weight multi-ASN breadth alongside global win-rate so cross-carrier winners lead warm-start!
+            let consensus_score = (winning_carriers as f64) * 0.35 + bayesian;
+            if consensus_score > best_consensus_score && bayesian >= 0.55 {
+                best_consensus_score = consensus_score;
+                global_preferred_strategy = Some(strat_name.to_string());
+            }
+        }
+    }
+    if global_allowed_mask == 0 {
+        global_allowed_mask = ANTI_FREEZE_MASK;
+    }
+
+    rules.sort_by(|a, b| {
+        b.sample_count
+            .cmp(&a.sample_count)
+            .then_with(|| a.cidr.cmp(&b.cidr))
+    });
+    rules.truncate(512);
+
+    StrategyPlaybook {
+        version: now_ms / 1000,
+        generated_unix_ms: now_ms,
+        based_on_dec_hwm,
+        source: "frontier-analytics".to_string(),
+        global_allowed_mask,
+        global_preferred_strategy,
+        rules,
+    }
+}
+
+/// Synthesizes retrospective analytical hypotheses specifically on the filtered query slice.
+pub fn synthesize_slice_patterns(
+    summary: &QuerySummary,
+    strategy_matrix: &[StrategyPerfRow],
+    freeze_buckets: &[FreezeBucketRow],
+    ttl_clusters: &[TtlClusterRow],
+    grouped_rows: &[GroupedRow],
+    kind_breakdown: &[KindCountRow],
+    group_by: GroupByDim,
+) -> Vec<DiscoveredPattern> {
+    let mut out = Vec::new();
+    let kind_cnt = |name: &str| -> u64 {
+        kind_breakdown
+            .iter()
+            .find(|k| k.kind == name)
+            .map_or(0, |k| k.count)
+    };
+
+    // H14 / H15 / H16 new telemetry pattern cards
+    let decoy_over = kind_cnt("decoy_ttl_overreach");
+    if decoy_over > 0 {
+        out.push(DiscoveredPattern {
+            code: "DECOY_TTL_OVERREACH_H14".into(),
+            severity: "high".into(),
+            title: "Перелёт TTL-обманки до клиента на коротком IX / ECMP маршруте (H14)".into(),
+            evidence: format!(
+                "Обнаружено {decoy_over} случаев самоотравления сокета клиента после отправки TTL-приманки."
+            ),
+            recommendation:
+                "Каузальный граф автоматически отключает обманки для подсети и переводит её на S9: decoy_free_microslice / S12: inorder_record_step."
+                    .into(),
+            events_count: decoy_over,
+            affected_targets: 1,
+        });
+    }
+
+    let rwnd_clamp = kind_cnt("rwnd_zero_clamp");
+    if rwnd_clamp > 0 {
+        out.push(DiscoveredPattern {
+            code: "MIDDLEBOX_RWND_CLAMP_H15".into(),
+            severity: "high".into(),
+            title: "Скрытое удушение TCP Window транзитным узлом (rwnd <= 256 Б при wscale >= 6, H15)"
+                .into(),
+            evidence: format!(
+                "Зафиксировано {rwnd_clamp} сессий с искусственным зажатием приёмного окна без RST/FIN."
+            ),
+            recommendation:
+                "Включить 128 KiB профилирование со стратегией S11: jitter_frame_morph (апериодические простые длины кадров)."
+                    .into(),
+            events_count: rwnd_clamp,
+            affected_targets: 1,
+        });
+    }
+
+    let ack_ahead = kind_cnt("ack_ahead_of_snd_nxt");
+    if ack_ahead > 0 {
+        out.push(DiscoveredPattern {
+            code: "SILENT_MITM_REDIRECT_H16".into(),
+            severity: "high".into(),
+            title: "Скрытая транзитная инъекция поддельного редиректа / MITM-ответа (клиент подтвердил ACK выше SND.NXT, H16)"
+                .into(),
+            evidence: format!(
+                "В {ack_ahead} сессиях клиент прислал валидный ACK на байты сторонней инъекции (HTTP 302 / TLS Alert), которые сервер не отправлял."
+            ),
+            recommendation:
+                "Каузальный эскалатор переводит подсеть на S7: paws_teardown / S5: record_guillotine / S10: ccs_ack_gate."
+                    .into(),
+            events_count: ack_ahead,
+            affected_targets: 1,
+        });
+    }
+
+    let corr_probes = kind_cnt("correlated_followup_probe") + kind_cnt("incomplete_ch_drip");
+    if corr_probes > 0 {
+        out.push(DiscoveredPattern {
+            code: "COORDINATED_DRIP_PROBES_H17_H18".into(),
+            severity: "medium".into(),
+            title: "Координированное доразведывание / капельное TLS-сканирование (H17 + H18)".into(),
+            evidence: format!(
+                "Перехвачено {} связанных follow-up зондов и капельных incomplete ClientHello сканеров.",
+                corr_probes
+            ),
+            recommendation:
+                "H17 уводит активные зонды в Stealth Cloak на веб-прикрытие, а H18 изолирует капельных ботов с учётом CGNAT-иммунитета."
+                    .into(),
+            events_count: corr_probes,
+            affected_targets: 1,
+        });
+    }
+
+    // 1. Byte-budget freeze cluster on selected slice
+    if let Some(top_freeze) = freeze_buckets
+        .iter()
+        .filter(|b| b.count > 0)
+        .max_by_key(|b| b.count)
+    {
+        let total_freezes: u64 = freeze_buckets.iter().map(|b| b.count).sum();
+        out.push(DiscoveredPattern {
+            code: "DPI_BYTE_THRESHOLD_FREEZE".into(),
+            severity: "high".into(),
+            title: format!(
+                "Пороговая заморозка потока в окне {} ({}..{} Б)",
+                top_freeze.range_label, top_freeze.min_bytes, top_freeze.max_bytes
+            ),
+            evidence: format!(
+                "В выбранном срезе обнаружено {} заморозок (доминирующий порог: {}).",
+                total_freezes, top_freeze.range_label
+            ),
+            recommendation:
+                "Применить Playbook с force_128k_boost и пулом RecordGuillotine / PacedCheckerboard / PawsTeardown для затронутых ASN."
+                    .into(),
+            events_count: total_freezes,
+            affected_targets: summary.unique_subnets.max(1) as usize,
+        });
+    }
+
+    // 2. Transit RST/FIN injector (delta < -3)
+    let transit_inj: u64 = ttl_clusters
+        .iter()
+        .filter(|c| c.delta < -3)
+        .map(|c| c.count)
+        .sum();
+    if transit_inj > 0
+        && let Some(top) = ttl_clusters.iter().find(|c| c.delta < -3)
+    {
+        out.push(DiscoveredPattern {
+            code: "TRANSIT_RST_FIN_INJECTOR".into(),
+            severity: "high".into(),
+            title: format!(
+                "Транзитная инжекция TCP RST/FIN ближе клиента (ΔTTL = {})",
+                top.delta
+            ),
+            evidence: format!(
+                "Зафиксировано {} поддельных разрывов с TTL выше клиентского (образец IP: {}).",
+                transit_inj, top.sample_ip
+            ),
+            recommendation:
+                "Держать активными drop_spoofed_rst (H2), drop_spoofed_fin (H6) и стратегию PawsTeardown."
+                    .into(),
+            events_count: transit_inj,
+            affected_targets: ttl_clusters.iter().filter(|c| c.delta < -3).count(),
+        });
+    }
+
+    // 3. Stateless raw-SYN scanner wave (H13)
+    let raw_syn: u64 = ttl_clusters
+        .iter()
+        .filter(|c| (189..=193).contains(&c.delta) || (125..=129).contains(&c.delta))
+        .map(|c| c.count)
+        .sum();
+    if raw_syn > 0 {
+        out.push(DiscoveredPattern {
+            code: "STATELESS_RAW_SYN_WAVE".into(),
+            severity: "medium".into(),
+            title: "Волна stateless raw-socket сканирования masscan / zmap (ΔTTL = 191 / 127)"
+                .into(),
+            evidence: format!(
+                "В выборке {} зондирований с сигнатурой userspace SYN TTL=255 и ядерным OS RST.",
+                raw_syn
+            ),
+            recommendation:
+                "Эвристика H13 изолирует такие IP в @ban_ips с 1-го пакета до conntrack.".into(),
+            events_count: raw_syn,
+            affected_targets: 1,
+        });
+    }
+
+    // 4. Strategy divergence on the filtered slice (some arms >90% win-rate while others <65%)
+    let active_arms: Vec<&StrategyPerfRow> = strategy_matrix
+        .iter()
+        .filter(|s| (s.ok + s.fail) >= 3)
+        .collect();
+    if active_arms.len() >= 2
+        && let (Some(best), Some(worst)) = (
+            active_arms
+                .iter()
+                .max_by(|a, b| a.win_rate_pct.total_cmp(&b.win_rate_pct)),
+            active_arms
+                .iter()
+                .min_by(|a, b| a.win_rate_pct.total_cmp(&b.win_rate_pct)),
+        )
+        && (best.win_rate_pct - worst.win_rate_pct) >= 20.0
+    {
+        out.push(DiscoveredPattern {
+            code: "STRATEGY_WINRATE_DIVERGENCE".into(),
+            severity: "medium".into(),
+            title: format!(
+                "Расхождение эффективности стратегий: {} ({}%) против {} ({}%)",
+                best.strategy, best.win_rate_pct, worst.strategy, worst.win_rate_pct
+            ),
+            evidence: format!(
+                "На выбранном фильтре `{}` даёт {} успешных сессий из {}, тогда как `{}` теряет {} сессий.",
+                best.strategy,
+                best.ok,
+                best.ok + best.fail,
+                worst.strategy,
+                worst.fail
+            ),
+            recommendation: format!(
+                "Исключить `{}` в Playbook для данного оператора/среза и закрепить приоритет за `{}`.",
+                worst.strategy, best.strategy
+            ),
+            events_count: worst.fail,
+            affected_targets: 1,
+        });
+    }
+
+    // 5. Degraded ASN / Subnet group rows
+    if matches!(group_by, GroupByDim::Asn | GroupByDim::Subnet) {
+        let degraded: Vec<&GroupedRow> = grouped_rows
+            .iter()
+            .filter(|r| r.fail >= 2 && r.win_rate_pct < 85.0)
+            .collect();
+        if !degraded.is_empty() {
+            let worst = degraded[0];
+            let fail_sum: u64 = degraded.iter().map(|r| r.fail).sum();
+            out.push(DiscoveredPattern {
+                code: "CARRIER_DELIVERY_DEGRADATION".into(),
+                severity: "high".into(),
+                title: format!(
+                    "Деградация проходимости в {} сегментах (минимум {}% в {})",
+                    degraded.len(),
+                    worst.win_rate_pct,
+                    worst.label
+                ),
+                evidence: format!(
+                    "Сегмент `{}`: {} сбоев при {} успешных рукопожатиях (лучшая стратегия: `{}`).",
+                    worst.label, worst.fail, worst.ok, worst.best_strategy
+                ),
+                recommendation:
+                    "Сформировать и применить персональное правило StrategyPlaybook для этого ASN/подсети."
+                        .into(),
+                events_count: fail_sum,
+                affected_targets: degraded.len(),
+            });
+        }
+    }
+
+    out
+}
+
+#[derive(Default)]
+struct MemState {
+    events: Vec<ForensicChRow>,
+    decisions: Vec<DecisionChRow>,
+    hwm: HwmState,
+}
+
+/// Embedded in-memory `AnalyticsBackend` implementing identical query/facet/playbook semantics
+/// for deterministic integration tests and local dry-run mode.
+#[derive(Default)]
+pub struct MemoryBackend {
+    inner: Mutex<MemState>,
+}
+
+impl MemoryBackend {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+fn row_matches_filter(ev: &ForensicChRow, req: &QueryRequest) -> bool {
+    if let Some(from) = req.from_ms
+        && ev.ts_ms < from
+    {
+        return false;
+    }
+    if let Some(to) = req.to_ms
+        && ev.ts_ms > to
+    {
+        return false;
+    }
+    if req.anomalies_only && ev.is_anomaly == 0 {
+        return false;
+    }
+    if req.exclude_scanners && is_scanner_kind(&ev.kind) {
+        return false;
+    }
+    if req.scanners_only && !is_scanner_kind(&ev.kind) {
+        return false;
+    }
+    if let Some(asn) = req.asn
+        && ev.asn != asn
+    {
+        return false;
+    }
+    if let Some(ref cc) = req.country
+        && !cc.trim().is_empty()
+        && !ev.country.eq_ignore_ascii_case(cc.trim())
+    {
+        return false;
+    }
+    if let Some(ref sub_ip) = req.subnet_or_ip {
+        let q = sub_ip.trim();
+        if !q.is_empty() && !ev.subnet.contains(q) && !ev.client_ip.contains(q) {
+            return false;
+        }
+    }
+    if let Some(ref sni) = req.sni {
+        let q = sni.trim().to_ascii_lowercase();
+        if !q.is_empty() && !ev.sni.to_ascii_lowercase().contains(&q) {
+            return false;
+        }
+    }
+    if let Some(ref os) = req.os {
+        let q = os.trim();
+        if !q.is_empty() && !ev.os.eq_ignore_ascii_case(q) {
+            return false;
+        }
+    }
+    if let Some(ref sig) = req.proto_sig {
+        let q = sig.trim();
+        if !q.is_empty() && !ev.proto_sig.eq_ignore_ascii_case(q) {
+            return false;
+        }
+    }
+    if let Some(min_b) = req.min_shaped_bytes
+        && ev.shaped_bytes < min_b
+    {
+        return false;
+    }
+    if !req.strategies.is_empty()
+        && !req
+            .strategies
+            .iter()
+            .any(|s| s.trim().eq_ignore_ascii_case(&ev.strategy))
+    {
+        return false;
+    }
+    if !req.kinds.is_empty()
+        && !req
+            .kinds
+            .iter()
+            .any(|k| k.trim().eq_ignore_ascii_case(&ev.kind))
+    {
+        return false;
+    }
+    true
+}
+
+pub fn evaluate_query_on_slice(
+    matched: &[ForensicChRow],
+    decisions_all: &[DecisionChRow],
+    req: &QueryRequest,
+    elapsed_ms: u64,
+) -> QueryResponse {
+    let mut ok_events = 0u64;
+    let mut fail_events = 0u64;
+    let mut anomaly_events = 0u64;
+    let mut scanner_events = 0u64;
+    let mut ips = HashSet::new();
+    let mut subnets = HashSet::new();
+    let mut asns = HashSet::new();
+
+    #[derive(Default, Clone)]
+    struct StratAcc {
+        ok: u64,
+        fail: u64,
+        retrans_sum: u64,
+        rtt_sum: u64,
+        rtt_cnt: u64,
+        samples: u64,
+    }
+    let mut strat_acc: [StratAcc; NUM_STRATEGIES] = std::array::from_fn(|_| StratAcc::default());
+    let mut freeze_raw: [(u64, u32, u32); 6] = [(0, 0, 0); 6];
+    let mut ttl_map: HashMap<i16, (u64, String)> = HashMap::new();
+
+    #[derive(Default)]
+    struct GrpAcc {
+        label: String,
+        asn: u32,
+        country: String,
+        total: u64,
+        ok: u64,
+        fail: u64,
+        anomalies: u64,
+        scanners: u64,
+        rtt_sum: u64,
+        rtt_cnt: u64,
+        retrans_sum: u64,
+        strat_ok: [u64; NUM_STRATEGIES],
+        subnets_set: HashSet<String>,
+    }
+    let mut grp_map: HashMap<String, GrpAcc> = HashMap::new();
+    let step_ms = choose_timeline_step_ms(req.from_ms, req.to_ms);
+    let mut tl_map: HashMap<u64, TimelineBucket> = HashMap::new();
+    let mut kind_map: HashMap<String, u64> = HashMap::new();
+
+    for ev in matched {
+        let is_scan = is_scanner_kind(&ev.kind);
+        let is_fail = !is_scan && is_effective_failure_row(&ev.kind, ev.syn_ttl, ev.anomaly_ttl);
+        let is_ok = !is_scan && is_ok_kind(&ev.kind);
+
+        if is_ok {
+            ok_events += 1;
+        }
+        if is_fail {
+            fail_events += 1;
+        }
+        if ev.is_anomaly > 0 {
+            anomaly_events += 1;
+        }
+        if is_scan {
+            scanner_events += 1;
+        }
+
+        ips.insert(ev.client_ip.as_str());
+        subnets.insert(ev.subnet.as_str());
+        if ev.asn > 0 {
+            asns.insert(ev.asn);
+        }
+
+        let strat_idx = ALL_STRATEGIES.iter().position(|&s| s == ev.strategy);
+        if !is_scan && let Some(si) = strat_idx {
+            let st = &mut strat_acc[si];
+            if is_ok {
+                st.ok += 1;
+            } else if is_fail {
+                st.fail += 1;
+            }
+            st.retrans_sum += ev.retransmits as u64;
+            st.samples += 1;
+            if ev.syn_rtt_ms > 0 {
+                st.rtt_sum += ev.syn_rtt_ms as u64;
+                st.rtt_cnt += 1;
+            }
+        }
+
+        if ev.kind == "byte_budget_freeze" && ev.shaped_bytes > 0 {
+            let bi = freeze_bucket_index(ev.shaped_bytes);
+            let slot = &mut freeze_raw[bi];
+            if slot.0 == 0 {
+                *slot = (1, ev.shaped_bytes, ev.shaped_bytes);
+            } else {
+                slot.0 += 1;
+                slot.1 = slot.1.min(ev.shaped_bytes);
+                slot.2 = slot.2.max(ev.shaped_bytes);
+            }
+        }
+
+        if ev.anomaly_ttl > 0
+            && ev.syn_ttl > 0
+            && matches!(
+                ev.kind.as_str(),
+                "spoofed_rst" | "spoofed_fin" | "stateless_syn_scanner"
+            )
+        {
+            let e = ttl_map
+                .entry(ev.delta_ttl)
+                .or_insert_with(|| (0, ev.client_ip.clone()));
+            e.0 += 1;
+        }
+
+        let (g_key, g_label) = match req.group_by {
+            GroupByDim::Asn => {
+                if ev.asn > 0 {
+                    let lbl = if ev.as_org.is_empty() {
+                        format!("AS{}", ev.asn)
+                    } else {
+                        format!("AS{} · {}", ev.asn, ev.as_org)
+                    };
+                    (format!("AS{}", ev.asn), lbl)
+                } else {
+                    ("AS0".into(), "Без ASN / Неизвестная сеть".into())
+                }
+            }
+            GroupByDim::Strategy => {
+                let k = if ev.strategy.is_empty() {
+                    "none".to_string()
+                } else {
+                    ev.strategy.clone()
+                };
+                (k.clone(), k)
+            }
+            GroupByDim::Subnet => (ev.subnet.clone(), ev.subnet.clone()),
+            GroupByDim::Sni => {
+                let k = if ev.sni.is_empty() {
+                    "<без SNI>".to_string()
+                } else {
+                    ev.sni.clone()
+                };
+                (k.clone(), k)
+            }
+            GroupByDim::Os => (ev.os.clone(), ev.os.clone()),
+            GroupByDim::Timeline => {
+                let h = (ev.ts_ms / 3_600_000) * 3_600_000;
+                (h.to_string(), h.to_string())
+            }
+            GroupByDim::TtlClusters => {
+                let k = format!("ΔTTL {:+}", ev.delta_ttl);
+                let lbl = format!(
+                    "ΔTTL {:+} · {}",
+                    ev.delta_ttl,
+                    classify_ttl_delta(ev.delta_ttl)
+                );
+                (k, lbl)
+            }
+            GroupByDim::ScannerSigs => {
+                let k = if ev.proto_sig.is_empty() {
+                    "none".to_string()
+                } else {
+                    ev.proto_sig.clone()
+                };
+                (k.clone(), k)
+            }
+        };
+
+        let g = grp_map.entry(g_key).or_insert_with(|| GrpAcc {
+            label: g_label,
+            asn: ev.asn,
+            country: ev.country.clone(),
+            ..Default::default()
+        });
+        g.total += 1;
+        if is_ok {
+            g.ok += 1;
+            if let Some(si) = strat_idx {
+                g.strat_ok[si] += 1;
+            }
+        }
+        if is_fail {
+            g.fail += 1;
+        }
+        if ev.is_anomaly > 0 {
+            g.anomalies += 1;
+        }
+        if is_scan {
+            g.scanners += 1;
+        }
+        if ev.syn_rtt_ms > 0 {
+            g.rtt_sum += ev.syn_rtt_ms as u64;
+            g.rtt_cnt += 1;
+        }
+        g.retrans_sum += ev.retransmits as u64;
+        if !ev.subnet.is_empty() {
+            g.subnets_set.insert(ev.subnet.clone());
+        }
+
+        let b_ms = (ev.ts_ms / step_ms) * step_ms;
+        let tb = tl_map.entry(b_ms).or_insert_with(|| TimelineBucket {
+            ts_ms: b_ms,
+            ..Default::default()
+        });
+        if is_ok {
+            tb.ok += 1;
+        }
+        if is_fail {
+            tb.fail += 1;
+        }
+        if ev.is_anomaly > 0 {
+            tb.anomalies += 1;
+        }
+        if is_scan {
+            tb.scanners += 1;
+        }
+        *kind_map.entry(ev.kind.clone()).or_insert(0) += 1;
+    }
+
+    let denom = ok_events + fail_events;
+    let win_rate_pct = if denom > 0 {
+        ((ok_events as f64 / denom as f64) * 1000.0).round() / 10.0
+    } else {
+        100.0
+    };
+
+    let summary = QuerySummary {
+        total_events: matched.len() as u64,
+        ok_events,
+        fail_events,
+        anomaly_events,
+        scanner_events,
+        win_rate_pct,
+        unique_ips: ips.len() as u64,
+        unique_subnets: subnets.len() as u64,
+        unique_asns: asns.len() as u64,
+        query_elapsed_ms: elapsed_ms,
+    };
+
+    let strategy_matrix: Vec<StrategyPerfRow> = ALL_STRATEGIES
+        .iter()
+        .enumerate()
+        .map(|(idx, &name)| {
+            let a = &strat_acc[idx];
+            let tot = a.ok + a.fail;
+            StrategyPerfRow {
+                strategy: name.to_string(),
+                ok: a.ok,
+                fail: a.fail,
+                win_rate_pct: if tot > 0 {
+                    ((a.ok as f64 / tot as f64) * 1000.0).round() / 10.0
+                } else {
+                    100.0
+                },
+                avg_retransmits: if a.samples > 0 {
+                    ((a.retrans_sum as f64 / a.samples as f64) * 100.0).round() / 100.0
+                } else {
+                    0.0
+                },
+                avg_rtt_ms: a
+                    .rtt_sum
+                    .checked_div(a.rtt_cnt)
+                    .map_or(0, |v| v.min(u16::MAX as u64) as u16),
+            }
+        })
+        .collect();
+
+    let freeze_buckets: Vec<FreezeBucketRow> = freeze_raw
+        .iter()
+        .enumerate()
+        .map(|(idx, &(cnt, min_b, max_b))| FreezeBucketRow {
+            range_label: FREEZE_BUCKET_LABELS[idx].to_string(),
+            count: cnt,
+            min_bytes: if cnt > 0 { min_b } else { 0 },
+            max_bytes: if cnt > 0 { max_b } else { 0 },
+        })
+        .collect();
+
+    let mut ttl_clusters: Vec<TtlClusterRow> = ttl_map
+        .into_iter()
+        .map(|(delta, (count, sample_ip))| TtlClusterRow {
+            delta,
+            classification: classify_ttl_delta(delta).to_string(),
+            count,
+            sample_ip,
+        })
+        .collect();
+    ttl_clusters.sort_by_key(|c| std::cmp::Reverse(c.count));
+    ttl_clusters.truncate(16);
+
+    let mut grouped_rows: Vec<GroupedRow> = grp_map
+        .into_iter()
+        .map(|(key, g)| {
+            let tot = g.ok + g.fail;
+            let wr = if tot > 0 {
+                ((g.ok as f64 / tot as f64) * 1000.0).round() / 10.0
+            } else {
+                100.0
+            };
+            let best_strategy = if g.ok > 0 {
+                let bi = g
+                    .strat_ok
+                    .iter()
+                    .enumerate()
+                    .max_by_key(|&(_, &v)| v)
+                    .map(|(i, _)| i)
+                    .unwrap_or(3);
+                ALL_STRATEGIES[bi].to_string()
+            } else {
+                "—".to_string()
+            };
+            GroupedRow {
+                key,
+                label: g.label,
+                asn: g.asn,
+                country: g.country,
+                total: g.total,
+                ok: g.ok,
+                fail: g.fail,
+                anomalies: g.anomalies,
+                scanners: g.scanners,
+                win_rate_pct: wr,
+                avg_rtt_ms: g
+                    .rtt_sum
+                    .checked_div(g.rtt_cnt)
+                    .map_or(0, |v| v.min(u16::MAX as u64) as u16),
+                avg_retransmits: if g.total > 0 {
+                    ((g.retrans_sum as f64 / g.total as f64) * 100.0).round() / 100.0
+                } else {
+                    0.0
+                },
+                best_strategy,
+                subnets_count: g.subnets_set.len() as u64,
+                subnets: {
+                    let mut v: Vec<String> = g.subnets_set.into_iter().collect();
+                    v.sort();
+                    v.truncate(16);
+                    v
+                },
+                bgp_prefixes: Vec::new(),
+            }
+        })
+        .collect();
+    if req.group_by == GroupByDim::Timeline {
+        grouped_rows.sort_by(|a, b| a.key.cmp(&b.key));
+    } else {
+        grouped_rows.sort_by_key(|r| std::cmp::Reverse((r.fail + r.anomalies, r.total)));
+    }
+    grouped_rows.truncate(128);
+
+    let mut kind_breakdown: Vec<KindCountRow> = kind_map
+        .into_iter()
+        .map(|(kind, count)| KindCountRow { kind, count })
+        .collect();
+    kind_breakdown.sort_by_key(|k| std::cmp::Reverse(k.count));
+    kind_breakdown.truncate(16);
+
+    let discovered_patterns = synthesize_slice_patterns(
+        &summary,
+        &strategy_matrix,
+        &freeze_buckets,
+        &ttl_clusters,
+        &grouped_rows,
+        &kind_breakdown,
+        req.group_by,
+    );
+
+    let mut decisions: Vec<DecisionChRow> = decisions_all
+        .iter()
+        .filter(|d| {
+            if let Some(from) = req.from_ms
+                && d.ts_ms < from
+            {
+                return false;
+            }
+            if let Some(to) = req.to_ms
+                && d.ts_ms > to
+            {
+                return false;
+            }
+            if let Some(asn) = req.asn
+                && d.asn != asn
+            {
+                return false;
+            }
+            if let Some(ref sub_ip) = req.subnet_or_ip {
+                let q = sub_ip.trim();
+                if !q.is_empty() && !d.subnet.contains(q) && !d.client_ip.contains(q) {
+                    return false;
+                }
+            }
+            true
+        })
+        .cloned()
+        .collect();
+    decisions.sort_by_key(|d| std::cmp::Reverse((d.ts_ms, d.dec_seq)));
+    decisions.truncate(200);
+
+    let cap = req.limit.clamp(1, 20_000);
+    let mut events: Vec<ForensicChRow> = matched.to_vec();
+    events.sort_by_key(|e| std::cmp::Reverse((e.ts_ms, e.id)));
+    events.truncate(cap);
+
+    let mut timeline: Vec<TimelineBucket> = tl_map.into_values().collect();
+    timeline.sort_by_key(|b| b.ts_ms);
+    timeline.truncate(240);
+
+    QueryResponse {
+        summary,
+        group_by: req.group_by,
+        grouped_rows,
+        strategy_matrix,
+        freeze_buckets,
+        ttl_clusters,
+        discovered_patterns,
+        decisions,
+        events,
+        timeline_step_ms: step_ms,
+        timeline,
+        kind_breakdown,
+    }
+}
+
+impl AnalyticsBackend for MemoryBackend {
+    fn backend_kind(&self) -> &'static str {
+        "memory"
+    }
+
+    fn ping(&self) -> BoxFut<'_, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn init_schema(&self) -> BoxFut<'_, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn load_remote_hwm(&self) -> BoxFut<'_, Result<Option<HwmState>, String>> {
+        Box::pin(async move {
+            let g = self.inner.lock().unwrap();
+            if g.hwm.updated_ms == 0 {
+                Ok(None)
+            } else {
+                Ok(Some(g.hwm.clone()))
+            }
+        })
+    }
+
+    fn save_remote_hwm(&self, row: HwmChRow) -> BoxFut<'_, Result<(), String>> {
+        Box::pin(async move {
+            let mut g = self.inner.lock().unwrap();
+            if row.stream == "forensics" {
+                g.hwm.forensics_segment = row.last_segment;
+                g.hwm.forensics_seq = row.last_seq;
+                g.hwm.forensics_rows = row.rows_ingested;
+            } else if row.stream == "decisions" {
+                g.hwm.decisions_segment = row.last_segment;
+                g.hwm.decisions_seq = row.last_seq;
+                g.hwm.decisions_rows = row.rows_ingested;
+            }
+            g.hwm.updated_ms = row.updated_ms;
+            Ok(())
+        })
+    }
+
+    fn insert_forensics(&self, rows: Vec<ForensicChRow>) -> BoxFut<'_, Result<(), String>> {
+        Box::pin(async move {
+            self.inner.lock().unwrap().events.extend(rows);
+            Ok(())
+        })
+    }
+
+    fn insert_decisions(&self, rows: Vec<DecisionChRow>) -> BoxFut<'_, Result<(), String>> {
+        Box::pin(async move {
+            self.inner.lock().unwrap().decisions.extend(rows);
+            Ok(())
+        })
+    }
+
+    fn query_facets(&self) -> BoxFut<'_, Result<FacetsResponse, String>> {
+        Box::pin(async move {
+            let g = self.inner.lock().unwrap();
+            let mut min_ts_ms = u64::MAX;
+            let mut max_ts_ms = 0u64;
+            let mut asn_map: HashMap<u32, (String, String, u64)> = HashMap::new();
+            let mut countries = HashSet::new();
+            let mut snis = HashSet::new();
+            let mut kinds = HashSet::new();
+            let mut os_list = HashSet::new();
+            let mut proto_sigs = HashSet::new();
+
+            for ev in &g.events {
+                min_ts_ms = min_ts_ms.min(ev.ts_ms);
+                max_ts_ms = max_ts_ms.max(ev.ts_ms);
+                if ev.asn > 0 {
+                    let e = asn_map
+                        .entry(ev.asn)
+                        .or_insert_with(|| (ev.as_org.clone(), ev.country.clone(), 0));
+                    e.2 += 1;
+                }
+                if !ev.country.is_empty() {
+                    countries.insert(ev.country.clone());
+                }
+                if !ev.sni.is_empty() {
+                    snis.insert(ev.sni.clone());
+                }
+                if !ev.kind.is_empty() {
+                    kinds.insert(ev.kind.clone());
+                }
+                if !ev.os.is_empty() {
+                    os_list.insert(ev.os.clone());
+                }
+                if !ev.proto_sig.is_empty() {
+                    proto_sigs.insert(ev.proto_sig.clone());
+                }
+            }
+            if min_ts_ms == u64::MAX {
+                min_ts_ms = 0;
+            }
+
+            let mut asns: Vec<AsnFacet> = asn_map
+                .into_iter()
+                .map(|(asn, (as_org, country, events))| AsnFacet {
+                    asn,
+                    as_org,
+                    country,
+                    events,
+                })
+                .collect();
+            asns.sort_by_key(|a| std::cmp::Reverse(a.events));
+            asns.truncate(100);
+
+            let sort_vec = |set: HashSet<String>| -> Vec<String> {
+                let mut v: Vec<String> = set.into_iter().collect();
+                v.sort();
+                v
+            };
+
+            Ok(FacetsResponse {
+                min_ts_ms,
+                max_ts_ms,
+                total_events: g.events.len() as u64,
+                total_decisions: g.decisions.len() as u64,
+                asns,
+                countries: sort_vec(countries),
+                snis: sort_vec(snis),
+                kinds: sort_vec(kinds),
+                os_list: sort_vec(os_list),
+                proto_sigs: sort_vec(proto_sigs),
+                strategies: ALL_STRATEGIES.iter().map(|s| (*s).to_string()).collect(),
+            })
+        })
+    }
+
+    fn execute_query(&self, req: QueryRequest) -> BoxFut<'_, Result<QueryResponse, String>> {
+        Box::pin(async move {
+            let started = Instant::now();
+            let (matched, decisions) = {
+                let g = self.inner.lock().unwrap();
+                let m: Vec<ForensicChRow> = g
+                    .events
+                    .iter()
+                    .filter(|ev| row_matches_filter(ev, &req))
+                    .cloned()
+                    .collect();
+                (m, g.decisions.clone())
+            };
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            Ok(evaluate_query_on_slice(
+                &matched, &decisions, &req, elapsed_ms,
+            ))
+        })
+    }
+
+    fn fetch_playbook_inputs(
+        &self,
+        lookback_hours: u64,
+    ) -> BoxFut<'_, Result<Vec<PlaybookStatInput>, String>> {
+        Box::pin(async move {
+            let now = now_unix_ms();
+            let cutoff = now.saturating_sub(lookback_hours.max(1) * 3_600_000);
+            let g = self.inner.lock().unwrap();
+            let mut map: HashMap<(u64, String, String), PlaybookStatInput> = HashMap::new();
+            let mut seen_fail_bursts: HashSet<(String, String, String, u64)> = HashSet::new();
+            for ev in g.events.iter().filter(|e| e.ts_ms >= cutoff) {
+                if is_scanner_kind(&ev.kind) || ev.strategy.is_empty() {
+                    continue;
+                }
+                let hour_ms = (ev.ts_ms / 3_600_000) * 3_600_000;
+                let key = (hour_ms, ev.subnet.clone(), ev.strategy.clone());
+                let entry = map.entry(key).or_insert_with(|| PlaybookStatInput {
+                    hour_ms,
+                    subnet: ev.subnet.clone(),
+                    asn: ev.asn,
+                    as_org: ev.as_org.clone(),
+                    country: ev.country.clone(),
+                    bgp_prefix: String::new(),
+                    strategy: ev.strategy.clone(),
+                    ok: 0,
+                    fail: 0,
+                    freezes: 0,
+                });
+                if is_ok_kind(&ev.kind) {
+                    entry.ok += 1;
+                } else if is_effective_failure_row(&ev.kind, ev.syn_ttl, ev.anomaly_ttl) {
+                    let burst_key = (
+                        ev.client_ip.clone(),
+                        ev.strategy.clone(),
+                        ev.kind.clone(),
+                        ev.ts_ms / 50,
+                    );
+                    if seen_fail_bursts.insert(burst_key) {
+                        entry.fail += 1;
+                    }
+                    if matches!(ev.kind.as_str(), "byte_budget_freeze" | "rwnd_zero_clamp") {
+                        entry.freezes += 1;
+                    }
+                }
+            }
+            Ok(map.into_values().collect())
+        })
+    }
+
+    fn compute_playbook(
+        &self,
+        cfg: PlaybookConfig,
+        based_on_dec_hwm: u64,
+    ) -> BoxFut<'_, Result<StrategyPlaybook, String>> {
+        Box::pin(async move {
+            let now = now_unix_ms();
+            let inputs = self.fetch_playbook_inputs(cfg.lookback_hours).await?;
+            Ok(build_playbook_from_stats(
+                &inputs,
+                cfg.min_samples,
+                based_on_dec_hwm,
+                now,
+            ))
+        })
+    }
+}
