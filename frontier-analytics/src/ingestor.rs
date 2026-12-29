@@ -11,11 +11,13 @@ use tokio::net::TcpStream;
 use tracing::{info, warn};
 
 use crate::backend::AnalyticsBackend;
+use crate::ml::{MlStatusReport, QuantizedModelBundle, train_quantized_neural_model};
 use crate::mmdb::MmdbEnricher;
 use crate::models::{
     DecisionChRow, ForensicChRow, HwmChRow, HwmState, PlaybookConfig, RawDecisionRecord,
     RawForensicRecord, StrategyPlaybook, now_unix_ms,
 };
+use crate::viterbi::decode_carrier_regimes;
 
 const CHUNK_ROWS: usize = 4_000;
 
@@ -56,8 +58,10 @@ pub struct AnalyticsEngine {
     pub frontier_api_token: Option<String>,
     hwm: Mutex<HwmState>,
     playbook_cfg: Mutex<PlaybookConfig>,
+    ml_status: Mutex<MlStatusReport>,
     last_error: Mutex<Option<String>>,
     ingest_gate: tokio::sync::Mutex<()>,
+    init_gate: tokio::sync::Mutex<()>,
     ch_healthy: AtomicBool,
     schema_ready: AtomicBool,
 }
@@ -84,6 +88,17 @@ impl AnalyticsEngine {
             .and_then(|b| serde_json::from_slice::<PlaybookConfig>(&b).ok())
             .unwrap_or_default();
 
+        let ml_path = data_dir.join("analytics-ml-status.json");
+        let local_ml = fs::read(&ml_path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<MlStatusReport>(&b).ok())
+            .unwrap_or_else(|| MlStatusReport {
+                model_version: 1,
+                source: "physics_prior".to_string(),
+                etc_mimicry_score_pct: 92,
+                ..Default::default()
+            });
+
         Arc::new(Self {
             backend,
             mmdb,
@@ -98,38 +113,53 @@ impl AnalyticsEngine {
                 .filter(|s| !s.is_empty()),
             hwm: Mutex::new(local_hwm),
             playbook_cfg: Mutex::new(local_cfg),
+            ml_status: Mutex::new(local_ml),
             last_error: Mutex::new(None),
             ingest_gate: tokio::sync::Mutex::new(()),
+            init_gate: tokio::sync::Mutex::new(()),
             ch_healthy: AtomicBool::new(false),
             schema_ready: AtomicBool::new(false),
         })
     }
 
     pub async fn ensure_ready(&self) -> Result<(), String> {
-        if !self.schema_ready.load(Ordering::Relaxed) {
-            match self.backend.init_schema().await {
-                Ok(()) => {
-                    self.schema_ready.store(true, Ordering::Relaxed);
-                    self.ch_healthy.store(true, Ordering::Relaxed);
-                    *self.last_error.lock().unwrap() = None;
-                }
-                Err(e) => {
-                    self.ch_healthy.store(false, Ordering::Relaxed);
-                    *self.last_error.lock().unwrap() = Some(e.clone());
-                    return Err(e);
-                }
-            }
-
-            // Recover HWM from ClickHouse if local `analytics-hwm.json` was empty/missing
-            let needs_remote = {
-                let g = self.hwm.lock().unwrap();
-                g.forensics_segment.is_empty() && g.decisions_segment.is_empty()
-            };
-            if needs_remote && let Ok(Some(remote)) = self.backend.load_remote_hwm().await {
-                *self.hwm.lock().unwrap() = remote.clone();
-                self.persist_local_hwm(&remote);
-            }
+        if self.schema_ready.load(Ordering::Acquire) {
+            return Ok(());
         }
+        let _init_guard = self.init_gate.lock().await;
+        if self.schema_ready.load(Ordering::Acquire) {
+            return Ok(());
+        }
+
+        if let Err(e) = self.backend.init_schema().await {
+            self.ch_healthy.store(false, Ordering::Relaxed);
+            *self.last_error.lock().unwrap() = Some(e.clone());
+            return Err(e);
+        }
+
+        // Recover/merge HWM from ClickHouse monotonically BEFORE publishing `schema_ready = true`
+        let needs_remote = {
+            let g = self.hwm.lock().unwrap();
+            g.forensics_segment.is_empty() && g.decisions_segment.is_empty()
+        };
+        if needs_remote && let Ok(Some(remote)) = self.backend.load_remote_hwm().await {
+            let merged = {
+                let mut g = self.hwm.lock().unwrap();
+                if remote.forensics_segment > g.forensics_segment {
+                    g.forensics_segment = remote.forensics_segment;
+                }
+                if remote.decisions_segment > g.decisions_segment {
+                    g.decisions_segment = remote.decisions_segment;
+                }
+                g.updated_ms = g.updated_ms.max(remote.updated_ms);
+                g.clone()
+            };
+            self.persist_local_hwm(&merged);
+        }
+
+        self.ch_healthy.store(true, Ordering::Relaxed);
+        *self.last_error.lock().unwrap() = None;
+        self.schema_ready.store(true, Ordering::Release);
         Ok(())
     }
 
@@ -412,7 +442,97 @@ impl AnalyticsEngine {
             now_unix_ms(),
         );
         self.mmdb.enrich_playbook(&mut pb);
+        if let Ok(regimes) = self.backend.fetch_viterbi_regimes(cfg.lookback_hours).await
+            && !regimes.is_empty()
+        {
+            crate::backend::enrich_playbook_with_viterbi_regimes(&mut pb, &regimes);
+        }
         Ok(pb)
+    }
+
+    pub async fn ml_status_snapshot(&self) -> Result<MlStatusReport, String> {
+        self.ensure_ready().await?;
+        let now = now_unix_ms();
+        let cur = self.ml_status.lock().unwrap().clone();
+        if cur.trained_samples > 0 && now.saturating_sub(cur.generated_unix_ms) < 30_000 {
+            return Ok(cur);
+        }
+        let cfg = self.playbook_config();
+        let recent = self
+            .backend
+            .fetch_recent_events(cfg.lookback_hours, 10_000)
+            .await?;
+        if recent.is_empty() {
+            return Ok(cur);
+        }
+        let regimes = self
+            .backend
+            .fetch_viterbi_regimes(cfg.lookback_hours)
+            .await
+            .unwrap_or_else(|_| decode_carrier_regimes(&recent));
+        let (_, mut fresh) = train_quantized_neural_model(
+            &recent,
+            &regimes,
+            cur.model_version.saturating_sub(1),
+            now,
+        );
+        fresh.model_version = cur.model_version;
+        fresh.last_push_ms = cur.last_push_ms;
+        fresh.last_push_error = cur.last_push_error;
+        *self.ml_status.lock().unwrap() = fresh.clone();
+        Ok(fresh)
+    }
+
+    /// Trains an L2-regularized post-change-point `Int8 Residual MLP` from ClickHouse telemetry
+    /// and hot-pushes `PUT /api/v1/neural-model` to `frontier`.
+    pub async fn train_and_push_neural_model(&self) -> Result<MlStatusReport, String> {
+        let Some(ref api_url) = self.frontier_api_url else {
+            return Err("FRONTIER_API_URL is not configured on frontier-analytics".into());
+        };
+        self.ensure_ready().await?;
+        let cfg = self.playbook_config();
+        let events = self
+            .backend
+            .fetch_recent_events(cfg.lookback_hours, 20_000)
+            .await?;
+        let regimes = self
+            .backend
+            .fetch_viterbi_regimes(cfg.lookback_hours)
+            .await
+            .unwrap_or_else(|_| decode_carrier_regimes(&events));
+        let prev_ver = self.ml_status.lock().unwrap().model_version;
+        let now = now_unix_ms();
+        let (bundle, mut report) = train_quantized_neural_model(&events, &regimes, prev_ver, now);
+
+        let push_res =
+            put_neural_model_http(api_url, self.frontier_api_token.as_deref(), &bundle).await;
+        report.last_push_ms = now;
+        match push_res {
+            Ok(applied) => {
+                report.model_version = applied.version;
+                report.last_push_error = None;
+                *self.ml_status.lock().unwrap() = report.clone();
+                self.persist_ml_status(&report);
+                Ok(report)
+            }
+            Err(err) => {
+                report.last_push_error = Some(err.clone());
+                *self.ml_status.lock().unwrap() = report.clone();
+                self.persist_ml_status(&report);
+                Err(err)
+            }
+        }
+    }
+
+    fn persist_ml_status(&self, report: &MlStatusReport) {
+        let _ = fs::create_dir_all(&self.data_dir);
+        let path = self.data_dir.join("analytics-ml-status.json");
+        let tmp = path.with_extension("json.tmp");
+        if let Ok(bytes) = serde_json::to_vec_pretty(report)
+            && fs::write(&tmp, &bytes).is_ok()
+        {
+            let _ = fs::rename(&tmp, &path);
+        }
     }
 
     /// Synthesizes (or enriches) Playbook and pushes `PUT /api/v1/playbook` directly to `frontier`.
@@ -541,6 +661,9 @@ impl AnalyticsEngine {
                             "auto-synced StrategyPlaybook to frontier"
                         ),
                         Err(e) => warn!(error = %e, "auto-sync StrategyPlaybook failed"),
+                    }
+                    if let Err(e) = eng.train_and_push_neural_model().await {
+                        warn!(error = %e, "auto-sync Int8 NeuralEngine failed");
                     }
                 }
 
@@ -679,6 +802,80 @@ async fn put_playbook_http(
     } else {
         Err(format!(
             "frontier rejected playbook (HTTP {status}): {}",
+            String::from_utf8_lossy(resp_body)
+        ))
+    }
+}
+
+async fn put_neural_model_http(
+    base_url: &str,
+    token: Option<&str>,
+    bundle: &QuantizedModelBundle,
+) -> Result<QuantizedModelBundle, String> {
+    let stripped = base_url
+        .trim()
+        .trim_start_matches("http://")
+        .trim_start_matches("https://")
+        .trim_end_matches('/');
+    let host_port = if stripped.contains(':') {
+        stripped.to_string()
+    } else {
+        format!("{stripped}:9104")
+    };
+
+    let body = serde_json::to_vec(bundle)
+        .map_err(|e| format!("serialize neural model payload failed: {e}"))?;
+    let mut stream = tokio::time::timeout(Duration::from_secs(4), TcpStream::connect(&host_port))
+        .await
+        .map_err(|_| format!("connect `{host_port}` timed out"))?
+        .map_err(|e| format!("connect `{host_port}` failed: {e}"))?;
+
+    let mut req = format!(
+        "PUT /api/v1/neural-model HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+        body.len()
+    );
+    if let Some(tok) = token.filter(|s| !s.is_empty()) {
+        req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+    }
+    req.push_str("\r\n");
+
+    let resp = tokio::time::timeout(Duration::from_secs(6), async {
+        stream
+            .write_all(req.as_bytes())
+            .await
+            .map_err(|e| format!("write header to frontier failed: {e}"))?;
+        stream
+            .write_all(&body)
+            .await
+            .map_err(|e| format!("write body to frontier failed: {e}"))?;
+
+        let mut buf = Vec::with_capacity(4096);
+        stream
+            .read_to_end(&mut buf)
+            .await
+            .map_err(|e| format!("read response from frontier failed: {e}"))?;
+        Ok::<Vec<u8>, String>(buf)
+    })
+    .await
+    .map_err(|_| format!("HTTP exchange with `{host_port}` timed out"))??;
+
+    let Some(sep) = resp.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Err("malformed HTTP response from frontier".into());
+    };
+    let head = std::str::from_utf8(&resp[..sep]).unwrap_or("");
+    let status: u16 = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(502);
+    let resp_body = &resp[sep + 4..];
+    if (200..300).contains(&status) {
+        serde_json::from_slice::<QuantizedModelBundle>(resp_body)
+            .map_err(|e| format!("invalid neural model JSON from frontier: {e}"))
+    } else {
+        Err(format!(
+            "frontier rejected neural model (HTTP {status}): {}",
             String::from_utf8_lossy(resp_body)
         ))
     }

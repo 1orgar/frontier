@@ -1,6 +1,6 @@
 [package]
 name = "frontier-analytics"
-version = "1.1.2"
+version = "1.2.0"
 edition = "2024"
 description = "Headless ClickHouse Native TCP (:9000) HWM Segment Loader, Offline MMDB ASN Enricher, Query-Driven Analytics API & Strategy Playbook Engine for Frontier"
 license = "MIT"

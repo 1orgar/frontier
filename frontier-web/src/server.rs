@@ -1,15 +1,16 @@
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use tracing::{info, warn};
 
-use crate::auth::{AuthError, AuthManager};
+use crate::auth::{AuthError, AuthManager, RbacRole};
 use crate::collector::UpstreamCollector;
 use crate::crypto::JwtClaims;
 use crate::oidc::form_urlencode;
@@ -23,7 +24,7 @@ const FAVICON_32_PNG: &[u8] = include_bytes!("../static/favicon-32.png");
 const FAVICON_64_PNG: &[u8] = include_bytes!("../static/favicon-64.png");
 const APPLE_TOUCH_PNG: &[u8] = include_bytes!("../static/apple-touch-icon.png");
 const WEB_MANIFEST: &str = include_str!("../static/manifest.webmanifest");
-const MAX_BODY_BYTES: usize = 262_144;
+const MAX_BODY_BYTES: usize = 524_288;
 
 #[derive(Deserialize)]
 struct LoginRequest {
@@ -37,6 +38,18 @@ struct HttpReq {
     query: String,
     headers: HashMap<String, String>,
     body: Vec<u8>,
+    too_large: bool,
+}
+
+const WEB_WORKER_THREADS: usize = 16;
+const MAX_SSE_CLIENTS: usize = 32;
+
+struct SseClientGuard(Arc<AtomicUsize>);
+
+impl Drop for SseClientGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 pub fn spawn_web_server(
@@ -48,7 +61,56 @@ pub fn spawn_web_server(
     let listener = TcpListener::bind(listen_addr)?;
     listener.set_nonblocking(true)?;
     let bound = listener.local_addr()?;
-    info!(listen = %bound, "Frontier Web UI & JWT Control Plane listening");
+    info!(
+        listen = %bound,
+        workers = WEB_WORKER_THREADS,
+        "Frontier Web UI, SSE Stream & JWT Control Plane listening"
+    );
+
+    let (work_tx, work_rx) = mpsc::sync_channel::<(TcpStream, IpAddr)>(128);
+    // Double capacity relative to `active_sse` (`MAX_SSE_CLIENTS = 32`) so bounded registration
+    // handover after `active_sse` reservation can never drop an accepted SSE socket due to queue fullness.
+    let (sse_reg_tx, sse_reg_rx) =
+        mpsc::sync_channel::<(TcpStream, SseClientGuard)>(MAX_SSE_CLIENTS * 2);
+    let shared_rx = Arc::new(Mutex::new(work_rx));
+    let active_sse = Arc::new(AtomicUsize::new(0));
+    let mut workers = Vec::with_capacity(WEB_WORKER_THREADS);
+
+    let col_mux = Arc::clone(&collector);
+    let sd_mux = Arc::clone(&shutdown);
+    let sse_mux_handle = thread::Builder::new()
+        .name("frontier-web-sse-mux".into())
+        .spawn(move || run_sse_multiplexer(sse_reg_rx, col_mux, sd_mux))?;
+
+    for idx in 0..WEB_WORKER_THREADS {
+        let rx_cl = Arc::clone(&shared_rx);
+        let auth_cl = Arc::clone(&auth);
+        let col_cl = Arc::clone(&collector);
+        let sse_cl = Arc::clone(&active_sse);
+        let sse_tx_cl = sse_reg_tx.clone();
+        let wh = thread::Builder::new()
+            .name(format!("frontier-web-w{idx}"))
+            .spawn(move || {
+                loop {
+                    let job = {
+                        let Ok(guard) = rx_cl.lock() else {
+                            break;
+                        };
+                        guard.recv()
+                    };
+                    match job {
+                        Ok((stream, peer_ip)) => {
+                            let _ = handle_conn(
+                                stream, peer_ip, &auth_cl, &col_cl, &sse_cl, &sse_tx_cl,
+                            );
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })?;
+        workers.push(wh);
+    }
+    drop(sse_reg_tx);
 
     let handle = thread::Builder::new()
         .name("frontier-web-http".into())
@@ -59,11 +121,17 @@ pub fn spawn_web_server(
                         let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(6)));
                         let _ = stream.set_write_timeout(Some(Duration::from_secs(6)));
-                        let a = Arc::clone(&auth);
-                        let c = Arc::clone(&collector);
-                        thread::spawn(move || {
-                            let _ = handle_conn(stream, peer.ip(), &a, &c);
-                        });
+                        if let Err(mpsc::TrySendError::Full((mut busy_stream, _))) =
+                            work_tx.try_send((stream, peer.ip()))
+                        {
+                            let _ = write_resp(
+                                &mut busy_stream,
+                                503,
+                                "application/json",
+                                None,
+                                br#"{"error":"server busy"}"#,
+                            );
+                        }
                     }
                     Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(15));
@@ -74,21 +142,108 @@ pub fn spawn_web_server(
                     }
                 }
             }
+            drop(work_tx);
+            for w in workers {
+                let _ = w.join();
+            }
+            let _ = sse_mux_handle.join();
         })?;
 
     Ok((bound, handle))
 }
 
+/// Writes an SSE frame to a non-blocking client socket with a strict `40 ms` stall ceiling,
+/// preventing slow/stalled browser tabs from causing Head-of-Line blocking across other SSE operators.
+fn write_sse_nonblocking(sock: &mut TcpStream, mut buf: &[u8]) -> bool {
+    let deadline = Instant::now() + Duration::from_millis(40);
+    while !buf.is_empty() {
+        match sock.write(buf) {
+            Ok(0) => return false,
+            Ok(n) => buf = &buf[n..],
+            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if Instant::now() >= deadline {
+                    return false;
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+fn run_sse_multiplexer(
+    reg_rx: Receiver<(TcpStream, SseClientGuard)>,
+    collector: Arc<UpstreamCollector>,
+    shutdown: Arc<AtomicBool>,
+) {
+    let mut clients: Vec<(TcpStream, SseClientGuard)> = Vec::with_capacity(MAX_SSE_CLIENTS);
+    let mut active_sub: Option<Receiver<Arc<Vec<u8>>>> = None;
+    let mut idle_ticks = 0u32;
+
+    while !shutdown.load(Ordering::Relaxed) {
+        if clients.is_empty() {
+            active_sub = None;
+            idle_ticks = 0;
+            match reg_rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(client) => clients.push(client),
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+
+        while let Ok(client) = reg_rx.try_recv() {
+            clients.push(client);
+        }
+
+        let rx = active_sub.get_or_insert_with(|| collector.subscribe_sse());
+        match rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(frame) => {
+                idle_ticks = 0;
+                while let Ok(client) = reg_rx.try_recv() {
+                    clients.push(client);
+                }
+                clients.retain_mut(|(sock, _guard)| write_sse_nonblocking(sock, &frame));
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                idle_ticks += 1;
+                if idle_ticks >= 75 {
+                    idle_ticks = 0;
+                    clients.retain_mut(|(sock, _guard)| {
+                        write_sse_nonblocking(sock, b": heartbeat\n\n")
+                    });
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                active_sub = None;
+            }
+        }
+    }
+}
+
 fn handle_conn(
     mut stream: TcpStream,
-    peer_ip: IpAddr,
+    raw_peer_ip: IpAddr,
     auth: &AuthManager,
     collector: &UpstreamCollector,
+    active_sse: &Arc<AtomicUsize>,
+    sse_reg_tx: &SyncSender<(TcpStream, SseClientGuard)>,
 ) -> io::Result<()> {
     let Some(req) = parse_request(&mut stream)? else {
         return Ok(());
     };
-    let peer_ip = effective_client_ip(peer_ip, &req.headers);
+    if req.too_large {
+        return write_resp(
+            &mut stream,
+            413,
+            "application/json",
+            None,
+            br#"{"error":"payload too large (max 512 KiB)"}"#,
+        );
+    }
+    let trusted_proxy = is_trusted_proxy_ip(raw_peer_ip);
+    let peer_ip = effective_client_ip(raw_peer_ip, &req.headers);
 
     let is_head = req.method == "HEAD";
     match (req.method.as_str(), req.path.as_str()) {
@@ -182,7 +337,7 @@ fn handle_conn(
                 return write_redirect(&mut stream, &loc, &[]);
             };
             let now = AuthManager::now_unix_secs();
-            match oidc.start_authorization(&req.headers, now) {
+            match oidc.start_authorization_for_peer(&req.headers, trusted_proxy, now) {
                 Ok(start) => {
                     let secure_attr = if start.is_https { "; Secure" } else { "" };
                     let ctx_cookie = format!(
@@ -236,7 +391,7 @@ fn handle_conn(
                             identity.roles.join(",")
                         ),
                     );
-                    let secure_attr = if is_https_request(&req.headers) {
+                    let secure_attr = if is_https_request(raw_peer_ip, &req.headers) {
                         "; Secure"
                     } else {
                         ""
@@ -290,7 +445,7 @@ fn handle_conn(
                         "LOGIN",
                         format!("Issued HS256 JWT session for {peer_ip}"),
                     );
-                    let secure_attr = if is_https_request(&req.headers) {
+                    let secure_attr = if is_https_request(raw_peer_ip, &req.headers) {
                         "; Secure"
                     } else {
                         ""
@@ -398,11 +553,32 @@ fn handle_conn(
                 );
             }
 
+            let user_role = RbacRole::from_claim_str(&claims.role);
+            let min_role = required_rbac_role(&req.method, &req.path, &req.body);
+            if !user_role.satisfies(min_role) {
+                let err = serde_json::json!({
+                    "error": format!(
+                        "insufficient_role: route requires '{}', current role is '{}'",
+                        min_role.as_str(),
+                        user_role.as_str()
+                    ),
+                    "required_role": min_role.as_str(),
+                    "role": user_role.as_str(),
+                });
+                return write_resp(
+                    &mut stream,
+                    403,
+                    "application/json",
+                    None,
+                    &serde_json::to_vec(&err).unwrap_or_default(),
+                );
+            }
+
             match (req.method.as_str(), req.path.as_str()) {
                 ("GET", "/api/auth/me") => {
                     let body = serde_json::json!({
                         "user": claims.sub,
-                        "role": claims.role,
+                        "role": user_role.as_str(),
                         "auth": claims.auth,
                         "exp": claims.exp,
                         "remaining_secs": claims.exp.saturating_sub(now),
@@ -423,7 +599,7 @@ fn handle_conn(
                         &claims.auth,
                         now,
                     );
-                    let secure_attr = if is_https_request(&req.headers) {
+                    let secure_attr = if is_https_request(raw_peer_ip, &req.headers) {
                         "; Secure"
                     } else {
                         ""
@@ -445,6 +621,47 @@ fn handle_conn(
                     let payload = collector.snapshot(pts);
                     let body = serde_json::to_vec(&payload).unwrap_or_default();
                     write_resp(&mut stream, 200, "application/json", None, &body)
+                }
+                ("GET", "/api/events/stream") => {
+                    if active_sse
+                        .try_update(Ordering::AcqRel, Ordering::Acquire, |c| {
+                            (c < MAX_SSE_CLIENTS).then_some(c + 1)
+                        })
+                        .is_err()
+                    {
+                        return write_resp(
+                            &mut stream,
+                            503,
+                            "application/json",
+                            None,
+                            br#"{"error":"too many active SSE streams"}"#,
+                        );
+                    }
+                    let sse_guard = SseClientGuard(Arc::clone(active_sse));
+                    let pts = parse_query_usize(&req.query, "points").unwrap_or(90);
+                    let initial = collector.snapshot(pts);
+                    let init_json = serde_json::to_vec(&initial).unwrap_or_default();
+                    let head = concat!(
+                        "HTTP/1.1 200 OK\r\n",
+                        "Content-Type: text/event-stream; charset=utf-8\r\n",
+                        "Cache-Control: no-cache, no-transform\r\n",
+                        "Connection: keep-alive\r\n",
+                        "X-Accel-Buffering: no\r\n",
+                        "X-Content-Type-Options: nosniff\r\n\r\n"
+                    );
+                    stream.write_all(head.as_bytes())?;
+                    stream.write_all(b"retry: 3000\nevent: dashboard\ndata: ")?;
+                    stream.write_all(&init_json)?;
+                    stream.write_all(b"\n\n")?;
+                    stream.flush()?;
+
+                    if req.query.contains("once=true") {
+                        return Ok(());
+                    }
+
+                    let _ = stream.set_nonblocking(true);
+                    let _ = sse_reg_tx.try_send((stream, sse_guard));
+                    Ok(())
                 }
                 ("GET", "/api/analytics/facets") => match collector.analytics_facets() {
                     Ok(res) => write_resp(
@@ -605,6 +822,55 @@ fn handle_conn(
                                 &claims.sub,
                                 "PLAYBOOK_CONFIG",
                                 String::from_utf8_lossy(&req.body).into_owned(),
+                            );
+                            write_resp(
+                                &mut stream,
+                                200,
+                                "application/json",
+                                None,
+                                &serde_json::to_vec(&res).unwrap_or_default(),
+                            )
+                        }
+                        Err((code, msg)) => {
+                            let err = serde_json::json!({ "error": msg });
+                            write_resp(
+                                &mut stream,
+                                code,
+                                "application/json",
+                                None,
+                                &serde_json::to_vec(&err).unwrap_or_default(),
+                            )
+                        }
+                    }
+                }
+                ("GET", "/api/analytics/ml/status") => match collector.analytics_ml_status() {
+                    Ok(res) => write_resp(
+                        &mut stream,
+                        200,
+                        "application/json",
+                        None,
+                        &serde_json::to_vec(&res).unwrap_or_default(),
+                    ),
+                    Err((code, msg)) => {
+                        let err = serde_json::json!({ "error": msg });
+                        write_resp(
+                            &mut stream,
+                            code,
+                            "application/json",
+                            None,
+                            &serde_json::to_vec(&err).unwrap_or_default(),
+                        )
+                    }
+                },
+                ("POST" | "PUT", "/api/analytics/ml/train-push") => {
+                    match collector.analytics_ml_train_push() {
+                        Ok(res) => {
+                            collector.push_audit(
+                                "WARN",
+                                &claims.sub,
+                                "ML_TRAIN_PUSH",
+                                "Trained post-change-point Int8 Residual MLP & pushed to frontier"
+                                    .into(),
                             );
                             write_resp(
                                 &mut stream,
@@ -867,17 +1133,176 @@ fn has_csrf_header(headers: &HashMap<String, String>) -> bool {
     headers.get("x-frontier-web").is_some_and(|v| !v.is_empty())
 }
 
-fn is_trusted_proxy_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private(),
-        IpAddr::V6(v6) => {
-            v6.is_loopback()
-                || (v6.segments()[0] & 0xfe00) == 0xfc00
-                || v6
-                    .to_ipv4_mapped()
-                    .is_some_and(|v4| v4.is_loopback() || v4.is_private())
+/// Checks whether a `PATCH /api/config` JSON body modifies security-critical / system-level settings
+/// (`webhook_url`, `telegram_*`, `alerts_enabled`, `whitelist_cidrs`, `forensics_enabled`, `forensics_max_disk_mb`)
+/// that strictly require `RbacRole::Admin` (while `RbacRole::Editor` can tune L3/L4 traffic/desync/autoban thresholds).
+fn config_patch_requires_admin(body: &[u8]) -> bool {
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return false;
+    };
+    let Some(obj) = val.as_object() else {
+        return false;
+    };
+    const ADMIN_ONLY_CONFIG_KEYS: &[&str] = &[
+        "webhook_url",
+        "telegram_bot_token",
+        "telegram_chat_id",
+        "alerts_enabled",
+        "alerts_cooldown_secs",
+        "alert_on_threat",
+        "alert_on_rst_wave",
+        "alert_on_autoban",
+        "whitelist_cidrs",
+        "forensics_enabled",
+        "forensics_max_disk_mb",
+    ];
+    ADMIN_ONLY_CONFIG_KEYS
+        .iter()
+        .any(|&k| obj.get(k).is_some_and(|v| !v.is_null()))
+}
+
+/// Authoritative RBAC route policy matrix (`None < Viewer < Editor < Admin`).
+fn required_rbac_role(method: &str, path: &str, body: &[u8]) -> RbacRole {
+    match (method, path) {
+        // Session introspection & token rotation are open to all authenticated users (including `none` role)
+        ("GET", "/api/auth/me") | ("POST", "/api/auth/refresh") => RbacRole::None,
+
+        // Read-only telemetry, SSE stream, ClickHouse retrospective explorer, and dataset exports
+        ("GET", "/api/dashboard")
+        | ("GET", "/api/events/stream")
+        | ("GET", "/api/analytics/facets")
+        | ("POST", "/api/analytics/query")
+        | ("POST", "/api/analytics/export")
+        | ("GET", "/api/analytics/playbook")
+        | ("GET", "/api/analytics/ml/status")
+        | ("GET", "/api/forensics/export") => RbacRole::Viewer,
+
+        // Operational NetOps actions (IP/CIDR bans, Playbook apply/config, HWM sync, NeuralEngine train-push)
+        ("POST", "/api/analytics/sync")
+        | ("POST" | "PUT", "/api/analytics/playbook/apply")
+        | ("PUT" | "POST", "/api/analytics/playbook/config")
+        | ("POST" | "PUT", "/api/analytics/ml/train-push")
+        | ("POST", "/api/bans")
+        | ("POST", "/api/bans/unban")
+        | ("POST", "/api/bans/load-scanners") => RbacRole::Editor,
+
+        // Runtime config calibration: Editor for L3/L4 traffic/autoban knobs, Admin for webhooks/tokens/whitelists/disk
+        ("PATCH" | "POST", "/api/config") => {
+            if config_patch_requires_admin(body) {
+                RbacRole::Admin
+            } else {
+                RbacRole::Editor
+            }
+        }
+
+        // Destructive & external-egress operations strictly require `Admin`
+        ("POST", "/api/bans/purge-auto")
+        | ("POST", "/api/alerts/test")
+        | ("POST", "/api/reset") => RbacRole::Admin,
+
+        // Unknown `/api/*` routes still require at least `Viewer` before hitting 404
+        _ => RbacRole::Viewer,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrustedProxyNet {
+    V4 { net: u32, mask: u32 },
+    V6 { net: u128, mask: u128 },
+}
+
+impl TrustedProxyNet {
+    pub fn parse(raw: &str) -> Option<Self> {
+        let s = raw.trim();
+        if s.is_empty() {
+            return None;
+        }
+        let (addr_str, pref_opt) = match s.split_once('/') {
+            Some((a, p)) => (a.trim(), Some(p.trim().parse::<u8>().ok()?)),
+            None => (s, None),
+        };
+        let ip: IpAddr = addr_str.parse().ok()?;
+        let canon = match ip {
+            IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+            v4 => v4,
+        };
+        match canon {
+            IpAddr::V4(v4) => {
+                let p = pref_opt.unwrap_or(32);
+                if p > 32 {
+                    return None;
+                }
+                let mask = if p == 0 { 0 } else { u32::MAX << (32 - p) };
+                Some(Self::V4 {
+                    net: u32::from(v4) & mask,
+                    mask,
+                })
+            }
+            IpAddr::V6(v6) => {
+                let p = pref_opt.unwrap_or(128);
+                if p > 128 {
+                    return None;
+                }
+                let mask = if p == 0 { 0 } else { u128::MAX << (128 - p) };
+                Some(Self::V6 {
+                    net: u128::from(v6) & mask,
+                    mask,
+                })
+            }
         }
     }
+
+    pub fn contains(self, raw_ip: IpAddr) -> bool {
+        let ip = match raw_ip {
+            IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+            v4 => v4,
+        };
+        match (self, ip) {
+            (Self::V4 { net, mask }, IpAddr::V4(v4)) => (u32::from(v4) & mask) == net,
+            (Self::V6 { net, mask }, IpAddr::V6(v6)) => (u128::from(v6) & mask) == net,
+            _ => false,
+        }
+    }
+}
+
+fn configured_trusted_proxies() -> &'static [TrustedProxyNet] {
+    static TRUSTED: OnceLock<Vec<TrustedProxyNet>> = OnceLock::new();
+    TRUSTED.get_or_init(|| {
+        std::env::var("FRONTIER_WEB_TRUSTED_PROXIES")
+            .unwrap_or_default()
+            .split(',')
+            .filter_map(TrustedProxyNet::parse)
+            .collect()
+    })
+}
+
+/// Trusts `X-Forwarded-*` / `X-Real-IP` ONLY from loopback (`127.0.0.0/8`, `::1`) and,
+/// when `FRONTIER_WEB_TRUSTED_PROXIES` is unset, Docker private bridge networks (`172.16.0.0/12`)
+/// — never public WAN peers or arbitrary `10.0.0.0/8` / `192.168.0.0/16` LAN hosts unless explicitly listed.
+pub fn is_trusted_proxy_ip(ip: IpAddr) -> bool {
+    let v4_opt = match ip {
+        IpAddr::V4(v4) => Some(v4),
+        IpAddr::V6(v6) => {
+            if v6.is_loopback() {
+                return true;
+            }
+            v6.to_ipv4_mapped()
+        }
+    };
+    if let Some(v4) = v4_opt
+        && v4.is_loopback()
+    {
+        return true;
+    }
+    let configured = configured_trusted_proxies();
+    if !configured.is_empty() {
+        return configured.iter().any(|n| n.contains(ip));
+    }
+    // Zero-config compatibility for local Docker Compose reverse-proxy bridges (`172.16.0.0/12`)
+    v4_opt.is_some_and(|v4| {
+        let oct = v4.octets();
+        oct[0] == 172 && (16..=31).contains(&oct[1])
+    })
 }
 
 fn effective_client_ip(socket_peer: IpAddr, headers: &HashMap<String, String>) -> IpAddr {
@@ -901,11 +1326,12 @@ fn effective_client_ip(socket_peer: IpAddr, headers: &HashMap<String, String>) -
     socket_peer
 }
 
-fn is_https_request(headers: &HashMap<String, String>) -> bool {
-    headers
-        .get("x-forwarded-proto")
-        .and_then(|v| v.split(',').next())
-        .is_some_and(|p| p.trim().eq_ignore_ascii_case("https"))
+fn is_https_request(socket_peer: IpAddr, headers: &HashMap<String, String>) -> bool {
+    is_trusted_proxy_ip(socket_peer)
+        && headers
+            .get("x-forwarded-proto")
+            .and_then(|v| v.split(',').next())
+            .is_some_and(|p| p.trim().eq_ignore_ascii_case("https"))
 }
 
 fn extract_cookie(headers: &HashMap<String, String>, cookie_name: &str) -> Option<String> {
@@ -992,8 +1418,17 @@ fn parse_request(stream: &mut TcpStream) -> io::Result<Option<HttpReq>> {
     let len = headers
         .get("content-length")
         .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(0)
-        .min(MAX_BODY_BYTES);
+        .unwrap_or(0);
+    if len > MAX_BODY_BYTES {
+        return Ok(Some(HttpReq {
+            method,
+            path,
+            query,
+            headers,
+            body: Vec::new(),
+            too_large: true,
+        }));
+    }
     let mut body = vec![0u8; len];
     if len > 0 {
         reader.read_exact(&mut body)?;
@@ -1005,6 +1440,7 @@ fn parse_request(stream: &mut TcpStream) -> io::Result<Option<HttpReq>> {
         query,
         headers,
         body,
+        too_large: false,
     }))
 }
 
@@ -1045,8 +1481,10 @@ fn write_resp(
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
+        413 => "Payload Too Large",
         429 => "Too Many Requests",
         502 => "Bad Gateway",
+        503 => "Service Unavailable",
         _ => "OK",
     };
 

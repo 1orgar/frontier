@@ -38,6 +38,12 @@
     "login.user": "Оператор",
     "login.pass": "Ключ доступа",
     "login.submit": "Открыть консоль (HS256 JWT)",
+    "noacc.kicker": "Ролевой контроль доступа · HTTP 403",
+    "noacc.title": "Нет доступа",
+    "noacc.subtitle": "Роль оператора не назначена",
+    "noacc.badge": "БЕЗ РОЛИ",
+    "noacc.desc": "Учётная запись успешно аутентифицирована, но ей не назначена роль оператора Frontier (admin, editor или viewer). Обратитесь к администратору для выдачи прав доступа в провайдере SSO.",
+    "noacc.logout": "Выйти из аккаунта",
     "hdr.sync": "Синхронизация с ядром...",
     "nav.overview": "Обзор",
     "nav.xray": "Рентген",
@@ -72,11 +78,11 @@
     "ov.th_hs": "Рукопожатий",
     "ov.th_last": "Последняя активность",
     "ov.sni_empty": "Ожидание TLS-рукопожатий...",
-    "ov.s4_title": "12 профилей L3/L4-шейпинга и детекторы транспортных аномалий",
-    "ov.strat_matrix": "Матрица профилей L3/L4-шейпинга",
-    "ov.ucb1_dist": "UCB1 + Каузальный DAG",
+    "ov.s4_title": "18 профилей L3/L4-шейпинга (12 базовых + 6 гибридов) и 24 детектора",
+    "ov.strat_matrix": "Матрица базовых и 4-фазных гибридных профилей",
+    "ov.ucb1_dist": "Ансамбли + Int8 ML + Каузальный DAG",
     "ov.anom_title": "Детекторы транспортных аномалий и спуфинга",
-    "ov.anom_sub": "Проактивные эвристики H1–H18",
+    "ov.anom_sub": "Проактивные эвристики H1–H24",
     "ov.s5_title": "Клиентские подсети /24 & /48 (UCB1 Bandit)",
     "ov.s5_hint": "Кликните по подсети, чтобы раскрыть реальные IP, регион и оператора ASN",
     "common.expand_ips": "Раскрыть все IP",
@@ -236,7 +242,7 @@
     "an.f_os": "Клиентская ОС (TCP SYN)",
     "an.opt_all_os": "Все ОС",
     "an.f_strat": "Профиль шейпинга",
-    "an.opt_all_strat": "Все 12 профилей",
+    "an.opt_all_strat": "Все 18 профилей (12 базовых + 6 гибридов)",
     "an.f_scope": "Срез событий",
     "an.sc_clients": "Клиентские сессии (без внешних сканеров)",
     "an.sc_all": "Все события (клиенты + сканеры)",
@@ -252,6 +258,9 @@
     "an.sc_h16": "Инъекция редиректа / MITM ACK>SND.NXT (H16)",
     "an.sc_h17": "Координированные зонды (H17)",
     "an.sc_h18": "Капельные TLS-сканеры (H18)",
+    "an.sc_h21": "Транзитный сбой Fatal TLS Alert (H21)",
+    "an.sc_h24": "Укороченные QUIC Initial сканеры (H24)",
+    "pb.quic_auto": "QUIC: авто",
     "an.f_grp": "Группировка отчёта",
     "an.gb_asn": "По операторам связи (ASN)",
     "an.gb_strat": "По 12 профилям шейпинга",
@@ -287,6 +296,8 @@
     "an.th_rtt": "RTT / Ретр.",
     "an.th_best": "Лучший профиль",
     "an.grp_empty": "Нет данных по выбранному фильтру",
+    "an.vit_title": "Декодированные режимы транзита операторов и точки смены политики (HMM + Viterbi)",
+    "an.vit_sub": "6-состояний лог-Витерби (поглощает одиночные радиопотери LTE)",
     "an.pat_title": "Выявленные паттерны и матрица 12 профилей на срезе",
     "an.mat_title": "Матрица 12 профилей на срезе",
     "an.mat_sub": "Только клиентские рукопожатия",
@@ -310,9 +321,16 @@
     "an.th_bytes": "Байт / Ретр.",
     "an.th_flags": "Флаги / Образец",
     "an.pass_prompt": "Выполните запрос на вкладке «Срез и Дашборд» для просмотра паспортов",
-    "pb.s1_title": "Управление плейбуками профилей по операторам (Cross-ASN Warm-Start)",
+    "pb.s1_title": "Ансамбли стратегий по операторам и управление Zero-Alloc Int8 ML",
     "pb.btn_recalc": "Пересчитать рекомендации CH",
+    "pb.btn_ml_push": "Обучить и залить Int8 ML",
     "pb.btn_apply": "Применить Playbook во Frontier",
+    "pb.ml_kicker1": "Int8 Residual MLP (L1-кэш · < 120 нс)",
+    "pb.ml_sub1": "0 Б аллокаций в пакетном тракте · 18 профилей + 6 MicroKnobs",
+    "pb.ml_kicker2": "Adversarial ETC Mimicry Score",
+    "pb.ml_sub2": "Естественность статистического профиля и защита от монокультуры",
+    "pb.ml_kicker3": "Точки смены Viterbi & Ротации ансамблей",
+    "pb.ml_sub3": "Отсечение устаревшей истории до change-point при L2-обучении",
     "pb.t3_kicker": "Уровень 3 · Cross-ASN Консенсус (новые AS)",
     "pb.t3_sub": "Стартовый профиль для ещё не виденных операторов",
     "pb.t2_kicker": "Уровень 2 · BGP Umbrella (блоки ISP)",
@@ -433,9 +451,11 @@
     });
   }
 
+  const ROLE_KEY = "frontier_web_role";
   let jwtToken = localStorage.getItem(TOKEN_KEY) || "";
   let jwtExp = Number(localStorage.getItem(EXP_KEY) || 0);
   let jwtUser = localStorage.getItem(USER_KEY) || "admin";
+  let jwtRole = localStorage.getItem(ROLE_KEY) || "admin";
   let jwtAuth = "local";
   let sessionActive = Boolean(jwtToken);
 
@@ -581,6 +601,115 @@
     showToast._t = setTimeout(() => el.classList.add("hidden"), 3400);
   }
 
+  function normalizeRbacRole(raw) {
+    const r = String(raw || "").trim().toLowerCase();
+    if (r === "admin" || r === "frontier-admin" || r === "frontier_admin" || r === "superadmin") {
+      return "admin";
+    }
+    if (r === "editor" || r === "frontier-editor" || r === "frontier_editor" || r === "operator" || r === "frontier-operator") {
+      return "editor";
+    }
+    if (r === "viewer" || r === "frontier-viewer" || r === "frontier_viewer" || r === "readonly" || r === "read-only" || r === "auditor") {
+      return "viewer";
+    }
+    return "none";
+  }
+
+  function roleLevel(role) {
+    return role === "admin" ? 3 : role === "editor" ? 2 : role === "viewer" ? 1 : 0;
+  }
+
+  function applyRbacPermissions(role) {
+    const norm = normalizeRbacRole(role);
+    const lvl = roleLevel(norm);
+    document.body.setAttribute("data-role", norm);
+
+    const roleTag = $("jwt-role-tag");
+    if (roleTag) {
+      roleTag.className = `jwt-role-tag role-${norm}`;
+      roleTag.textContent =
+        norm === "admin"
+          ? tr("ADMIN", "АДМИН")
+          : norm === "editor"
+          ? tr("EDITOR", "РЕДАКТОР")
+          : norm === "viewer"
+          ? tr("VIEWER", "ПРОСМОТР")
+          : tr("NO ROLE", "БЕЗ РОЛИ");
+    }
+
+    const canEdit = lvl >= 2;
+    const isAdmin = lvl >= 3;
+
+    // Editor-minimum forms & operational controls
+    ["manual-ban-form", "autoban-form"].forEach((fid) => {
+      const f = $(fid);
+      if (!f) return;
+      f.querySelectorAll("input, select, textarea, button").forEach((el) => {
+        el.disabled = !canEdit;
+      });
+    });
+
+    const cfgForm = $("config-form");
+    if (cfgForm) {
+      cfgForm.querySelectorAll("input, select, textarea, button").forEach((el) => {
+        if (el.id === "btn-cfg-export-inline") {
+          el.disabled = false;
+        } else {
+          el.disabled = !canEdit;
+        }
+      });
+    }
+    document.querySelectorAll(".preset-bar button").forEach((b) => {
+      b.disabled = !canEdit;
+    });
+
+    [
+      "btn-load-scanners",
+      "btn-an-sync-now",
+      "btn-ml-train-push",
+      "btn-pb-apply-rec",
+      "btn-pb-save-cfg",
+      "pb-autosync-toggle",
+      "pb-min-samples",
+      "pb-sync-interval",
+      "pb-pin-cidr",
+      "pb-pin-strategy",
+      "pb-pin-quic",
+      "pb-pin-boost",
+      "btn-pb-add-pin",
+      "btn-pb-clear",
+      "btn-cfg-discard",
+      "btn-cfg-save-sticky",
+    ].forEach((id) => {
+      const el = $(id);
+      if (el) el.disabled = !canEdit;
+    });
+
+    // Admin-only destructive & security-egress controls
+    [
+      "btn-purge-auto",
+      "btn-reset-stats",
+      "btn-test-alert",
+      "cfg-forensics-enabled",
+      "cfg-forensics-disk",
+      "cfg-alerts-en",
+      "cfg-tg-token",
+      "cfg-tg-chat",
+      "cfg-webhook-url",
+      "cfg-alert-cd",
+      "cfg-al-threat",
+      "cfg-al-rst",
+      "cfg-al-ban",
+    ].forEach((id) => {
+      const el = $(id);
+      if (el) el.disabled = !isAdmin;
+    });
+
+    if (!canEdit) {
+      setCfgDirty(false);
+    }
+  }
+
   function renderAuthBadge(authKind) {
     const tag = $("jwt-auth-tag");
     if (!tag) return;
@@ -591,15 +720,92 @@
     }
   }
 
+  let sseSource = null;
+  let sseConnected = false;
+
+  function updateLiveIndicator() {
+    const lbl = $("live-lbl");
+    const txt = paused
+      ? tr("Paused", "Пауза")
+      : sseConnected
+      ? "Live SSE"
+      : "Live 2s";
+    if (lbl) lbl.textContent = txt;
+  }
+
+  function closeSseStream() {
+    sseConnected = false;
+    if (sseSource) {
+      try {
+        sseSource.close();
+      } catch (_) {}
+      sseSource = null;
+    }
+    updateLiveIndicator();
+  }
+
+  function mergeTimeseriesWindow(prevTs, nextTs) {
+    if (!Array.isArray(nextTs) || nextTs.length === 0) {
+      return Array.isArray(prevTs) ? prevTs : [];
+    }
+    if (!Array.isArray(prevTs) || prevTs.length <= nextTs.length) {
+      return nextTs;
+    }
+    const firstIncomingTs = Number(nextTs[0].ts_ms || 0);
+    const kept = prevTs.filter((p) => Number(p.ts_ms || 0) < firstIncomingTs);
+    const merged = kept.concat(nextTs);
+    return merged.length > 1800 ? merged.slice(merged.length - 1800) : merged;
+  }
+
+  function connectSseStream() {
+    closeSseStream();
+    if (!sessionActive || paused || typeof EventSource === "undefined") return;
+    try {
+      const es = new EventSource(`/api/events/stream?points=${maxPoints}`);
+      sseSource = es;
+      es.onopen = () => {
+        sseConnected = true;
+        updateLiveIndicator();
+      };
+      es.addEventListener("dashboard", (ev) => {
+        if (paused || !sessionActive) return;
+        try {
+          const data = JSON.parse(ev.data);
+          if (lastDashboard && Array.isArray(lastDashboard.timeseries)) {
+            data.timeseries = mergeTimeseriesWindow(lastDashboard.timeseries, data.timeseries);
+          }
+          sseConnected = true;
+          updateLiveIndicator();
+          renderDashboard(data, false);
+        } catch (_) {}
+      });
+      es.onerror = () => {
+        sseConnected = false;
+        if (!sessionActive || paused || es.readyState === 2) {
+          closeSseStream();
+        } else {
+          updateLiveIndicator();
+        }
+      };
+    } catch (_) {
+      sseConnected = false;
+      updateLiveIndicator();
+    }
+  }
+
   function setLoggedOut() {
+    closeSseStream();
     jwtToken = "";
     jwtExp = 0;
+    jwtRole = "none";
     jwtAuth = "local";
     sessionActive = false;
     localStorage.removeItem(TOKEN_KEY);
     localStorage.removeItem(EXP_KEY);
+    localStorage.removeItem(ROLE_KEY);
     renderAuthBadge("local");
     $("app-shell").classList.add("hidden");
+    $("no-access-screen")?.classList.add("hidden");
     $("login-screen").classList.remove("hidden");
   }
 
@@ -611,13 +817,30 @@
     }
     jwtExp = Number(data.expires_at || data.exp || 0);
     jwtUser = data.user || "admin";
+    jwtRole = normalizeRbacRole(data.role || "admin");
     jwtAuth = data.auth || "local";
     localStorage.setItem(EXP_KEY, String(jwtExp));
     localStorage.setItem(USER_KEY, jwtUser);
+    localStorage.setItem(ROLE_KEY, jwtRole);
     $("jwt-user").textContent = jwtUser;
     renderAuthBadge(jwtAuth);
+    applyRbacPermissions(jwtRole);
+
     $("login-screen").classList.add("hidden");
+    if (jwtRole === "none") {
+      closeSseStream();
+      $("app-shell").classList.add("hidden");
+      if ($("noacc-user")) $("noacc-user").textContent = jwtUser;
+      if ($("noacc-auth-tag")) {
+        $("noacc-auth-tag").classList.toggle("hidden", jwtAuth !== "oidc");
+      }
+      $("no-access-screen")?.classList.remove("hidden");
+      return;
+    }
+
+    $("no-access-screen")?.classList.add("hidden");
     $("app-shell").classList.remove("hidden");
+    connectSseStream();
   }
 
   async function loadAuthProviders() {
@@ -700,7 +923,7 @@
     }
   });
 
-  $("btn-logout").addEventListener("click", async () => {
+  async function performLogout() {
     let rpLogoutUrl = "";
     try {
       const resp = await apiFetch("/api/auth/logout", { method: "POST" });
@@ -713,7 +936,10 @@
     if (rpLogoutUrl) {
       window.location.assign(rpLogoutUrl);
     }
-  });
+  }
+
+  $("btn-logout").addEventListener("click", performLogout);
+  $("btn-noacc-logout")?.addEventListener("click", performLogout);
 
   function activateMainTab(tabName) {
     document.querySelectorAll(".tab-btn").forEach((b) => {
@@ -785,6 +1011,7 @@
       if (lastDashboard) {
         redrawOscillograms();
       }
+      connectSseStream();
       refreshDashboard();
     });
   });
@@ -792,16 +1019,13 @@
   $("btn-pause").addEventListener("click", () => {
     paused = !paused;
     $("btn-pause").classList.toggle("is-paused", paused);
-    const lbl = $("live-lbl");
-    const pausedTxt = tr("Paused", "Пауза");
-    if (lbl) {
-      lbl.textContent = paused ? pausedTxt : "Live 2s";
+    if (paused) {
+      closeSseStream();
     } else {
-      $("btn-pause").textContent = paused ? pausedTxt : "Live 2s";
+      connectSseStream();
+      if (lastDashboard) refreshDashboard();
     }
-    if (!paused && lastDashboard) {
-      refreshDashboard();
-    }
+    updateLiveIndicator();
   });
 
   // Фильтры логов и банов
@@ -1905,21 +2129,25 @@ observability:
       bypass_sni_domains: parseLines("cfg-bypass-domains"),
       quic_mode: $("cfg-quic-mode").value,
       quic_decoy_enabled: $("cfg-quic-decoy").checked,
-      alerts_enabled: $("cfg-alerts-en").checked,
-      telegram_chat_id: $("cfg-tg-chat").value.trim(),
-      webhook_url: $("cfg-webhook-url").value.trim(),
-      alerts_cooldown_secs: Number($("cfg-alert-cd").value || 120),
-      alert_on_threat: $("cfg-al-threat").checked,
-      alert_on_rst_wave: $("cfg-al-rst").checked,
-      alert_on_autoban: $("cfg-al-ban").checked,
     };
-    const tokVal = $("cfg-tg-token").value.trim();
-    if (tokVal !== "***") {
-      patch.telegram_bot_token = tokVal;
+    if (jwtRole === "admin") {
+      patch.alerts_enabled = $("cfg-alerts-en").checked;
+      patch.telegram_chat_id = $("cfg-tg-chat").value.trim();
+      patch.webhook_url = $("cfg-webhook-url").value.trim();
+      patch.alerts_cooldown_secs = Number($("cfg-alert-cd").value || 120);
+      patch.alert_on_threat = $("cfg-al-threat").checked;
+      patch.alert_on_rst_wave = $("cfg-al-rst").checked;
+      patch.alert_on_autoban = $("cfg-al-ban").checked;
+      const tokVal = $("cfg-tg-token").value.trim();
+      if (tokVal !== "***") {
+        patch.telegram_bot_token = tokVal;
+      }
+      if ($("cfg-forensics-enabled")) {
+        patch.forensics_enabled = $("cfg-forensics-enabled").checked;
+        patch.forensics_max_disk_mb = Number($("cfg-forensics-disk").value || 256);
+      }
     }
-    if ($("cfg-forensics-enabled")) {
-      patch.forensics_enabled = $("cfg-forensics-enabled").checked;
-      patch.forensics_max_disk_mb = Number($("cfg-forensics-disk").value || 256);
+    if ($("cfg-forensics-sample")) {
       patch.forensics_ok_sample_rate = Number($("cfg-forensics-sample").value || 1);
       if ($("cfg-forensics-rotate")) {
         patch.forensics_segment_rotate_secs = Number($("cfg-forensics-rotate").value || 300);
@@ -2431,7 +2659,7 @@ observability:
     const an = st.anomalies || {};
     const raw = st.raw_injections || {};
 
-    $("hdr-version").textContent = "v" + (hl.version || "1.1.2");
+    $("hdr-version").textContent = "v" + (hl.version || "1.2.0");
     const ramPatched = Boolean(hl.ram_patched);
     const ramCnt = Number(hl.ram_patches_count || 0);
     const ramBadge = $("ram-patch-badge");
@@ -2511,8 +2739,8 @@ observability:
       $("lbl-active-mode").textContent =
         d.config.desync.strategy === "polymorphic"
           ? tr(
-              `Mode: polymorphic · ${enCnt}/12 profiles + DAG`,
-              `Режим: polymorphic · ${enCnt}/12 профилей + DAG`
+              `Mode: polymorphic · ${enCnt}/12 base + 6 hybrids + Int8 ML`,
+              `Режим: polymorphic · ${enCnt}/12 базовых + 6 гибридов + Int8 ML`
             )
           : `${tr("Mode", "Режим")}: ${d.config.desync.strategy}`;
       if (!configLoadedOnce) {
@@ -2521,19 +2749,71 @@ observability:
       }
     }
 
-    $("strategies-bars").innerHTML = strats
-      .map((s) => {
-        const share = totSel > 0 ? (s.selected / totSel) * 100 : 0;
-        const win = s.selected > 0 ? ((s.completed / s.selected) * 100).toFixed(1) : "100.0";
-        return `<div class="strat-row">
-          <div class="strat-top">
-            <span><b>${esc(s.strategy)}</b></span>
-            <span>${fmtInt(s.completed)} / ${fmtInt(s.selected)} (${win}% · ${share.toFixed(0)}%)</span>
-          </div>
-          <div class="progress-track"><div class="progress-fill" style="width:${share.toFixed(1)}%"></div></div>
-        </div>`;
-      })
-      .join("");
+    const HYBRID_SPECS = [
+      ["hybrid_pep_morph", "S12: inorder_step → S12 · NoDecoy · InorderJitterMorph"],
+      ["hybrid_ix_guillotine", "S8: window_cascade → S5: guillotine · NoDecoy · JitterMorph"],
+      ["hybrid_cpe_shield", "S10: ccs_ack_gate → S5: guillotine · Full-TTL PAWS · JitterMorph"],
+      ["hybrid_cascade_paws", "S8: window_cascade → S10: ccs_ack_gate · Full-TTL PAWS · Checkerboard"],
+      ["hybrid_stealth_h2", "S4: multi_slice → S5: guillotine · Bounded-TTL · Checkerboard"],
+      ["hybrid_inorder_gate", "S8: window_cascade → S12: inorder_step · Full-TTL PAWS · InorderMorph"],
+    ];
+    const hybridSpecMap = Object.fromEntries(HYBRID_SPECS);
+    const stratByName = new Map(strats.map((s) => [s.strategy, s]));
+    const baseStrats = strats.filter((s) => !String(s.strategy || "").startsWith("hybrid_"));
+    const hybridStrats = HYBRID_SPECS.map(([name, phases]) => {
+      const found = stratByName.get(name);
+      return {
+        strategy: name,
+        selected: Number(found ? found.selected : 0),
+        completed: Number(found ? found.completed : 0),
+        phases,
+      };
+    });
+    for (const s of strats) {
+      const nm = String(s.strategy || "");
+      if (nm.startsWith("hybrid_") && !hybridSpecMap[nm]) {
+        hybridStrats.push({
+          strategy: nm,
+          selected: Number(s.selected || 0),
+          completed: Number(s.completed || 0),
+          phases: "4-Phase Custom Repair",
+        });
+      }
+    }
+    const renderStratRow = (s, isHybrid) => {
+      const share = totSel > 0 ? (s.selected / totSel) * 100 : 0;
+      const win = s.selected > 0 ? ((s.completed / s.selected) * 100).toFixed(1) : "100.0";
+      const badge = isHybrid
+        ? `<span class="strat-hybrid-badge">${esc(tr("4-PHASE", "4 ФАЗЫ"))}</span>`
+        : "";
+      const subline = isHybrid && s.phases
+        ? `<div class="strat-phase-sub">${esc(s.phases)}</div>`
+        : "";
+      return `<div class="strat-row${isHybrid ? " strat-row-hybrid" : ""}">
+        <div class="strat-top">
+          <span><b>${esc(s.strategy)}</b>${badge}</span>
+          <span>${fmtInt(s.completed)} / ${fmtInt(s.selected)} (${win}% · ${share.toFixed(0)}%)</span>
+        </div>
+        ${subline}
+        <div class="progress-track"><div class="progress-fill" style="width:${share.toFixed(1)}%"></div></div>
+      </div>`;
+    };
+    const hybSel = hybridStrats.reduce((a, s) => a + s.selected, 0);
+    const hybCmp = hybridStrats.reduce((a, s) => a + s.completed, 0);
+    const hybridDivider = `<div class="strat-hybrid-divider">
+      <span>⚡ ${esc(
+        tr(
+          "4-Phase Composable Hybrids (IN → SH → Decoy → Post-HS)",
+          "4-фазные гибридные профили (IN → SH → Decoy → Post-HS)"
+        )
+      )}</span>
+      <span>${fmtInt(hybCmp)} / ${fmtInt(hybSel)}</span>
+    </div>`;
+
+    $("strategies-bars").innerHTML =
+      baseStrats.map((s) => renderStratRow(s, false)).join("") +
+      hybridDivider +
+      hybridStrats.map((s) => renderStratRow(s, true)).join("");
 
     const anomItems = [
       [tr("Forged TCP RST (H2)", "Поддельные TCP RST (H2)"), an.spoofed_rst_dropped || 0],
@@ -2554,6 +2834,12 @@ observability:
       [tr("Rogue Redirect ACK>SND.NXT (H16)", "Инъекция редиректа ACK>SND.NXT (H16)"), an.ack_ahead_of_snd_nxt || 0],
       [tr("Coordinated Follow-Up Probes (H17)", "Координированные зонды (H17)"), an.correlated_followup_probe || 0],
       [tr("Incomplete Drip TLS Scanners (H18)", "Капельные TLS-сканеры (H18)"), an.incomplete_ch_drip || 0],
+      [tr("Synthetic SYN Options (H19)", "Синтетические опции SYN (H19)"), an.synthetic_syn_options || 0],
+      [tr("SYN Window Anomaly (H20)", "Аномалия окна SYN (H20)"), an.syn_window_anomaly || 0],
+      [tr("Fatal TLS Alert Tamper (H21)", "Транзитный Fatal TLS Alert (H21)"), an.transit_tls_alert_tamper || 0],
+      [tr("Split-Scan & Metronome (H22)", "Split-Scan и метроном (H22)"), an.split_scan_and_metronome || 0],
+      [tr("Impossible OS Stack (H23)", "Невозможный стек ОС (H23)"), an.impossible_os_stack || 0],
+      [tr("Undersized QUIC Initial (H24)", "Укороченный QUIC Initial (H24)"), an.undersized_quic_initial || 0],
     ];
     $("anomalies-grid").innerHTML = anomItems
       .map(
@@ -2663,9 +2949,17 @@ observability:
                 expandRow = `<tr class="subnet-expand-row"><td colspan="8"><div class="subnet-members-list">${memberItems}</div></td></tr>`;
               }
 
+              const hybridBadge = sub.active_hybrid
+                ? `<span class="tag tag-hybrid" title="${esc(
+                    tr(
+                      "Active 4-Phase Hybrid Profile in Ensemble / Pin",
+                      "Активный 4-фазный гибрид в ансамбле / пине"
+                    )
+                  )}">⚡ ${esc(sub.active_hybrid)}</span> `
+                : "";
               return `<tr>
                 <td>${subCell}</td>
-                <td><span class="tag tag-desync">${esc(sub.preferred_strategy)}</span> ${modeBadges}</td>
+                <td><span class="tag tag-desync">${esc(sub.preferred_strategy)}</span> ${hybridBadge}${modeBadges}</td>
                 <td>${esc(rttCell)}</td>
                 <td>${fmtInt(sub.successes)}</td>
                 <td class="${sub.failures > 0 ? "accent-red" : ""}">${fmtInt(sub.failures)}</td>
@@ -3493,6 +3787,74 @@ observability:
 
     renderGroupedTableRows(res);
 
+    const viterbiRegimes = Array.isArray(res.viterbi_regimes) ? res.viterbi_regimes : [];
+    const localizeRegime = (code) => {
+      switch (code) {
+        case "post_hs_etc_shaper":
+          return tr("Post-HS Statistical Shaper (ETC)", "Post-HS пороговый шейпер (ETC)");
+        case "active_injector":
+          return tr("Active Teardown / Redirect Injector", "Активный инжектор RST/FIN/Redirect");
+        case "split_tcp_pep":
+          return tr("Carrier Gi-LAN Split-TCP PEP", "Операторский Gi-LAN Split-TCP PEP");
+        case "short_ix_no_decoy":
+          return tr("Short IX / ECMP (Decoy-Free)", "Короткий IX / ECMP (без TTL-обманок)");
+        case "tls_record_parser":
+          return tr("Stateful TLS Record Parser", "Инспектор границ TLS Record");
+        default:
+          return tr("Transparent / Nominal Transit", "Прозрачный тракт (номинальный)");
+      }
+    };
+    if ($("viterbi-regimes-grid")) {
+      $("viterbi-regimes-grid").innerHTML =
+        viterbiRegimes.length === 0
+          ? `<div class="panel-card"><span class="muted">${esc(
+              tr(
+                "No carrier transit regimes decoded on this slice yet.",
+                "На выбранном срезе пока недостаточно данных для декодера Витерби."
+              )
+            )}</span></div>`
+          : viterbiRegimes
+              .slice(0, 12)
+              .map((vr) => {
+                const isClean = vr.current_regime === "transparent";
+                const sevCls = isClean ? "sev-info" : "sev-high";
+                const tagCls = isClean ? "tag-fastpath" : "tag-warn";
+                const fl = vr.country ? countryFlag(vr.country) : "";
+                const carrierLbl =
+                  vr.asn > 0
+                    ? `${fl}${vr.country ? vr.country + " · " : ""}AS${vr.asn} · ${vr.as_org || "—"}`
+                    : `${fl}${vr.carrier_key}`;
+                const cpTxt =
+                  vr.last_change_point_ms > 0
+                    ? tr(
+                        `Change-point: ${fmtTime(vr.last_change_point_ms)} (${vr.transitions_count} shifts)`,
+                        `Смена режима: ${fmtTime(vr.last_change_point_ms)} (переходов: ${vr.transitions_count})`
+                      )
+                    : tr("Stable regime (0 shifts)", "Стабильный режим (0 переходов)");
+                const ensTxt = (Array.isArray(vr.recommended_ensemble) ? vr.recommended_ensemble : [])
+                  .map((s) => `${s.profile} (${s.weight_pct}%)`)
+                  .join(" + ");
+                return `<div class="pattern-card ${sevCls}">
+                  <div class="pattern-head">
+                    <span class="tag ${tagCls}">VITERBI · ${esc(vr.current_regime)} · ${
+                  vr.confidence_pct || 0
+                }%</span>
+                    <span class="muted">${fmtInt(vr.sample_count)} ${esc(
+                  tr("obs", "набл.")
+                )}</span>
+                  </div>
+                  <div class="pattern-title">${esc(carrierLbl)} — ${esc(
+                  localizeRegime(vr.current_regime)
+                )}</div>
+                  <div class="pattern-evidence">${esc(cpTxt)}</div>
+                  <div class="pattern-rec">${esc(
+                    tr("Recommended Ensemble: ", "Рекомендуемый ансамбль: ") + (ensTxt || "—")
+                  )}</div>
+                </div>`;
+              })
+              .join("");
+    }
+
     $("patterns-grid").innerHTML =
       patterns.length === 0
         ? `<div class="panel-card"><span class="muted">${esc(
@@ -3723,10 +4085,89 @@ observability:
     }
   }
 
+  function formatRuleEnsembleHtml(r) {
+    const ens = Array.isArray(r.ensemble) ? r.ensemble : [];
+    const regBadge = r.viterbi_regime
+      ? `<span class="an-bgp-pill" title="HMM + Viterbi">V:${esc(r.viterbi_regime)}</span>`
+      : "";
+    const quicBadge = r.quic_profile
+      ? `<span class="an-bgp-pill" title="QUIC Stratification">Q:${esc(r.quic_profile)}</span>`
+      : "";
+    const kh = r.knobs_hint;
+    const knobsBadge = kh
+      ? `<span class="an-bgp-pill" title="MicroKnobs">win=${kh.synack_win_min}..${kh.synack_win_max} · ${kh.shaping_budget_kib}K</span>`
+      : "";
+    if (ens.length === 0) {
+      return `<span class="tag tag-desync">${esc(r.preferred_strategy || "mask-only")}</span>${
+        regBadge || quicBadge || knobsBadge
+          ? `<div class="an-bgp-badges">${regBadge}${quicBadge}${knobsBadge}</div>`
+          : ""
+      }`;
+    }
+    const pills = ens
+      .map(
+        (s) =>
+          `<span class="tag tag-desync">${esc(s.profile)} <b>${Number(s.weight_pct || 0)}%</b></span>`
+      )
+      .join(" ");
+    const canary = r.canary_pct ? ` <span class="an-bgp-pill">+${r.canary_pct}% canary</span>` : "";
+    return `<div>${pills}</div><div class="an-bgp-badges">${regBadge}${quicBadge}${knobsBadge}${canary}</div>`;
+  }
+
   function renderPlaybookBundle(bundle) {
     const active = bundle?.active || {};
     const rec = bundle?.recommendations || {};
     const cfg = bundle?.config || {};
+    const ml = bundle?.ml || {};
+    const liveNeural = lastDashboard?.heuristics?.neural || {};
+
+    const mVer = liveNeural.version || ml.model_version || 1;
+    const mSrc = liveNeural.source || ml.source || "physics_prior";
+    const mSamples = ml.trained_samples ?? liveNeural.trained_samples ?? 0;
+    const mScore = ml.etc_mimicry_score_pct ?? liveNeural.etc_mimicry_score_pct ?? 92;
+    const mHhi = ml.monoculture_hhi_pct ?? 0;
+    const mInfs = liveNeural.inferences_total || 0;
+    const mRots = liveNeural.ensemble_rotations_total || 0;
+    const mCp = ml.change_points_applied || 0;
+
+    if ($("pb-ml-ver")) {
+      $("pb-ml-ver").textContent = `v${mVer} · ${mSrc}`;
+    }
+    if ($("pb-ml-inf")) {
+      $("pb-ml-inf").textContent = tr(
+        `L1 inferences: ${fmtInt(mInfs)} · trained samples: ${fmtInt(mSamples)}`,
+        `L1-выводов: ${fmtInt(mInfs)} · обучающая выборка: ${fmtInt(mSamples)}`
+      );
+    }
+    if ($("pb-ml-mimicry")) {
+      $("pb-ml-mimicry").textContent = `${mScore}%`;
+      $("pb-ml-mimicry").className =
+        "pb-ws-val " + (mScore >= 85 ? "accent-green" : "accent-amber");
+    }
+    if ($("pb-ml-hhi")) {
+      $("pb-ml-hhi").textContent =
+        mHhi > 0
+          ? tr(
+              `Dispersion HHI: ${mHhi}% (lower = stronger anti-monoculture)`,
+              `Индекс концентрации HHI: ${mHhi}% (ниже = выше защита от монокультуры)`
+            )
+          : tr(
+              "Statistical flow naturalness & anti-monoculture dispersion",
+              "Естественность статистического профиля и защита от монокультуры"
+            );
+    }
+    if ($("pb-ml-rotations")) {
+      $("pb-ml-rotations").textContent = tr(
+        `${fmtInt(mRots)} ensemble shifts`,
+        `${fmtInt(mRots)} ротаций ансамбля`
+      );
+    }
+    if ($("pb-ml-cp")) {
+      $("pb-ml-cp").textContent = tr(
+        `Pre-change-point stale rows truncated: ${fmtInt(mCp)}`,
+        `Отсечено устаревших строк до change-point: ${fmtInt(mCp)}`
+      );
+    }
 
     if ($("pb-autosync-toggle") && typeof cfg.auto_sync_enabled === "boolean") {
       $("pb-autosync-toggle").checked = cfg.auto_sync_enabled;
@@ -3824,7 +4265,7 @@ observability:
                   asnTxt
                 )}</div></td>
                   <td>
-                    <span class="tag tag-desync">${esc(r.preferred_strategy || "mask-only")}</span>
+                    ${formatRuleEnsembleHtml(r)}
                     ${r.force_128k_boost ? `<span class="tag tag-warn">128K</span>` : ""}
                   </td>
                   <td><span class="tag ${r.operator_pinned ? "tag-ban" : "tag-fastpath"}">${esc(
@@ -3838,14 +4279,33 @@ observability:
               .join("");
     }
 
+    const serializeEnsembleSig = (arr) =>
+      Array.isArray(arr)
+        ? arr.map((s) => `${s.profile || ""}:${Number(s.weight_pct || 0)}`).join(",")
+        : "";
+    const serializeKnobsSig = (k) =>
+      k
+        ? `${k.synack_win_min || 0}:${k.synack_win_max || 0}:${k.pace_scale_pct || 0}:${
+            k.shaping_budget_kib || 0
+          }:${k.decoy_ttl_margin || 0}:${k.sni_cut_offset || 0}:${k.frame_profile || 0}:${
+            k.jitter_pct || 0
+          }`
+        : "";
+    const playbookRulesEqual = (a, b) =>
+      Boolean(a && b) &&
+      (a.preferred_strategy || "") === (b.preferred_strategy || "") &&
+      Number(a.allowed_strategies_mask || 0) === Number(b.allowed_strategies_mask || 0) &&
+      Boolean(a.force_128k_boost) === Boolean(b.force_128k_boost) &&
+      Number(a.canary_pct || 0) === Number(b.canary_pct || 0) &&
+      String(a.viterbi_regime || "") === String(b.viterbi_regime || "") &&
+      String(a.quic_profile || "") === String(b.quic_profile || "") &&
+      serializeEnsembleSig(a.ensemble) === serializeEnsembleSig(b.ensemble) &&
+      serializeKnobsSig(a.knobs_hint) === serializeKnobsSig(b.knobs_hint);
+
     let diffCount = 0;
     for (const r of recRules) {
       const cur = activeByCidr.get(r.cidr);
-      if (
-        !cur ||
-        cur.preferred_strategy !== r.preferred_strategy ||
-        cur.allowed_strategies_mask !== r.allowed_strategies_mask
-      ) {
+      if (!playbookRulesEqual(cur, r)) {
         diffCount += 1;
       }
     }
@@ -3899,17 +4359,18 @@ observability:
                     statusHtml = `<span class="tag tag-ban">📌 ${esc(
                       tr("Manual Pin", "Ручной пин")
                     )} (${esc(cur.preferred_strategy || "pool")})</span>`;
-                  } else if (
-                    cur.preferred_strategy === r.preferred_strategy &&
-                    cur.allowed_strategies_mask === r.allowed_strategies_mask
-                  ) {
+                  } else if (playbookRulesEqual(cur, r)) {
                     statusHtml = `<span class="tag tag-fastpath">✓ ${esc(
                       tr("Synced in Kernel", "Активно в ядре")
                     )}</span>`;
                   } else {
-                    statusHtml = `<span class="tag tag-warn">↻ ${esc(
-                      cur.preferred_strategy || "pool"
-                    )} → ${esc(r.preferred_strategy || "pool")}</span>`;
+                    const curLbl = cur.preferred_strategy || "pool";
+                    const nextLbl = r.preferred_strategy || "pool";
+                    const diffHint =
+                      curLbl === nextLbl
+                        ? `${nextLbl} (${tr("ensemble/knobs", "ансамбль/knobs")})`
+                        : `${curLbl} → ${nextLbl}`;
+                    statusHtml = `<span class="tag tag-warn">↻ ${esc(diffHint)}</span>`;
                   }
                 }
                 return `<tr>
@@ -3921,9 +4382,7 @@ observability:
                         )}`
                       : esc(fmtFlagCountry(r.country))
                   }</td>
-                  <td><span class="tag tag-desync">${esc(
-                    r.preferred_strategy || "pool"
-                  )}</span></td>
+                  <td>${formatRuleEnsembleHtml(r)}</td>
                   <td><code>${esc(formatMaskShort(r.allowed_strategies_mask))}</code></td>
                   <td>${r.force_128k_boost ? `<span class="tag tag-warn">128 KiB</span>` : "—"}</td>
                   <td>${fmtInt(r.sample_count)} ${esc(tr("sessions", "сессий"))} · <b>${Number(
@@ -4034,6 +4493,30 @@ observability:
 
   $("btn-pb-refresh")?.addEventListener("click", () => loadPlaybookBundle(true));
 
+  $("btn-ml-train-push")?.addEventListener("click", async () => {
+    try {
+      const resp = await apiFetch("/api/analytics/ml/train-push", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+      });
+      const res = await resp.json();
+      if (!resp.ok) {
+        showToast(res.error || tr("Failed to train/push Int8 ML model", "Ошибка обучения/заливки Int8 ML"));
+        return;
+      }
+      showToast(
+        tr(
+          `Int8 ML v${res.model_version} pushed to Frontier (${fmtInt(res.trained_samples || 0)} samples · ETC mimicry ${res.etc_mimicry_score_pct}%)`,
+          `Int8 ML v${res.model_version} залита во Frontier (выборка: ${fmtInt(res.trained_samples || 0)} · ETC мимикрия ${res.etc_mimicry_score_pct}%)`
+        )
+      );
+      await Promise.all([loadPlaybookBundle(false), refreshDashboard()]);
+    } catch (_) {
+      showToast(tr("Int8 ML push error", "Сбой заливки Int8 ML"));
+    }
+  });
+
   $("btn-pb-apply-rec")?.addEventListener("click", async () => {
     try {
       const rec = lastPlaybookBundle?.recommendations;
@@ -4092,6 +4575,7 @@ observability:
   $("btn-pb-add-pin")?.addEventListener("click", async () => {
     const cidr = ($("pb-pin-cidr")?.value || "").trim();
     const strat = $("pb-pin-strategy")?.value || "record_guillotine";
+    const quicProf = ($("pb-pin-quic")?.value || "").trim() || null;
     const boost = Boolean($("pb-pin-boost")?.checked);
     if (!cidr) {
       showToast(tr("Enter an IP or CIDR to pin", "Укажите IP или подсеть CIDR для закрепления"));
@@ -4101,14 +4585,16 @@ observability:
     const rules = (Array.isArray(cur.rules) ? cur.rules : []).filter(
       (r) => r.cidr !== cidr
     );
-    const stratIdx = Math.max(0, STRATEGY_NAMES_12.indexOf(strat));
+    const stratIdx = STRATEGY_NAMES_12.indexOf(strat);
+    const maskForPin = stratIdx >= 0 ? 1 << stratIdx : 0x0fff;
     rules.unshift({
       cidr,
       rule_scope: "operator_pin",
       asn: 0,
       as_org: "Operator Pin",
-      allowed_strategies_mask: 1 << stratIdx,
+      allowed_strategies_mask: maskForPin,
       preferred_strategy: strat,
+      quic_profile: quicProf,
       force_128k_boost: boost,
       operator_pinned: true,
       expires_unix_ms: 0,
@@ -4269,6 +4755,7 @@ observability:
             "scanner_payload",
             "correlated_followup_probe",
             "incomplete_ch_drip",
+            "undersized_quic_initial",
           ].includes(kind)
         ) {
           scopeSel.value = "scanners";
@@ -4283,7 +4770,7 @@ observability:
   });
 
   async function refreshDashboard(forceTables = true) {
-    if (!sessionActive) return;
+    if (!sessionActive || jwtRole === "none") return;
     try {
       const resp = await apiFetch(`/api/dashboard?points=${maxPoints}`);
       if (resp.ok) {
@@ -4353,9 +4840,7 @@ observability:
           ? tr("Sign in with OIDC", "Войти по OIDC")
           : tr(`Sign in with ${lastOidcProviderName}`, `Войти через ${lastOidcProviderName}`);
     }
-    if ($("live-lbl")) {
-      $("live-lbl").textContent = paused ? tr("Paused", "Пауза") : "Live 2s";
-    }
+    updateLiveIndicator();
     document.querySelectorAll("[data-toggle-all-ips]").forEach((b) => {
       b.textContent = revealAllIps
         ? tr("Collapse to Subnets", "Свернуть в подсети")
@@ -4367,6 +4852,7 @@ observability:
         : tr("Expand All Subnets", "Раскрыть все подсети");
     }
 
+    applyRbacPermissions(jwtRole);
     syncChartSeriesLabels();
     if (lastFacetsPayload) renderFacetsSelects(lastFacetsPayload);
     if (lastDashboard) renderDashboard(lastDashboard, true);
@@ -4401,10 +4887,13 @@ observability:
         const me = await r.json();
         setLoggedIn({
           user: me.user,
+          role: me.role || "none",
           exp: me.exp,
           auth: me.auth || "local",
         });
-        await refreshDashboard();
+        if (jwtRole !== "none") {
+          await refreshDashboard();
+        }
       } else {
         setLoggedOut();
       }
@@ -4413,7 +4902,7 @@ observability:
     }
 
     setInterval(() => {
-      if (!paused && sessionActive) refreshDashboard(false);
+      if (!paused && sessionActive && !sseConnected) refreshDashboard(false);
       tickJwtSession();
     }, 2000);
   })();

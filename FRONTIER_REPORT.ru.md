@@ -1,13 +1,13 @@
-# Технический доклад: Архитектура защиты периметра, 12-профильной устойчивости к транзитным узлам и ретроспективной аналитики — Frontier v1.1.2
+# Технический доклад: Архитектура защиты периметра, 18-профильной гибридной устойчивости к транзитным узлам, Zero-Alloc Int8 ML и ретроспективной аналитики — Frontier v1.2.0
 
 > **Язык:** [English](FRONTIER_REPORT.md) · **Русский**
 
 **Frontier** — высокопроизводительная серверная система активной защиты сетевого периметра, устойчивости к транзитным middlebox-узлам (**L3/L4 Middlebox Resilience**) и обеспечения целостности транспортных сессий на Rust (Dual-Stack IPv4/IPv6), работающая прозрачно перед балансировщиком **HAProxy** без установки клиентских агентов на устройства пользователей.
 
 Система решает три взаимосвязанные задачи сетевой безопасности и адаптивной доставки трафика:
-1. **Защита периметра и 12-профильное адаптивное управление трафиком L3/L4 (`S1–S12`)** (TLS 1.2/1.3, постквантовый `X25519MLKEM768`, `TLS ECH 0xfe0d`, сквозные TLS-потоки и QUIC/HTTP/3) с направленным **каузальным графом эскалации (Causal DAG)** для сохранения связности через разнородные stateful middlebox-узлы, операторские Split-TCP PEP и асимметричные ECMP-маршруты.
-2. **Противодействие перехвату управления трафиком и спуфингу (`H1–H18`)**, включая фильтрацию поддельных управляющих пакетов (`TCP RST`, `TCP FIN`), детекцию скрытой транзитной инъекции поддельного редиректа / MITM-ответа (`ACK > SND.NXT`), искусственного зажатия `TCP Window`, перелёта контрольных TTL-сегментов на коротких IX/ECMP-маршрутах, координированных зондов и капельных (drip) TLS-сканеров.
-3. **Двухконтурное самообучение без конфликтов**: мгновенный автономный рефлекс ядра (`reflex-state.json`) на уровне `/24` & `/48` в сочетании с ретроспективной аналитикой **ClickHouse Native TCP (`:9000`)** и **3-уровневым Cross-ASN Warm-Start Playbook** (`subnet_24` -> `bgp_umbrella` -> `global_preferred_strategy`).
+1. **Защита периметра, 18-профильное 4-фазное гибридное управление трафиком L3/L4 (`S1–S12` + 6 гибридов) и 4-уровневая стратификация QUIC** (TLS 1.2/1.3, постквантовый `X25519MLKEM768`, `TLS ECH 0xfe0d`, сквозные TLS-потоки и QUIC/HTTP/3) с направленным **каузальным графом эскалации (Causal DAG)**, точечным фазовым ремонтом, взвешенными ансамблями `Top-3 + Canary`, динамическими `MicroKnobs(u64)` и **Zero-Alloc `Int8 Residual NeuralEngine` (`< 120 нс`)**.
+2. **Противодействие перехвату управления трафиком, спуфингу и сканерам (`H1–H24`)**, включая фильтрацию поддельных `TCP RST` / `TCP FIN`, транзитного повреждения `ServerHello` с `Fatal TLS Alert` (`H21`), скрытой инъекции поддельного редиректа (`ACK > SND.NXT`, `H16`), зажатия `TCP Window` (`H15`), перелёта TTL-обманок (`H14`), stateless raw-SYN сканеров (`masscan`/`zmap` и `64->128` облачных ботов, `H13`), синтетических аномалий `SYN` и невозможных стеков ОС (`H19`, `H20`, `H22`, `H23`), а также укороченных зондов `QUIC Initial` (`H24`).
+3. **Двухконтурное самообучение и онлайн-переобучение `Int8 ML`**: мгновенный автономный рефлекс ядра (`reflex-state.json`) на уровне `/24` & `/48` в сочетании с **ClickHouse Native TCP (`:9000`)** (`hourly_strategy_rollup`), декодером режимов **`HMM + Viterbi`** (`change-point`), **3-уровневым Cross-ASN Playbook ансамблей** и автоматическим 15-минутным дообучением `Int8`-модели под контролем Adversarial `ETC` Mimicry Discriminator.
 
 > [!IMPORTANT]
 > **Ключевые инженерные показатели (`src/engine.rs` — `FrontierEngine`):**
@@ -21,8 +21,8 @@
 
 Стек разделён на три изолированных контейнера с минимальными привилегиями (`read_only: true`, `no-new-privileges:true`, `cap_drop: ALL`):
 - **`frontier`** работает в едином сетевом неймспейсе с HAProxy (`network_mode: "service:haproxy"`, только `CAP_NET_ADMIN` и `CAP_NET_RAW`), управляет собственной таблицей `table ip/ip6 frontier` (никогда не вызывая `flush ruleset`) и пишет атомарно ротируемые сегменты `seg-*.jsonl` / `dec-*.jsonl`.
-- **`frontier-analytics`** (`0` Linux capabilities) по `High-Water Mark` читает только запечатанные сегменты, обогащает IP через локальные базы MaxMind `.mmdb` (`ASN`, `Country`, родительский `BGP`-супернет), загружает блоки в **ClickHouse (`:9000` Native TCP)** и формирует 3-уровневый `playbook.json`.
-- **`frontier-web`** (`0` Linux capabilities) выступает защищённым **OIDC (PKCE S256) / HS256 JWT** BFF-контроллером с автоматическим выбором локали `EN` / `RU` по региону браузера (`EN` по умолчанию).
+- **`frontier-analytics`** (`0` Linux capabilities) по `High-Water Mark` читает только запечатанные сегменты, обогащает IP через локальные базы MaxMind `.mmdb` (`ASN`, `Country`, родительский `BGP`-супернет), загружает блоки в **ClickHouse (`:9000` Native TCP)**, декодирует режимы провайдеров `HMM + Viterbi`, формирует 3-уровневый ансамблевый `playbook.json` и регламентно переобучает `Int8`-нейросеть (`neural-model.json`).
+- **`frontier-web`** (`0` Linux capabilities) выступает защищённым **OIDC (PKCE S256) / HS256 JWT + 4-уровневым RBAC (`admin` / `editor` / `viewer` / `none`)** BFF-контроллером со 100% оффлайн `.mmdb` GeoIP (`mtime` hot-reload), `SSE`-стримом и автовыбором локали `EN` / `RU` по региону браузера (`EN` по умолчанию).
 
 ```mermaid
 flowchart LR
@@ -30,12 +30,12 @@ flowchart LR
     Transit["Публичный транзитный канал (Middlebox / PEP / Сканеры)"]
     Nft["nftables: table ip/ip6 frontier"]
     FastPath["Ядерный Fast-Path (ct mark 0x40000)"]
-    NFQ["Frontier Engine (NFQUEUE 200 + SOCK_RAW · 12 профилей)"]
+    NFQ["Frontier Engine (NFQUEUE 200 + SOCK_RAW · 18 профилей + Int8 ML)"]
     HAP["HAProxy 3.2 (L4 SNI + L7 SSL H2 / RFC 8441 + QUIC)"]
     Spool["Сегменты seg-*.jsonl & dec-*.jsonl"]
-    Analytics["frontier-analytics (:9910 · HWM + .MMDB)"]
-    CH["ClickHouse (:9000 Native TCP)"]
-    Web["frontier-web (:9900 · OIDC PKCE & JWT BFF · EN/RU)"]
+    Analytics["frontier-analytics (:9910 · HWM + Viterbi + Int8 Trainer)"]
+    CH["ClickHouse (:9000 Native TCP + Hourly Rollup)"]
+    Web["frontier-web (:9900 · OIDC PKCE + 4-Tier RBAC + SSE · EN/RU)"]
 
     Client <-->|"TLS 1.3 / H2 / QUIC"| Transit
     Transit <--> Nft
@@ -46,7 +46,7 @@ flowchart LR
     NFQ -->|"Zero-Alloc Spool"| Spool
     Spool -->|"Только закрытые сегменты"| Analytics
     Analytics <-->|"Native Block TCP"| CH
-    Analytics -->|"PUT /api/v1/playbook (3-Level Warm-Start)"| NFQ
+    Analytics -->|"PUT /playbook & /neural-model (Ансамбли + Int8 Seqlock)"| NFQ
     Web <-->|":9104"| NFQ
     Web <-->|":9910 (Query-Driven)"| Analytics
 ```
@@ -62,9 +62,9 @@ flowchart LR
 
 ---
 
-## 2. 12 профилей шейпинга и сегментации L3/L4 (`S1–S12`) и граф каузальной эскалации
+## 2. 18 профилей шейпинга L3/L4 (`S1–S12` + 6 4-фазных гибридов), `Int8 ML` и граф каузальной эскалации
 
-В `src/polymorph.rs` реализовано 12 ортогональных профилей сегментации `ClientHello`, `ServerHello` и стартового пост-хендшейк потока (`64 -> 128 КиБ`):
+В `src/polymorph.rs` реализовано 12 ортогональных базовых профилей (`S1–S12`) и 4-фазная композитная декомпозиция тракта (`HybridProfile(u32)`: `Фаза I Inbound SYN+ACK/ClientHello`, `Фаза II ServerHello + CCS`, `Фаза III Decoy/Control`, `Фаза IV Post-Handshake 24..128 КиБ`), формирующая 6 канонических гибридов (`hybrid_pep_morph`, `hybrid_ix_guillotine`, `hybrid_cpe_shield`, `hybrid_cascade_paws`, `hybrid_stealth_h2`, `hybrid_inorder_gate`), режим `InorderJitterMorph` (100% строго восходящий `TCP SEQ` с нарезкой по простым длинам для `Split-TCP PEP`) и динамические `MicroKnobs(u64)`, оцениваемые за `< 120 нс` в `src/neural.rs` (`Int8 Residual MLP`, 4-банковый lock-free `seqlock`, `0` `unsafe`, `0` аллокаций в куче):
 - **Базовые out-of-order и SACK-профили (`S1–S4`)**: `single_hole`, `disorder_reverse`, `dual_hole`, `multi_slice`.
 - **Структурные TLS- и тайминг-профили (`S5–S8`)**:
   - `S5: record_guillotine` — нарезает коалесцированный полёт `ServerHello + CCS + EncryptedExtensions + Certificate` строго по `5 Б` заголовкам каждой TLS-записи в шахматном порядке;
@@ -103,24 +103,25 @@ flowchart LR
 
 ---
 
-## 4. 18 детекторов аномалий, спуфинга и сканеров (`H1–H18`) + ядерный щит `nftables`
+## 4. 24 детектора аномалий, спуфинга и сканеров (`H1–H24`), 4-уровневая стратификация QUIC и ядерный щит `nftables`
 
-- **Целостность рукопожатий и активных туннелей (`H2`, `H3`, `H4`, `H6`, `H7`, `H10`, `H11`, `H12`, `H14`, `H15`, `H16`)**:
-  - `ShardedRstGuardTable` (`1ч`) отбрасывает спуфнутые `RST` и `FIN/TSopt` на всём протяжении жизни fast-path сессии, изолируя пост-хендшейк инъекции от штрафования успешно сработавшего профиля рукопожатия.
-  - `H14` фиксирует валидный клиентский `RST` в окне `(3 * RTT).clamp(45, 550) мс` после отправки контрольного TTL-сегмента и автоматически отключает обманки на коротком маршруте.
+- **Целостность рукопожатий и активных туннелей (`H2`, `H3`, `H4`, `H6`, `H7`, `H10`, `H11`, `H12`, `H14`, `H15`, `H16`, `H21`)**:
+  - `ShardedRstGuardTable` (`1ч`) отбрасывает спуфнутые `RST` и `FIN/TSopt` на всём протяжении жизни fast-path сессии, разделяя ранние пост-хендшейк срывы (`<= 10 с`) и поздние спасения живых туннелей (`> 10 с`) без ложного штрафования успешного профиля, а также исключая пустые 0-байтовые `TCP Preconnect` сокеты браузеров.
+  - `H14` фиксирует валидный клиентский `RST` в окне `(3 * RTT).clamp(45, 550) мс` после отправки контрольного TTL-сегмента и отключает обманки на коротком маршруте; **`H21`** детектирует транзитное повреждение `ServerHello` с открытым `Fatal TLS Alert` (`0x15, Level=2`), игнорируя штатные `close_notify` / `user_canceled`.
   - `H15` выявляет скрытое зажатие приёмного окна `eff_rwnd <= 256 Б` на двух подряд `ACK` при согласованном `SYN wscale >= 6`.
   - `H16` на фазе рукопожатия фиксирует `client ACK` строго впереди монотонного `server_max_snd_nxt` (`1..=32768 Б`), детектируя скрытую транзитную инъекцию поддельного редиректа / MITM-ответа (`HTTP 302` / `TLS Alert`) даже без единого `RST`.
-- **Анти-сканерный радар и изоляция активных зондов (`H1`, `H5`, `H8`, `H9`, `H13`, `H17`, `H18`)**:
-  - `H8` (16-шардовый фильтр `ClientHello.Random`), `H9` (кросс-валидация `SYN OS != TLS JA4`) и **`H17`** (коррелятор доразведывательных зондов из сторонних подсетей в течение `<= 15 с` после инцидента на том же `SNI`) бесшумно изолируют зонды в `Stealth Cloak`.
-  - `H13` с первого пакета банит stateless raw-SYN сканеры (`masscan` / `zmap` по `ΔTTL = 191 / 127`), а **`H18`** изолирует капельные (drip/slowloris) TLS-сканеры с неполным `ClientHello`, защищая легитимных абонентов двухфакторным **CGNAT-иммунитетом**.
+  - **4-уровневая стратификация `QUIC / UDP :443`**: маршрутизирует `QUIC` по ASN/BGP/`/24` через `passthrough` (`0` обманок на чистой оптике/IX и маршрутах `H14`), `standard_decoy`, `multi_decoy` (`Version Negotiation` + `GREASE Initial`) и `fast_fallback_tcp` (`0 мс` `ICMP Port Unreachable` с RFC 9000 §8.1 `>= 1200 Б` анти-амплификацией и lock-free token bucket).
+- **Анти-сканерный радар и Zero-FP изоляция зондов (`H1`, `H5`, `H8`, `H9`, `H13`, `H17`, `H18`, `H19`, `H20`, `H22`, `H23`, `H24`)**:
+  - `H8` (16-шардовый фильтр `ClientHello.Random`), `H9` (`SYN OS != TLS JA4`), **`H17`** (коррелятор доразведки `<= 15 с`), **`H19`** (синтетические TLV-опции `SYN` со спасением браузеров по `JA4`), **`H20`** (`SYN Win == 0` / узкое окно без `WSopt`), **`H22`** (32-шардовый трекер split-stack передачи сокета `SYN -> ClientHello` и метронома `SYN`) и **`H23`** (однопакетное противоречие стека ядра ОС) бесшумно изолируют зонды с `0%` ложных срабатываний на абонентах.
+  - `H13` с первого пакета банит stateless raw-SYN сканеры (`masscan` / `zmap` и облачных Windows-ботов по `ΔTTL = +191 / +127 / -63`), **`H18`** изолирует капельные (drip/slowloris) TLS-сканеры под защитой двухфакторного **CGNAT-иммунитета**, а **`H24`** отсекает укороченные зонды `QUIC Client Initial` (`< 1200 Б` / `CID > 20`) без ложного открытия `H11`.
 
 ---
 
-## 5. Итоговый аудит качества, безопасности и покрытия (`v1.1.2`)
+## 5. Итоговый аудит качества, безопасности и покрытия (`v1.2.0`)
 
-- **Форматирование и строгий Clippy (`-D warnings`)**: **`0` предупреждений** во всех трёх крейтах (`frontier`, `frontier-analytics`, `frontier-web`), проверены `node --check static/app.js`, 100% полнота словарей локализации `EN`/`RU` (`370/370` ключей DOM) и JSON-схема дашборда Grafana.
+- **Форматирование и строгий Clippy (`-D warnings`)**: **`0` предупреждений** во всех трёх крейтах (`frontier`, `frontier-analytics`, `frontier-web`), проверены `node --check static/app.js`, 100% полнота словарей локализации `EN`/`RU`, 4-уровневый RBAC (`admin` / `editor` / `viewer` / `none`), защита от SSRF/PROXY/OIDC-спуфинга и JSON-схема дашборда Grafana.
 - **Hot-Path Zero-Alloc бенчмарк (`tests/zero_alloc_and_perf.rs`, `--release`)**: строго **`0` аллокаций в куче** на пакетном тракте.
 - **Покрытие кода тестами (`cargo llvm-cov --summary-only --fail-under-lines 90`)**:
-  - **`frontier`**: **`>= 92.4%` Lines**
-  - **`frontier-analytics`**: **`>= 91.0%` Lines**
-  - **`frontier-web`**: **`>= 90.5%` Lines**
+  - **`frontier`**: **`>= 91.6%` Lines**
+  - **`frontier-analytics`**: **`>= 90.8%` Lines**
+  - **`frontier-web`**: **`>= 90.6%` Lines**

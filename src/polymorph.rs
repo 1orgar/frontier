@@ -8,11 +8,618 @@ use crate::packet::PayloadSliceSpec;
 
 pub const MAX_RAW_SLICES: usize = 16;
 pub const NUM_STRATEGIES: usize = 12;
+pub const NUM_HYBRIDS: usize = 6;
+pub const NUM_PROFILES: usize = NUM_STRATEGIES + NUM_HYBRIDS; // 18 (12 classic + 6 canonical hybrids)
 pub const ALL_STRATEGIES_MASK: u16 = (1u16 << NUM_STRATEGIES) - 1; // 0x0FFF
+pub const ALL_PROFILES_MASK: u32 = (1u32 << NUM_PROFILES) - 1; // 0x0003_FFFF
 pub const ANTI_FREEZE_MASK: u16 = 0x0FF8; // S4..S12 (excludes S1..S3 simple hole strategies)
 /// MSS-safe ceiling for `SOCK_RAW` segments so `IP_HDRINCL` / `IPV6_HDRINCL` never hits `EMSGSIZE`
 /// on 1500-byte Ethernet, 1492-byte PPPoE, or 1420-byte tunnel MTUs.
 pub const MAX_RAW_SEGMENT_PAYLOAD: usize = 1360;
+
+pub const ALL_PROFILE_NAMES: [&str; NUM_PROFILES] = [
+    "single_hole",
+    "disorder_reverse",
+    "dual_hole",
+    "multi_slice",
+    "record_guillotine",
+    "paced_checkerboard",
+    "paws_teardown",
+    "window_cascade",
+    "decoy_free_microslice",
+    "ccs_ack_gate",
+    "jitter_frame_morph",
+    "inorder_record_step",
+    "hybrid_pep_morph",
+    "hybrid_ix_guillotine",
+    "hybrid_cpe_shield",
+    "hybrid_cascade_paws",
+    "hybrid_stealth_h2",
+    "hybrid_inorder_gate",
+];
+
+/// Compact register-resident (`8 bytes` / `u64`, `0` heap allocations) dynamic micro-parameters
+/// tuning window clamping, RTT-proportional `MicroPacer` dispersion, post-handshake shaping budget,
+/// decoy TTL margin, floating `SNI` cut offset, and sub-MSS frame size distribution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MicroKnobs(pub u64);
+
+impl Default for MicroKnobs {
+    fn default() -> Self {
+        Self::pack(14, 42, 100, 64, 2, 0, 1, 20)
+    }
+}
+
+impl MicroKnobs {
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub const fn pack(
+        win_min: u8,
+        win_max: u8,
+        pace_scale_pct: u8,
+        shaping_budget_kib: u8,
+        decoy_ttl_margin: u8,
+        sni_cut_offset: i8,
+        frame_profile: u8,
+        jitter_pct: u8,
+    ) -> Self {
+        let wmin = if win_min < 2 { 2 } else { win_min };
+        let wmax = if win_max < wmin { wmin } else { win_max };
+        let pace = if pace_scale_pct < 40 {
+            40
+        } else if pace_scale_pct > 240 {
+            240
+        } else {
+            pace_scale_pct
+        };
+        let budget = if shaping_budget_kib < 16 {
+            16
+        } else if shaping_budget_kib > 192 {
+            192
+        } else {
+            shaping_budget_kib
+        };
+        let margin = if decoy_ttl_margin == 0 {
+            1
+        } else if decoy_ttl_margin > 5 {
+            5
+        } else {
+            decoy_ttl_margin
+        };
+        let raw = (wmin as u64)
+            | ((wmax as u64) << 8)
+            | ((pace as u64) << 16)
+            | ((budget as u64) << 24)
+            | ((margin as u64) << 32)
+            | (((sni_cut_offset as u8) as u64) << 40)
+            | (((frame_profile & 0x03) as u64) << 48)
+            | ((jitter_pct as u64) << 56);
+        Self(raw)
+    }
+
+    #[inline]
+    pub const fn synack_win_min(self) -> u8 {
+        (self.0 & 0xFF) as u8
+    }
+
+    #[inline]
+    pub const fn synack_win_max(self) -> u8 {
+        ((self.0 >> 8) & 0xFF) as u8
+    }
+
+    #[inline]
+    pub const fn pace_scale_pct(self) -> u8 {
+        ((self.0 >> 16) & 0xFF) as u8
+    }
+
+    #[inline]
+    pub const fn shaping_budget_kib(self) -> u8 {
+        ((self.0 >> 24) & 0xFF) as u8
+    }
+
+    #[inline]
+    pub const fn decoy_ttl_margin(self) -> u8 {
+        ((self.0 >> 32) & 0xFF) as u8
+    }
+
+    #[inline]
+    pub const fn sni_cut_offset(self) -> i8 {
+        ((self.0 >> 40) & 0xFF) as u8 as i8
+    }
+
+    #[inline]
+    pub const fn frame_profile(self) -> u8 {
+        ((self.0 >> 48) & 0x03) as u8
+    }
+
+    #[inline]
+    pub const fn jitter_pct(self) -> u8 {
+        ((self.0 >> 56) & 0xFF) as u8
+    }
+
+    #[inline]
+    pub const fn with_boost_128k(self) -> Self {
+        let cur = self.shaping_budget_kib();
+        let next = if cur < 128 { 128 } else { cur };
+        Self::pack(
+            self.synack_win_min(),
+            self.synack_win_max(),
+            self.pace_scale_pct(),
+            next,
+            self.decoy_ttl_margin(),
+            self.sni_cut_offset(),
+            self.frame_profile(),
+            self.jitter_pct(),
+        )
+    }
+
+    /// Compact 32-bit telemetry digest stored in forensic passports (`seg-*.jsonl` -> ClickHouse `knobs_digest`):
+    /// `byte0 = win_min`, `byte1 = pace_scale_pct`, `byte2 = shaping_budget_kib`, `byte3 = (ttl_margin << 3) | frame_profile`.
+    #[inline]
+    pub const fn digest_u32(self) -> u32 {
+        (self.synack_win_min() as u32)
+            | ((self.pace_scale_pct() as u32) << 8)
+            | ((self.shaping_budget_kib() as u32) << 16)
+            | ((((self.decoy_ttl_margin() & 0x07) << 3) | (self.frame_profile() & 0x07)) as u32)
+                << 24
+    }
+
+    #[inline]
+    pub fn scale_delay_us(self, raw_delay_us: u32) -> u32 {
+        ((raw_delay_us as u64 * self.pace_scale_pct() as u64) / 100).clamp(150, 25_000) as u32
+    }
+
+    #[inline]
+    pub fn scale_delay_u64_jittered(self, raw_delay_us: u64, rng: &FastRng) -> u64 {
+        let scaled = (raw_delay_us.saturating_mul(self.pace_scale_pct() as u64)) / 100;
+        let jp = self.jitter_pct().min(45) as u64;
+        if jp == 0 {
+            return scaled.clamp(150, 30_000);
+        }
+        let delta = (scaled.saturating_mul(jp)) / 100;
+        let lo = scaled.saturating_sub(delta).max(150);
+        let hi = scaled.saturating_add(delta).clamp(lo, 30_000);
+        rng.range_usize(lo as usize, hi as usize) as u64
+    }
+}
+
+/// JSON-serializable micro-parameter hint carried inside `PlaybookRule.knobs_hint`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MicroKnobsConfig {
+    pub synack_win_min: u8,
+    pub synack_win_max: u8,
+    pub pace_scale_pct: u8,
+    pub shaping_budget_kib: u8,
+    pub decoy_ttl_margin: u8,
+    #[serde(default)]
+    pub sni_cut_offset: i8,
+    #[serde(default = "default_frame_prof")]
+    pub frame_profile: u8,
+    #[serde(default = "default_jitter_pct")]
+    pub jitter_pct: u8,
+}
+
+const fn default_frame_prof() -> u8 {
+    1
+}
+const fn default_jitter_pct() -> u8 {
+    20
+}
+
+impl From<MicroKnobs> for MicroKnobsConfig {
+    fn from(k: MicroKnobs) -> Self {
+        Self {
+            synack_win_min: k.synack_win_min(),
+            synack_win_max: k.synack_win_max(),
+            pace_scale_pct: k.pace_scale_pct(),
+            shaping_budget_kib: k.shaping_budget_kib(),
+            decoy_ttl_margin: k.decoy_ttl_margin(),
+            sni_cut_offset: k.sni_cut_offset(),
+            frame_profile: k.frame_profile(),
+            jitter_pct: k.jitter_pct(),
+        }
+    }
+}
+
+impl From<MicroKnobsConfig> for MicroKnobs {
+    fn from(c: MicroKnobsConfig) -> Self {
+        Self::pack(
+            c.synack_win_min,
+            c.synack_win_max,
+            c.pace_scale_pct,
+            c.shaping_budget_kib,
+            c.decoy_ttl_margin,
+            c.sni_cut_offset,
+            c.frame_profile,
+            c.jitter_pct,
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum DecoyMode {
+    Disabled = 0,
+    BoundedTtl = 1,
+    FullTtlPaws = 2,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PostHsMode {
+    FollowStrategy(ConcreteStrategy),
+    /// `S12 × S11` hybrid: 100% strictly ascending in-order `seq` slices cut along prime lengths
+    /// (`83..521 ± 7 B`) with RTT-adaptive `MicroPacer` dispersion (survives Split-TCP PEP + defeats ETC ML).
+    InorderJitterMorph,
+}
+
+impl PostHsMode {
+    #[inline]
+    pub const fn to_code(self) -> u8 {
+        match self {
+            Self::FollowStrategy(s) => s as u8,
+            Self::InorderJitterMorph => 12,
+        }
+    }
+
+    #[inline]
+    pub const fn from_code(code: u8) -> Self {
+        if code >= 12 {
+            Self::InorderJitterMorph
+        } else {
+            Self::FollowStrategy(ConcreteStrategy::from_index(code as usize))
+        }
+    }
+
+    #[inline]
+    pub const fn is_anti_freeze(self) -> bool {
+        match self {
+            Self::InorderJitterMorph => true,
+            Self::FollowStrategy(s) => s.is_anti_freeze(),
+        }
+    }
+}
+
+/// Zero-allocation 4-phase composable hybrid strategy (`u32` packed representation on stack):
+/// - `bits 0..4`: Phase I (`Inbound SYN+ACK & ClientHello`)
+/// - `bits 4..8`: Phase II (`ServerHello + CCS + Cert`)
+/// - `bits 8..10`: Phase III (`Decoy / Control Plane`)
+/// - `bits 10..14`: Phase IV (`Post-Handshake 24..128 KiB Burst`)
+/// - `bits 16..24`: Canonical profile index (`0..18`, or `255` for dynamically repaired custom hybrid)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HybridProfile(pub u32);
+
+impl Default for HybridProfile {
+    fn default() -> Self {
+        Self::uniform(ConcreteStrategy::RecordGuillotine)
+    }
+}
+
+impl HybridProfile {
+    #[inline]
+    pub const fn compose(
+        inbound: ConcreteStrategy,
+        server_hello: ConcreteStrategy,
+        decoy: DecoyMode,
+        post_hs: PostHsMode,
+        preset_id: u8,
+    ) -> Self {
+        let raw = ((inbound as u32) & 0x0F)
+            | (((server_hello as u32) & 0x0F) << 4)
+            | (((decoy as u32) & 0x03) << 8)
+            | (((post_hs.to_code() as u32) & 0x0F) << 10)
+            | ((preset_id as u32) << 16);
+        Self(raw)
+    }
+
+    #[inline]
+    pub const fn uniform(s: ConcreteStrategy) -> Self {
+        let decoy = match s {
+            ConcreteStrategy::DecoyFreeMicroslice | ConcreteStrategy::InorderRecordStep => {
+                DecoyMode::Disabled
+            }
+            ConcreteStrategy::PawsTeardown => DecoyMode::FullTtlPaws,
+            _ => DecoyMode::BoundedTtl,
+        };
+        Self::compose(s, s, decoy, PostHsMode::FollowStrategy(s), s as u8)
+    }
+
+    #[inline]
+    pub const fn from_profile_index(idx: usize) -> Self {
+        match idx % NUM_PROFILES {
+            0..=11 => Self::uniform(ConcreteStrategy::from_index(idx)),
+            // 12: hybrid_pep_morph — Carrier Split-TCP / LTE-PEP + Anti-ML In-Order Prime Morphing
+            12 => Self::compose(
+                ConcreteStrategy::InorderRecordStep,
+                ConcreteStrategy::InorderRecordStep,
+                DecoyMode::Disabled,
+                PostHsMode::InorderJitterMorph,
+                12,
+            ),
+            // 13: hybrid_ix_guillotine — Short 4ms IX hop (0 TTL decoys) + Guillotine + JitterMorph
+            13 => Self::compose(
+                ConcreteStrategy::WindowCascade,
+                ConcreteStrategy::RecordGuillotine,
+                DecoyMode::Disabled,
+                PostHsMode::FollowStrategy(ConcreteStrategy::JitterFrameMorph),
+                13,
+            ),
+            // 14: hybrid_cpe_shield — Wide CPE-safe SYN+ACK + Guillotine + Full-TTL PAWS + JitterMorph
+            14 => Self::compose(
+                ConcreteStrategy::CcsAckGate,
+                ConcreteStrategy::RecordGuillotine,
+                DecoyMode::FullTtlPaws,
+                PostHsMode::FollowStrategy(ConcreteStrategy::JitterFrameMorph),
+                14,
+            ),
+            // 15: hybrid_cascade_paws — Zero-loss WindowCascade + RTT-gated CCS + PAWS + Checkerboard
+            15 => Self::compose(
+                ConcreteStrategy::WindowCascade,
+                ConcreteStrategy::CcsAckGate,
+                DecoyMode::FullTtlPaws,
+                PostHsMode::FollowStrategy(ConcreteStrategy::PacedCheckerboard),
+                15,
+            ),
+            // 16: hybrid_stealth_h2 — MultiSlice + Guillotine + BoundedTtl + Checkerboard
+            16 => Self::compose(
+                ConcreteStrategy::MultiSlice,
+                ConcreteStrategy::RecordGuillotine,
+                DecoyMode::BoundedTtl,
+                PostHsMode::FollowStrategy(ConcreteStrategy::PacedCheckerboard),
+                16,
+            ),
+            // 17: hybrid_inorder_gate — WindowCascade + InorderStep + Full-TTL PAWS + InorderJitterMorph
+            _ => Self::compose(
+                ConcreteStrategy::WindowCascade,
+                ConcreteStrategy::InorderRecordStep,
+                DecoyMode::FullTtlPaws,
+                PostHsMode::InorderJitterMorph,
+                17,
+            ),
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        let trimmed = name.trim();
+        if let Some(s) = ConcreteStrategy::from_name(trimmed) {
+            return Some(Self::uniform(s));
+        }
+        match trimmed {
+            "hybrid_pep_morph" | "hybrid-pep-morph" => Some(Self::from_profile_index(12)),
+            "hybrid_ix_guillotine" | "hybrid-ix-guillotine" => Some(Self::from_profile_index(13)),
+            "hybrid_cpe_shield" | "hybrid-cpe-shield" => Some(Self::from_profile_index(14)),
+            "hybrid_cascade_paws" | "hybrid-cascade-paws" => Some(Self::from_profile_index(15)),
+            "hybrid_stealth_h2" | "hybrid-stealth-h2" => Some(Self::from_profile_index(16)),
+            "hybrid_inorder_gate" | "hybrid-inorder-gate" => Some(Self::from_profile_index(17)),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub const fn inbound_strategy(self) -> ConcreteStrategy {
+        ConcreteStrategy::from_index((self.0 & 0x0F) as usize)
+    }
+
+    #[inline]
+    pub const fn server_hello_strategy(self) -> ConcreteStrategy {
+        ConcreteStrategy::from_index(((self.0 >> 4) & 0x0F) as usize)
+    }
+
+    #[inline]
+    pub const fn decoy_mode(self) -> DecoyMode {
+        match (self.0 >> 8) & 0x03 {
+            0 => DecoyMode::Disabled,
+            2 => DecoyMode::FullTtlPaws,
+            _ => DecoyMode::BoundedTtl,
+        }
+    }
+
+    #[inline]
+    pub const fn post_hs_mode(self) -> PostHsMode {
+        PostHsMode::from_code(((self.0 >> 10) & 0x0F) as u8)
+    }
+
+    #[inline]
+    pub const fn preset_id(self) -> u8 {
+        ((self.0 >> 16) & 0xFF) as u8
+    }
+
+    #[inline]
+    pub const fn is_hybrid(self) -> bool {
+        self.preset_id() as usize >= NUM_STRATEGIES
+    }
+
+    #[inline]
+    pub const fn primary_strategy(self) -> ConcreteStrategy {
+        let pid = self.preset_id() as usize;
+        if pid < NUM_STRATEGIES {
+            ConcreteStrategy::from_index(pid)
+        } else {
+            self.server_hello_strategy()
+        }
+    }
+
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        let pid = self.preset_id() as usize;
+        if pid < NUM_PROFILES {
+            ALL_PROFILE_NAMES[pid]
+        } else {
+            "hybrid_custom_repair"
+        }
+    }
+
+    /// Maps any `HybridProfile` (`0..12` base, `12..18` canonical 4-phase hybrid, or `255` repaired hybrid)
+    /// onto its canonical `0..NUM_PROFILES` (`0..18`) telemetry slot (`0` heap allocations).
+    #[inline]
+    pub const fn metrics_profile_index(self) -> usize {
+        let pid = self.preset_id() as usize;
+        if pid < NUM_PROFILES {
+            pid
+        } else if matches!(self.post_hs_mode(), PostHsMode::InorderJitterMorph) {
+            if matches!(self.decoy_mode(), DecoyMode::FullTtlPaws) {
+                17 // hybrid_inorder_gate
+            } else {
+                12 // hybrid_pep_morph
+            }
+        } else if matches!(self.decoy_mode(), DecoyMode::Disabled) {
+            13 // hybrid_ix_guillotine
+        } else if matches!(self.inbound_strategy(), ConcreteStrategy::CcsAckGate) {
+            14 // hybrid_cpe_shield
+        } else if matches!(self.server_hello_strategy(), ConcreteStrategy::CcsAckGate) {
+            15 // hybrid_cascade_paws
+        } else {
+            16 // hybrid_stealth_h2
+        }
+    }
+
+    #[inline]
+    pub const fn uses_ttl_decoy(self) -> bool {
+        matches!(self.decoy_mode(), DecoyMode::BoundedTtl)
+    }
+
+    #[inline]
+    pub const fn uses_paws_teardown(self) -> bool {
+        matches!(self.decoy_mode(), DecoyMode::FullTtlPaws)
+    }
+
+    /// Bitmask of all `ConcreteStrategy` arms participating across all 4 phases of this hybrid profile
+    /// (`inbound`, `server_hello`, `FullTtlPaws` decoy, and `post_hs`). Used by `recommend_hybrid_route_ctx`
+    /// so vetoing ANY phase (e.g. `H21` vetoing Phase II `server_hello_strategy`) immediately excludes
+    /// compromised hybrids from Pin, Canary, and Ensemble Soft-Failover selection.
+    #[inline]
+    pub const fn phases_mask(self) -> u16 {
+        let mut mask = (1u16 << (self.inbound_strategy() as u8))
+            | (1u16 << (self.server_hello_strategy() as u8));
+        if matches!(self.decoy_mode(), DecoyMode::FullTtlPaws) {
+            mask |= 1u16 << (ConcreteStrategy::PawsTeardown as u8);
+        }
+        match self.post_hs_mode() {
+            PostHsMode::FollowStrategy(s) => {
+                mask |= 1u16 << (s as u8);
+            }
+            PostHsMode::InorderJitterMorph => {
+                mask |= (1u16 << (ConcreteStrategy::InorderRecordStep as u8))
+                    | (1u16 << (ConcreteStrategy::JitterFrameMorph as u8));
+            }
+        }
+        mask
+    }
+
+    /// Enforces hard cross-phase physical invariants (`PEP Strict In-Order`, `Client No-TSopt`, `H14 No-TTL-Decoy`).
+    #[inline]
+    pub const fn enforce_invariants(
+        self,
+        has_tsopt: bool,
+        pep_mode: bool,
+        decoy_suppressed: bool,
+    ) -> Self {
+        let mut inb = self.inbound_strategy();
+        let mut sh = self.server_hello_strategy();
+        let mut dcy = self.decoy_mode();
+        let mut post = self.post_hs_mode();
+        let mut pid = self.preset_id();
+
+        if pep_mode {
+            if !matches!(
+                inb,
+                ConcreteStrategy::InorderRecordStep | ConcreteStrategy::WindowCascade
+            ) {
+                inb = ConcreteStrategy::InorderRecordStep;
+                pid = 12;
+            }
+            sh = ConcreteStrategy::InorderRecordStep;
+            post = PostHsMode::InorderJitterMorph;
+            if matches!(dcy, DecoyMode::BoundedTtl) || !has_tsopt {
+                dcy = DecoyMode::Disabled;
+            }
+        }
+
+        if !has_tsopt {
+            if matches!(dcy, DecoyMode::FullTtlPaws) {
+                dcy = if decoy_suppressed || pep_mode {
+                    DecoyMode::Disabled
+                } else {
+                    DecoyMode::BoundedTtl
+                };
+                if pid >= 14 {
+                    pid = 255;
+                }
+            }
+            if matches!(
+                post,
+                PostHsMode::FollowStrategy(ConcreteStrategy::PawsTeardown)
+            ) {
+                post = if pep_mode {
+                    PostHsMode::InorderJitterMorph
+                } else {
+                    PostHsMode::FollowStrategy(ConcreteStrategy::JitterFrameMorph)
+                };
+            }
+        }
+
+        if decoy_suppressed && matches!(dcy, DecoyMode::BoundedTtl) {
+            dcy = DecoyMode::Disabled;
+            if (pid as usize) < NUM_STRATEGIES && inb.uses_decoys() {
+                pid = 13; // hybrid_ix_guillotine semantics
+            }
+        }
+
+        Self::compose(inb, sh, dcy, post, pid)
+    }
+
+    /// Phase-Targeted Causal Repair: repairs ONLY the failing protocol phase (`1..=4`) without disturbing
+    /// phases that already succeeded on the current route!
+    #[inline]
+    pub const fn repair_phase(
+        self,
+        failing_phase: u8,
+        has_tsopt: bool,
+        pep_mode: bool,
+        decoy_suppressed: bool,
+    ) -> Self {
+        let mut inb = self.inbound_strategy();
+        let mut sh = self.server_hello_strategy();
+        let mut dcy = self.decoy_mode();
+        let mut post = self.post_hs_mode();
+
+        match failing_phase {
+            // Phase 1: narrow SYN+ACK rejected -> upgrade ONLY Inbound to wide CPE gate
+            1 => {
+                inb = ConcreteStrategy::CcsAckGate;
+            }
+            // Phase 2: ServerHello reassembled / injected -> upgrade ServerHello to Guillotine + PAWS (if TSopt)
+            2 => {
+                sh = if pep_mode {
+                    ConcreteStrategy::InorderRecordStep
+                } else {
+                    ConcreteStrategy::RecordGuillotine
+                };
+                if has_tsopt && !pep_mode {
+                    dcy = DecoyMode::FullTtlPaws;
+                }
+            }
+            // Phase 3: Bounded-TTL decoy overreached short IX route (H14) -> disable ONLY decoy plane!
+            3 => {
+                dcy = DecoyMode::Disabled;
+            }
+            // Phase 4: Post-handshake 16-24 KiB freeze (H7) or rwnd clamp (H15) -> upgrade ONLY Post-HS!
+            _ => {
+                post = if pep_mode || sh.is_strictly_inorder() {
+                    PostHsMode::InorderJitterMorph
+                } else {
+                    PostHsMode::FollowStrategy(ConcreteStrategy::JitterFrameMorph)
+                };
+            }
+        }
+
+        Self::compose(inb, sh, dcy, post, 255).enforce_invariants(
+            has_tsopt,
+            pep_mode,
+            decoy_suppressed,
+        )
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -280,13 +887,66 @@ pub fn choose_synack_window_for_strategy(
     }
 }
 
+/// Computes `SYN+ACK` initial `TCP.Window` combining the Phase-I strategy of `hybrid` with dynamic `MicroKnobs`.
+#[inline]
+pub fn choose_synack_window_with_knobs(
+    cfg: &DesyncConfig,
+    threat_level: u8,
+    hybrid: HybridProfile,
+    knobs: MicroKnobs,
+    rng: &FastRng,
+) -> u16 {
+    let inbound = hybrid.inbound_strategy();
+    match inbound {
+        ConcreteStrategy::WindowCascade | ConcreteStrategy::InorderRecordStep => {
+            choose_synack_window_for_strategy(cfg, threat_level, inbound, rng)
+        }
+        ConcreteStrategy::CcsAckGate => {
+            let floor = (knobs.synack_win_min() as u16).max(32);
+            let ceil = (knobs.synack_win_max() as u16).max(floor + 12).min(96);
+            if cfg.randomize {
+                rng.range_u16(floor, ceil)
+            } else {
+                48
+            }
+        }
+        ConcreteStrategy::DecoyFreeMicroslice => {
+            if cfg.randomize {
+                rng.range_u16(6, 12)
+            } else {
+                9
+            }
+        }
+        _ => {
+            if cfg.randomize {
+                let lo = (knobs.synack_win_min() as u16).max(4);
+                let hi = (knobs.synack_win_max() as u16).max(lo);
+                rng.range_u16(lo, hi)
+            } else {
+                choose_synack_window_for_strategy(cfg, threat_level, inbound, rng)
+            }
+        }
+    }
+}
+
 /// Computes an optional Stage-2 scaled `ACK` window so the client's second TCP segment splits
-/// directly inside the `ClientHello` SNI extension (`~134..150B`) BEFORE crossing the DPI!
+/// directly inside the `ClientHello` SNI extension (`~134..150B ± sni_cut_offset`) BEFORE crossing the DPI!
 #[inline]
 pub fn choose_stage2_ack_window(
     acked_bytes: u32,
     wscale: u8,
     cfg: &DesyncConfig,
+    rng: &FastRng,
+) -> Option<u16> {
+    choose_stage2_ack_window_with_offset(acked_bytes, wscale, cfg, 0, rng)
+}
+
+#[inline]
+pub fn choose_stage2_ack_window_with_offset(
+    acked_bytes: u32,
+    wscale: u8,
+    cfg: &DesyncConfig,
+    sni_cut_offset: i8,
     rng: &FastRng,
 ) -> Option<u16> {
     if !cfg.two_stage_split || acked_bytes == 0 || acked_bytes >= 64 {
@@ -298,8 +958,8 @@ pub fn choose_stage2_ack_window(
     if unit > 256 {
         return None;
     }
-    let target_sni_cut: u32 = if cfg.randomize {
-        rng.range_u16(134, 150) as u32
+    let target_sni_cut = if cfg.randomize {
+        (rng.range_u16(134, 150) as i32 + (sni_cut_offset as i32)).clamp(112, 176) as u32
     } else {
         140
     };
@@ -317,6 +977,18 @@ pub fn choose_cascade_ack_window(
     cascade_stage: u8,
     wscale: u8,
     cfg: &DesyncConfig,
+    rng: &FastRng,
+) -> Option<(u16, u8)> {
+    choose_cascade_ack_window_with_offset(acked_bytes, cascade_stage, wscale, cfg, 0, rng)
+}
+
+#[inline]
+pub fn choose_cascade_ack_window_with_offset(
+    acked_bytes: u32,
+    cascade_stage: u8,
+    wscale: u8,
+    cfg: &DesyncConfig,
+    sni_cut_offset: i8,
     rng: &FastRng,
 ) -> Option<(u16, u8)> {
     let shift = wscale.min(14);
@@ -341,8 +1013,8 @@ pub fn choose_cascade_ack_window(
     }
 
     if cascade_stage == 1 && (48..128).contains(&acked_bytes) && unit <= 128 {
-        let target_sni: u32 = if cfg.randomize {
-            rng.range_u16(136, 154) as u32
+        let target_sni = if cfg.randomize {
+            (rng.range_u16(136, 154) as i32 + (sni_cut_offset as i32)).clamp(120, 176) as u32
         } else {
             142
         };
@@ -771,12 +1443,39 @@ pub fn plan_client_hello_slicing(
     strategy: ConcreteStrategy,
     rng: &FastRng,
 ) -> Option<SlicingPlan> {
+    plan_client_hello_slicing_with_offset(
+        payload_len,
+        tls_offset,
+        sni_span_in_tls,
+        cfg,
+        strategy,
+        0,
+        rng,
+    )
+}
+
+pub fn plan_client_hello_slicing_with_offset(
+    payload_len: usize,
+    tls_offset: usize,
+    sni_span_in_tls: Option<(usize, usize)>,
+    cfg: &DesyncConfig,
+    strategy: ConcreteStrategy,
+    sni_cut_offset: i8,
+    rng: &FastRng,
+) -> Option<SlicingPlan> {
     let tls_avail = payload_len.checked_sub(tls_offset)?;
     if tls_avail < 80 {
         return None;
     }
 
-    let (mut h1, h2) = compute_hole_bounds(payload_len, tls_offset, sni_span_in_tls, cfg, rng)?;
+    let (mut h1, h2) = compute_hole_bounds_with_offset(
+        payload_len,
+        tls_offset,
+        sni_span_in_tls,
+        cfg,
+        sni_cut_offset,
+        rng,
+    )?;
     let dummy_spec = PayloadSliceSpec {
         start: 0,
         end: 0,
@@ -965,7 +1664,16 @@ pub fn plan_client_hello_slicing(
             pace_slices = true;
             let hdr_cut = tls_offset + 5;
             if hdr_cut < h1 {
-                let sni_mid = h1 + (h2 - h1) / 2;
+                let eff_off = if cfg.randomize {
+                    sni_cut_offset as isize
+                } else {
+                    0
+                };
+                let raw_mid = (h1 + (h2 - h1) / 2) as isize + eff_off;
+                let sni_mid = raw_mid.clamp(
+                    (h1 + 1) as isize,
+                    (h2.saturating_sub(2).max(h1 + 1)) as isize,
+                ) as usize;
                 h1 = hdr_cut;
                 push_mss_capped_range(
                     &mut raw_slices,
@@ -1502,6 +2210,85 @@ pub fn plan_outbound_burst_shaping_payload(
     plan_outbound_burst_shaping(payload_len, cfg, strategy, rng)
 }
 
+/// Hybrid Phase-IV (`PostHsMode` + `MicroKnobs`) zero-allocation post-handshake burst planner:
+/// supports both `InorderJitterMorph` (`100%` strictly ascending in-order prime-length slices for Split-TCP PEP + Anti-ETC ML)
+/// and `MicroKnobs.frame_profile` distribution morphing (`0=Compact`, `1=BrowserH2Mimic`, `2=HighThroughput`).
+pub fn plan_outbound_burst_shaping_hybrid(
+    payload: &[u8],
+    cfg: &DesyncConfig,
+    hybrid: HybridProfile,
+    knobs: MicroKnobs,
+    rng: &FastRng,
+) -> Option<SlicingPlan> {
+    let payload_len = payload.len();
+    let min_thresh = cfg.outbound_split_min_payload.max(48);
+    if payload_len < min_thresh {
+        return None;
+    }
+
+    match hybrid.post_hs_mode() {
+        PostHsMode::InorderJitterMorph => {
+            let drift = (knobs.sni_cut_offset().clamp(-4, 12) + 4) as usize;
+            let cut1 = if cfg.randomize {
+                rng.range_usize(29 + drift, (73 + drift).min(payload_len / 2))
+                    .min(payload_len - 24)
+            } else {
+                (47 + drift).min(payload_len - 24)
+            };
+            let dummy_spec = PayloadSliceSpec {
+                start: 0,
+                end: 0,
+                ip_id_delta: 0,
+                keep_psh: false,
+            };
+            let mut raw_slices = [dummy_spec; MAX_RAW_SLICES];
+            let id_base = if cfg.randomize {
+                rng.range_u16(1, 9)
+            } else {
+                1
+            };
+            let raw_count = partition_range_prime_morph(
+                cut1,
+                payload_len,
+                cfg.randomize,
+                id_base,
+                rng,
+                &mut raw_slices,
+            )?;
+            // 100% strictly ascending in-order (`inject_before_accept = false`):
+            // Seg1 `[0..cut1)` is accepted first by kernel, then prime-morphed `[cut1..end)` slices follow via MicroPacer!
+            Some(SlicingPlan {
+                strategy: ConcreteStrategy::InorderRecordStep,
+                seg1_len: cut1,
+                seg1_clear_psh: true,
+                inject_before_accept: false,
+                pace_slices: true,
+                emit_paws_alert: hybrid.uses_paws_teardown(),
+                gate_after_slice: 0,
+                raw_slices,
+                raw_slice_count: raw_count,
+                primary_hole_start: cut1 as u16,
+            })
+        }
+        PostHsMode::FollowStrategy(strat) => {
+            let mut plan = if knobs.frame_profile() == 0 && payload_len >= 180 {
+                let mut compact_cfg = cfg.clone();
+                compact_cfg.multi_slice_min = compact_cfg.multi_slice_min.clamp(24, 42);
+                compact_cfg.multi_slice_max = compact_cfg.multi_slice_max.clamp(56, 88);
+                plan_outbound_burst_shaping_payload(payload, &compact_cfg, strat, rng)?
+            } else {
+                plan_outbound_burst_shaping_payload(payload, cfg, strat, rng)?
+            };
+            if !hybrid.uses_paws_teardown() {
+                plan.emit_paws_alert = false;
+            } else if matches!(hybrid.decoy_mode(), DecoyMode::FullTtlPaws) {
+                plan.emit_paws_alert = true;
+            }
+            Some(plan)
+        }
+    }
+}
+
 /// Computes a zero-allocation, gapless (`0` bytes dropped -> `0` RTO delay!) `SlicingPlan`
 /// for post-handshake `Server -> Client` WebSocket / TLS ApplicationData burst packets.
 pub fn plan_outbound_burst_shaping(
@@ -1651,11 +2438,12 @@ pub fn plan_outbound_burst_shaping(
     })
 }
 
-fn compute_hole_bounds(
+fn compute_hole_bounds_with_offset(
     payload_len: usize,
     tls_offset: usize,
     sni_span_in_tls: Option<(usize, usize)>,
     cfg: &DesyncConfig,
+    sni_cut_offset: i8,
     rng: &FastRng,
 ) -> Option<(usize, usize)> {
     let min_seg1 = tls_offset + 16;
@@ -1684,7 +2472,13 @@ fn compute_hole_bounds(
         let abs_e = tls_offset + sni_e;
         if abs_s >= min_seg1 && abs_s < max_h2 {
             let lead = rng.range_usize(4, cfg.hole_jitter.max(5));
-            let h1 = abs_s.saturating_sub(lead).max(min_seg1);
+            let unshifted_h1 = abs_s.saturating_sub(lead).max(min_seg1);
+            let max_sni_h1 = abs_e
+                .saturating_sub(3)
+                .min(max_h2.saturating_sub(12))
+                .max(min_seg1);
+            let h1 = (unshifted_h1 as isize + (sni_cut_offset as isize))
+                .clamp(min_seg1 as isize, max_sni_h1 as isize) as usize;
             let min_cover_end = abs_e.saturating_add(rng.range_usize(4, 20));
             let h2 = (h1 + desired_len).max(min_cover_end).min(max_h2);
             if h2 > h1 + 8 {
@@ -1694,10 +2488,11 @@ fn compute_hole_bounds(
     }
 
     let jitter = rng.range_usize(0, cfg.hole_jitter * 2);
-    let base_h1 = (tls_offset + cfg.hole_start)
+    let unshifted_base = (tls_offset + cfg.hole_start)
         .saturating_sub(cfg.hole_jitter)
-        .saturating_add(jitter)
-        .clamp(min_seg1, max_h2 - 20);
+        .saturating_add(jitter);
+    let base_h1 = (unshifted_base as isize + (sni_cut_offset as isize))
+        .clamp(min_seg1 as isize, (max_h2 - 20) as isize) as usize;
     let h2 = (base_h1 + desired_len).min(max_h2);
     (h2 > base_h1 + 8).then_some((base_h1, h2))
 }
@@ -1936,6 +2731,90 @@ mod tests {
         assert_eq!(
             burst_plan.seg1_len, 63,
             "mid-stream TLS record header at offset 60 must be guillotined at byte 63"
+        );
+    }
+
+    #[test]
+    fn test_four_phase_hybrids_inorder_jitter_morph_invariants_and_micro_knobs() {
+        let cfg = DesyncConfig::default();
+        let rng = FastRng::new();
+        let knobs = MicroKnobs::pack(18, 44, 125, 128, 1, 5, 0, 22);
+        assert_eq!(knobs.synack_win_min(), 18);
+        assert_eq!(knobs.synack_win_max(), 44);
+        assert_eq!(knobs.pace_scale_pct(), 125);
+        assert_eq!(knobs.shaping_budget_kib(), 128);
+        assert_eq!(knobs.decoy_ttl_margin(), 1);
+        assert_eq!(knobs.sni_cut_offset(), 5);
+        assert_eq!(knobs.frame_profile(), 0);
+        assert_eq!(knobs.jitter_pct(), 22);
+        assert_eq!(knobs.scale_delay_us(1000), 1250);
+        let cfg_rt: MicroKnobsConfig = knobs.into();
+        assert_eq!(MicroKnobs::from(cfg_rt), knobs);
+        assert_ne!(knobs.digest_u32(), 0);
+
+        // Verify all 18 profiles (12 base + 6 canonical hybrids) roundtrip & obey cross-phase invariants
+        let sample_payload = vec![0x42u8; 1360];
+        for idx in 0..NUM_PROFILES {
+            let hp = HybridProfile::from_profile_index(idx);
+            assert_eq!(HybridProfile::from_name(hp.as_str()), Some(hp));
+            let win = choose_synack_window_with_knobs(&cfg, 0, hp, knobs, &rng);
+            assert!((3..=96).contains(&win));
+
+            let bplan = plan_outbound_burst_shaping_hybrid(&sample_payload, &cfg, hp, knobs, &rng)
+                .expect("hybrid burst plan");
+            let mut cov = vec![false; sample_payload.len()];
+            cov[..bplan.seg1_len].fill(true);
+            for s in &bplan.raw_slices[..bplan.raw_slice_count] {
+                for slot in &mut cov[s.start..s.end] {
+                    *slot = true;
+                }
+            }
+            assert!(cov.iter().all(|&b| b));
+        }
+
+        // `hybrid_pep_morph` (idx 12) must emit 100% strictly ascending in-order prime-morphed slices
+        let pep_hp = HybridProfile::from_profile_index(12);
+        assert!(pep_hp.is_hybrid());
+        assert!(!pep_hp.uses_ttl_decoy());
+        let pep_plan =
+            plan_outbound_burst_shaping_hybrid(&sample_payload, &cfg, pep_hp, knobs, &rng).unwrap();
+        assert!(!pep_plan.inject_before_accept);
+        assert!(pep_plan.pace_slices);
+        let mut cursor = pep_plan.seg1_len;
+        for s in &pep_plan.raw_slices[..pep_plan.raw_slice_count] {
+            assert_eq!(s.start, cursor, "InorderJitterMorph must have 0 SACK holes");
+            cursor = s.end;
+        }
+        assert_eq!(cursor, sample_payload.len());
+
+        // Cross-phase invariants: No-TSopt must strip FullTtlPaws; PEP mode forces strict in-order; Phase repair isolates phases
+        let cpe_shield = HybridProfile::from_profile_index(14);
+        assert!(cpe_shield.uses_paws_teardown());
+        let no_tsopt = cpe_shield.enforce_invariants(false, false, false);
+        assert!(!no_tsopt.uses_paws_teardown());
+        let no_tsopt_ix = cpe_shield.enforce_invariants(false, false, true);
+        assert_eq!(no_tsopt_ix.decoy_mode(), DecoyMode::Disabled);
+        let forced_pep = cpe_shield.enforce_invariants(false, true, false);
+        assert_eq!(
+            forced_pep.server_hello_strategy(),
+            ConcreteStrategy::InorderRecordStep
+        );
+        assert_eq!(forced_pep.post_hs_mode(), PostHsMode::InorderJitterMorph);
+
+        // Phase-Targeted Causal Repair: repairing Phase 3 (H14 decoy overreach) keeps Inbound & ServerHello intact!
+        let base_guil = HybridProfile::uniform(ConcreteStrategy::RecordGuillotine);
+        let repaired_p3 = base_guil.repair_phase(3, true, false, true);
+        assert_eq!(
+            repaired_p3.server_hello_strategy(),
+            ConcreteStrategy::RecordGuillotine
+        );
+        assert_eq!(repaired_p3.decoy_mode(), DecoyMode::Disabled);
+        let repaired_p4 = HybridProfile::uniform(ConcreteStrategy::SingleHole)
+            .repair_phase(4, true, false, false);
+        assert_eq!(repaired_p4.inbound_strategy(), ConcreteStrategy::SingleHole);
+        assert_eq!(
+            repaired_p4.post_hs_mode(),
+            PostHsMode::FollowStrategy(ConcreteStrategy::JitterFrameMorph)
         );
     }
 }

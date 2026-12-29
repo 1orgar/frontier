@@ -130,12 +130,16 @@ services:
     ports:
       # Bound to localhost by default (access via SSH tunnel, WireGuard/Tailscale interface, or OIDC-protected reverse proxy)
       - "127.0.0.1:9900:9900"
+    volumes:
+      - ./frontier-data/geoip:/var/lib/frontier/geoip:ro
     environment:
       FRONTIER_WEB_LISTEN: "0.0.0.0:9900"
       FRONTIER_API_URL: "http://172.28.0.10:9104"
       FRONTIER_API_TOKEN: "${FRONTIER_API_TOKEN}"
       FRONTIER_ANALYTICS_URL: "${FRONTIER_ANALYTICS_URL:-http://172.28.0.13:9910}"
       FRONTIER_ANALYTICS_TOKEN: "${FRONTIER_API_TOKEN}"
+      GEOIP_ASN_MMDB_PATH: "/var/lib/frontier/geoip/asn.mmdb"
+      GEOIP_COUNTRY_MMDB_PATH: "/var/lib/frontier/geoip/country.mmdb"
       FRONTIER_WEB_USER: "${FRONTIER_WEB_USER:-admin}"
       FRONTIER_WEB_PASSWORD: "${FRONTIER_WEB_PASSWORD:-frontier-admin}"
       FRONTIER_WEB_LOCAL_AUTH: "${FRONTIER_WEB_LOCAL_AUTH:-true}"
@@ -145,6 +149,7 @@ services:
       FRONTIER_WEB_OIDC_CLIENT_ID: "${FRONTIER_WEB_OIDC_CLIENT_ID:-}"
       FRONTIER_WEB_OIDC_CLIENT_SECRET: "${FRONTIER_WEB_OIDC_CLIENT_SECRET:-}"
       FRONTIER_WEB_OIDC_REDIRECT_URI: "${FRONTIER_WEB_OIDC_REDIRECT_URI:-}"
+      FRONTIER_WEB_TRUSTED_PROXIES: "${FRONTIER_WEB_TRUSTED_PROXIES:-}"
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9900/healthz"]
       interval: 15s

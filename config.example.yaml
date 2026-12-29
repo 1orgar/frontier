@@ -225,7 +225,15 @@ alerts:
 
 proxy_protocol:
   # Transparent parsing of inbound HAProxy PROXY protocol v1 and v2 headers
+  # (accepted ONLY from trusted_cidrs below — public WAN sources cannot spoof PROXY headers)
   parse_inbound: true
+  trusted_cidrs:
+    - "127.0.0.0/8"
+    - "10.0.0.0/8"
+    - "172.16.0.0/12"
+    - "192.168.0.0/16"
+    - "::1/128"
+    - "fc00::/7"
   relay:
     enabled: false
     listen: "0.0.0.0:8444"

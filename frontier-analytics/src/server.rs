@@ -14,7 +14,7 @@ use crate::models::{
     PlaybookConfig, QueryRequest, StrategyPlaybook, format_events_csv, format_events_jsonl,
 };
 
-const MAX_BODY_BYTES: usize = 262_144;
+const MAX_BODY_BYTES: usize = 524_288;
 
 struct ParsedReq {
     method: String,
@@ -22,6 +22,7 @@ struct ParsedReq {
     query: String,
     headers: HashMap<String, String>,
     body: Vec<u8>,
+    too_large: bool,
 }
 
 #[derive(Deserialize)]
@@ -83,6 +84,10 @@ async fn handle_conn(
         return write_resp(&mut stream, 204, "text/plain", b"").await;
     }
 
+    if req.too_large {
+        return write_err(&mut stream, 413, "payload too large (max 512 KiB)").await;
+    }
+
     if req.path != "/healthz"
         && let Some(ref exp) = expected_token
         && !is_authorized(&req.headers, exp)
@@ -111,6 +116,8 @@ async fn handle_conn(
                     "GET /api/v1/playbook/config",
                     "PUT /api/v1/playbook/config",
                     "POST /api/v1/playbook/push",
+                    "GET /api/v1/ml/status",
+                    "POST /api/v1/ml/train-push",
                 ]
             });
             write_json(&mut stream, 200, &body).await
@@ -234,6 +241,16 @@ async fn handle_conn(
                 Err(e) => write_err(&mut stream, 502, &e).await,
             }
         }
+        ("GET", "/api/v1/ml/status") => match engine.ml_status_snapshot().await {
+            Ok(rep) => write_json(&mut stream, 200, &rep).await,
+            Err(e) => write_err(&mut stream, 502, &e).await,
+        },
+        ("POST" | "PUT", "/api/v1/ml/train-push") => {
+            match engine.train_and_push_neural_model().await {
+                Ok(rep) => write_json(&mut stream, 200, &rep).await,
+                Err(e) => write_err(&mut stream, 502, &e).await,
+            }
+        }
         _ => write_err(&mut stream, 404, "not found").await,
     }
 }
@@ -317,8 +334,17 @@ async fn read_http_req(stream: &mut TcpStream) -> std::io::Result<Option<ParsedR
     let clen = headers
         .get("content-length")
         .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(0)
-        .min(MAX_BODY_BYTES);
+        .unwrap_or(0);
+    if clen > MAX_BODY_BYTES {
+        return Ok(Some(ParsedReq {
+            method,
+            path,
+            query,
+            headers,
+            body: Vec::new(),
+            too_large: true,
+        }));
+    }
 
     let already = buf.len().saturating_sub(hdr_end + 4);
     let mut body = Vec::with_capacity(clen);
@@ -341,6 +367,7 @@ async fn read_http_req(stream: &mut TcpStream) -> std::io::Result<Option<ParsedR
         query,
         headers,
         body,
+        too_large: false,
     }))
 }
 
@@ -369,7 +396,9 @@ async fn write_resp(
         204 => "No Content",
         400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
+        413 => "Payload Too Large",
         502 => "Bad Gateway",
         503 => "Service Unavailable",
         _ => "OK",

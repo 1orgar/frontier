@@ -4,6 +4,7 @@ use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -127,6 +128,7 @@ pub struct UpstreamCollector {
     geoip: Arc<GeoIpResolver>,
     persist_path: Mutex<Option<PathBuf>>,
     polls_since_flush: AtomicU64,
+    sse_subs: Mutex<Vec<SyncSender<Arc<Vec<u8>>>>>,
     state: Mutex<CollectorState>,
 }
 
@@ -149,8 +151,37 @@ impl UpstreamCollector {
             geoip,
             persist_path: Mutex::new(None),
             polls_since_flush: AtomicU64::new(0),
+            sse_subs: Mutex::new(Vec::new()),
             state: Mutex::new(CollectorState::default()),
         })
+    }
+
+    /// Registers a bounded Server-Sent Events (`SSE`) subscriber channel receiving serialized dashboard frames.
+    pub fn subscribe_sse(&self) -> Receiver<Arc<Vec<u8>>> {
+        let (tx, rx) = mpsc::sync_channel::<Arc<Vec<u8>>>(4);
+        self.sse_subs.lock().unwrap().push(tx);
+        rx
+    }
+
+    /// Broadcasts an `event: dashboard\ndata: <json>\n\n` SSE frame to all connected browser streams (`0` work if empty).
+    pub fn broadcast_sse_snapshot(&self) {
+        if self.sse_subs.lock().unwrap().is_empty() {
+            return;
+        }
+        let payload = self.snapshot(90);
+        let Ok(json) = serde_json::to_vec(&payload) else {
+            return;
+        };
+        let mut frame = Vec::with_capacity(json.len() + 28);
+        frame.extend_from_slice(b"event: dashboard\ndata: ");
+        frame.extend_from_slice(&json);
+        frame.extend_from_slice(b"\n\n");
+        let shared = Arc::new(frame);
+        let mut subs = self.sse_subs.lock().unwrap();
+        subs.retain(|tx| match tx.try_send(Arc::clone(&shared)) {
+            Ok(()) | Err(TrySendError::Full(_)) => true,
+            Err(TrySendError::Disconnected(_)) => false,
+        });
     }
 
     /// Configures optional `frontier-analytics` integration (`FRONTIER_ANALYTICS_URL`).
@@ -397,10 +428,13 @@ impl UpstreamCollector {
                 {
                     self.flush_timeseries();
                 }
+                self.broadcast_sse_snapshot();
             }
             (Err(e), _, _, _) | (_, Err(e), _, _) | (_, _, Err(e), _) | (_, _, _, Err(e)) => {
                 guard.reachable = false;
                 guard.last_error = Some(e);
+                drop(guard);
+                self.broadcast_sse_snapshot();
             }
         }
     }
@@ -430,38 +464,73 @@ impl UpstreamCollector {
     }
 
     pub fn snapshot(&self, max_points: usize) -> DashboardPayload {
-        let guard = self.state.lock().unwrap();
-        let take = max_points.clamp(10, MAX_TIMESERIES_POINTS);
-        let latest_ts = guard.timeseries.back().map(|p| p.ts_ms).unwrap_or(0);
-        let window_ms = (take as u64).saturating_mul(2_000).saturating_add(4_000);
-        let min_ts = latest_ts.saturating_sub(window_ms);
-        let skip = guard.timeseries.len().saturating_sub(take);
-        let ts: Vec<TimeSeriesPoint> = guard
-            .timeseries
-            .iter()
-            .skip(skip)
-            .filter(|p| p.ts_ms >= min_ts)
-            .cloned()
-            .collect();
-        let mut audits: Vec<AuditLogEntry> = guard.audit_logs.iter().cloned().collect();
-        audits.reverse();
-        let targets = harvest_ip_targets(&guard);
+        let (
+            reachable,
+            last_error,
+            health,
+            stats,
+            heuristics,
+            config,
+            bans,
+            xray,
+            forensics,
+            upstream_logs,
+            analytics,
+            audits,
+            ts,
+            targets,
+        ) = {
+            let guard = self.state.lock().unwrap();
+            let take = max_points.clamp(10, MAX_TIMESERIES_POINTS);
+            let latest_ts = guard.timeseries.back().map(|p| p.ts_ms).unwrap_or(0);
+            let window_ms = (take as u64).saturating_mul(2_000).saturating_add(4_000);
+            let min_ts = latest_ts.saturating_sub(window_ms);
+            let skip = guard.timeseries.len().saturating_sub(take);
+            let ts: Vec<TimeSeriesPoint> = guard
+                .timeseries
+                .iter()
+                .skip(skip)
+                .filter(|p| p.ts_ms >= min_ts)
+                .cloned()
+                .collect();
+            let mut audits: Vec<AuditLogEntry> = guard.audit_logs.iter().cloned().collect();
+            audits.reverse();
+            let targets = harvest_ip_targets(&guard);
+            (
+                guard.reachable,
+                guard.last_error.clone(),
+                guard.health.clone(),
+                guard.stats.clone(),
+                guard.heuristics.clone(),
+                guard.config.clone(),
+                guard.bans.clone(),
+                guard.xray.clone(),
+                guard.forensics.clone(),
+                guard.upstream_logs.clone(),
+                guard.analytics.clone(),
+                audits,
+                ts,
+                targets,
+            )
+        };
+        // Resolve GeoIP strictly outside `self.state.lock()` so concurrent snapshots & pollers never contend!
+        self.geoip.maybe_reload_mmdb();
         let geoip = self
             .geoip
             .resolve_cached_and_enqueue(targets.iter().map(String::as_str));
 
         DashboardPayload {
-            reachable: guard.reachable,
-            last_error: guard.last_error.clone(),
-            health: guard.health.clone(),
-            stats: guard.stats.clone(),
-            heuristics: guard.heuristics.clone(),
-            config: guard.config.clone(),
-            bans: guard.bans.clone(),
-            xray: guard.xray.clone(),
-            forensics: guard.forensics.clone(),
-            upstream_logs: guard.upstream_logs.clone(),
-            analytics: guard.analytics.clone(),
+            reachable,
+            last_error,
+            health,
+            stats,
+            heuristics,
+            config,
+            bans,
+            xray,
+            forensics,
+            upstream_logs,
+            analytics,
             geoip,
             audit_logs: audits,
             timeseries: ts,
@@ -540,12 +609,27 @@ impl UpstreamCollector {
         let config = self
             .analytics_json("GET", "/api/v1/playbook/config", None)
             .unwrap_or(Value::Null);
+        let ml = self
+            .analytics_json("GET", "/api/v1/ml/status", None)
+            .unwrap_or(Value::Null);
         Ok(serde_json::json!({
             "active": active,
             "decisions": decisions,
             "recommendations": recommendations,
             "config": config,
+            "ml": ml,
         }))
+    }
+
+    pub fn analytics_ml_status(&self) -> Result<Value, (u16, String)> {
+        self.analytics_json("GET", "/api/v1/ml/status", None)
+    }
+
+    pub fn analytics_ml_train_push(&self) -> Result<Value, (u16, String)> {
+        let res = self.analytics_json("POST", "/api/v1/ml/train-push", Some(b"{}"))?;
+        self.refresh_analytics_health();
+        self.poll_once();
+        Ok(res)
     }
 
     /// Applies either a provided `StrategyPlaybook` JSON or freshly computed recommendations from

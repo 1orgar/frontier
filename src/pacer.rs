@@ -9,35 +9,37 @@ const PACER_RING_CAP: usize = 256;
 const MAX_PACED_PKT_LEN: usize = 1536;
 
 #[derive(Clone, Copy)]
-struct PacedSlot {
+struct PacedMeta {
     active: bool,
+    len: u16,
     due_ns: u64,
     dst_ip: IpAddr,
-    len: u16,
-    buf: [u8; MAX_PACED_PKT_LEN],
 }
 
-impl Default for PacedSlot {
+impl Default for PacedMeta {
     fn default() -> Self {
         Self {
             active: false,
+            len: 0,
             due_ns: 0,
             dst_ip: IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
-            len: 0,
-            buf: [0u8; MAX_PACED_PKT_LEN],
         }
     }
 }
 
+/// Split metadata (`~6 KiB` L1d-resident) vs payload slab (`393 KiB`) so linear timing-wheel scans
+/// never pull inactive packet buffers through L1/L2 CPU caches.
 struct PacerQueue {
-    slots: Box<[PacedSlot; PACER_RING_CAP]>,
+    metas: [PacedMeta; PACER_RING_CAP],
+    payloads: Box<[[u8; MAX_PACED_PKT_LEN]; PACER_RING_CAP]>,
     pending: usize,
 }
 
 impl Default for PacerQueue {
     fn default() -> Self {
         Self {
-            slots: Box::new([PacedSlot::default(); PACER_RING_CAP]),
+            metas: [PacedMeta::default(); PACER_RING_CAP],
+            payloads: Box::new([[0u8; MAX_PACED_PKT_LEN]; PACER_RING_CAP]),
             pending: 0,
         }
     }
@@ -92,13 +94,13 @@ impl MicroPacer {
         if q.pending >= PACER_RING_CAP {
             return false;
         }
-        for slot in q.slots.iter_mut() {
-            if !slot.active {
-                slot.active = true;
-                slot.due_ns = due;
-                slot.dst_ip = dst_ip;
-                slot.len = raw_pkt.len() as u16;
-                slot.buf[..raw_pkt.len()].copy_from_slice(raw_pkt);
+        for (idx, meta) in q.metas.iter_mut().enumerate() {
+            if !meta.active {
+                meta.active = true;
+                meta.due_ns = due;
+                meta.dst_ip = dst_ip;
+                meta.len = raw_pkt.len() as u16;
+                q.payloads[idx][..raw_pkt.len()].copy_from_slice(raw_pkt);
                 q.pending += 1;
                 self.paced_packets_total.fetch_add(1, Ordering::Relaxed);
                 return true;
@@ -157,21 +159,22 @@ impl MicroPacer {
                             } else {
                                 let mut found: Option<(IpAddr, usize)> = None;
                                 let mut earliest_due = u64::MAX;
-                                for slot in q.slots.iter_mut() {
-                                    if !slot.active {
+                                for idx in 0..PACER_RING_CAP {
+                                    let meta = q.metas[idx];
+                                    if !meta.active {
                                         continue;
                                     }
-                                    if slot.due_ns <= now {
-                                        let l = slot.len as usize;
-                                        local_pkt[..l].copy_from_slice(&slot.buf[..l]);
-                                        let dst = slot.dst_ip;
-                                        slot.active = false;
+                                    if meta.due_ns <= now {
+                                        let l = meta.len as usize;
+                                        local_pkt[..l].copy_from_slice(&q.payloads[idx][..l]);
+                                        let dst = meta.dst_ip;
+                                        q.metas[idx].active = false;
                                         q.pending = q.pending.saturating_sub(1);
                                         found = Some((dst, l));
                                         break;
                                     }
-                                    if slot.due_ns < earliest_due {
-                                        earliest_due = slot.due_ns;
+                                    if meta.due_ns < earliest_due {
+                                        earliest_due = meta.due_ns;
                                     }
                                 }
                                 if found.is_none() && earliest_due < u64::MAX {
@@ -197,12 +200,13 @@ impl MicroPacer {
                     let rem = {
                         let mut q = pacer.queue.lock().unwrap();
                         let mut found = None;
-                        for slot in q.slots.iter_mut() {
-                            if slot.active {
-                                let l = slot.len as usize;
-                                local_pkt[..l].copy_from_slice(&slot.buf[..l]);
-                                let dst = slot.dst_ip;
-                                slot.active = false;
+                        for idx in 0..PACER_RING_CAP {
+                            let meta = q.metas[idx];
+                            if meta.active {
+                                let l = meta.len as usize;
+                                local_pkt[..l].copy_from_slice(&q.payloads[idx][..l]);
+                                let dst = meta.dst_ip;
+                                q.metas[idx].active = false;
                                 q.pending = q.pending.saturating_sub(1);
                                 found = Some((dst, l));
                                 break;

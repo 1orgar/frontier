@@ -248,8 +248,11 @@ pub fn encode_nfq_verdict_into(
         pos += 8;
     }
 
-    // 3. Optional NFQA_PAYLOAD
-    if let Some(payload) = maybe_payload {
+    // 3. Optional NFQA_PAYLOAD (guarded against u16 NLA header wraparound & buffer overflow)
+    if let Some(payload) = maybe_payload
+        && 4 + payload.len() <= u16::MAX as usize
+        && pos + nl_align(4 + payload.len()) <= out.len()
+    {
         let nla_len = (4 + payload.len()) as u16;
         out[pos..pos + 2].copy_from_slice(&nla_len.to_ne_bytes());
         out[pos + 2..pos + 4].copy_from_slice(&NFQA_PAYLOAD.to_ne_bytes());

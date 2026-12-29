@@ -5,9 +5,9 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{SyncSender, sync_channel};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
@@ -24,12 +24,46 @@ const SUSPECT_SHARDS: usize = 16;
 const SUSPECT_SLOTS_PER_SHARD: usize = 32; // 512 scanner radar slots
 const MAX_SNI_STATS: usize = 128;
 
+struct FastClockAnchor {
+    boot: Instant,
+    base_unix_ms: AtomicU64,
+    ticks: AtomicU64,
+}
+
+static FAST_CLOCK: OnceLock<FastClockAnchor> = OnceLock::new();
+
 #[inline]
-pub fn now_unix_ms() -> u64 {
+fn raw_system_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+/// Zero-syscall monotonic-anchored Unix millisecond clock (`99.998%` vDSO monotonic reads,
+/// re-anchoring against NTP wall-clock once every `65,536` calls so wall-clock drift stays `< 1 ms`).
+#[inline]
+pub fn now_unix_ms() -> u64 {
+    let anchor = FAST_CLOCK.get_or_init(|| FastClockAnchor {
+        boot: Instant::now(),
+        base_unix_ms: AtomicU64::new(raw_system_unix_ms()),
+        ticks: AtomicU64::new(0),
+    });
+    let elapsed_ms = anchor.boot.elapsed().as_millis() as u64;
+    let tick = anchor.ticks.fetch_add(1, Ordering::Relaxed);
+    if (tick & 0xFFFF) == 0xFFFF {
+        let sys_now = raw_system_unix_ms();
+        if sys_now >= elapsed_ms {
+            anchor
+                .base_unix_ms
+                .store(sys_now - elapsed_ms, Ordering::Relaxed);
+            return sys_now;
+        }
+    }
+    anchor
+        .base_unix_ms
+        .load(Ordering::Relaxed)
+        .saturating_add(elapsed_ms)
 }
 
 #[inline]
@@ -509,6 +543,7 @@ struct CgnatProfileSlot {
     active: bool,
     ip: IpAddr,
     verified_handshakes: u16,
+    two_way_handshakes: u16,
     os_mask: u8,
     ttl_mask: u16,
     ja4_mask: u32,
@@ -522,6 +557,7 @@ impl Default for CgnatProfileSlot {
             active: false,
             ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             verified_handshakes: 0,
+            two_way_handshakes: 0,
             os_mask: 0,
             ttl_mask: 0,
             ja4_mask: 0,
@@ -534,6 +570,9 @@ impl Default for CgnatProfileSlot {
 impl CgnatProfileSlot {
     /// True ONLY when wire-level device diversity (or confirmed mobile carrier ASN) proves
     /// a real multi-subscriber Carrier-Grade NAT (CGNAT) and NEVER for datacenter/VPS/hosting IPs!
+    /// For one-way `FastPath` ClientHello observations (`two_way_handshakes < 2`), requires genuine
+    /// multi-OS TCP SYN stack diversity (`os_mask >= 2`) so a single host varying socket `IP_TTL`
+    /// and TLS cipher lists cannot self-grant CGNAT immunity.
     #[inline]
     fn is_confirmed_cgnat(&self, now_ms: u64) -> bool {
         if !self.active || self.expires_unix_ms <= now_ms {
@@ -548,6 +587,9 @@ impl CgnatProfileSlot {
         }
         if self.geo_hint == CgnatGeoHint::MobileCarrier {
             return true;
+        }
+        if self.two_way_handshakes == 0 {
+            return self.os_mask.count_ones() >= 2;
         }
         self.os_mask.count_ones() >= 2
             || self.ttl_mask.count_ones() >= 2
@@ -1072,8 +1114,8 @@ impl BanManager {
         None
     }
 
-    /// Records a verified completed target TLS/QUIC handshake (`0` heap allocations) and updates
-    /// multi-subscriber device diversity (`OS`, `TTL`, `JA4`) to detect real CGNAT gateways
+    /// Records a verified completed bidirectional target TLS/QUIC handshake (`0` heap allocations)
+    /// and updates multi-subscriber device diversity (`OS`, `TTL`, `JA4`) to detect real CGNAT gateways
     /// without false-flagging single VPS / datacenter hosts.
     #[inline]
     pub fn record_verified_handshake(
@@ -1082,6 +1124,42 @@ impl BanManager {
         client_os: TcpOsClass,
         client_ttl: u8,
         ja4_bucket: u8,
+        ttl_ms: u64,
+        now_ms: u64,
+    ) {
+        self.record_handshake_observation(
+            raw_ip, client_os, client_ttl, ja4_bucket, true, ttl_ms, now_ms,
+        );
+    }
+
+    /// Records a one-way `FastPath` (`bypass_sni_domains`) recognized `ClientHello` (`0` heap allocations).
+    /// Because `FastPath` hands off the flow to kernel `ct_bypass` before observing `ServerHello`,
+    /// single-host `IP_TTL` / `JA4` rotation alone cannot unlock CGNAT immunity without genuine multi-OS
+    /// TCP SYN stack diversity (`os_mask >= 2`) or confirmed `MobileCarrier` BGP intelligence.
+    #[inline]
+    pub fn record_fastpath_client_hello(
+        &self,
+        raw_ip: IpAddr,
+        client_os: TcpOsClass,
+        client_ttl: u8,
+        ja4_bucket: u8,
+        ttl_ms: u64,
+        now_ms: u64,
+    ) {
+        self.record_handshake_observation(
+            raw_ip, client_os, client_ttl, ja4_bucket, false, ttl_ms, now_ms,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn record_handshake_observation(
+        &self,
+        raw_ip: IpAddr,
+        client_os: TcpOsClass,
+        client_ttl: u8,
+        ja4_bucket: u8,
+        two_way: bool,
         ttl_ms: u64,
         now_ms: u64,
     ) {
@@ -1123,6 +1201,9 @@ impl BanManager {
             if slot.active {
                 if slot.ip == ip {
                     slot.verified_handshakes = slot.verified_handshakes.saturating_add(1);
+                    if two_way {
+                        slot.two_way_handshakes = slot.two_way_handshakes.saturating_add(1);
+                    }
                     slot.os_mask |= os_bit;
                     slot.ttl_mask |= ttl_bit;
                     slot.ja4_mask |= ja4_bit;
@@ -1142,6 +1223,7 @@ impl BanManager {
             active: true,
             ip,
             verified_handshakes: 1,
+            two_way_handshakes: u16::from(two_way),
             os_mask: os_bit,
             ttl_mask: ttl_bit,
             ja4_mask: ja4_bit,
@@ -1207,6 +1289,7 @@ impl BanManager {
                     active: true,
                     ip,
                     verified_handshakes: 0,
+                    two_way_handshakes: 0,
                     os_mask: 0,
                     ttl_mask: 0,
                     ja4_mask: 0,

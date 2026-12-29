@@ -7,7 +7,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 
 use crate::heuristics::DpiAnomalyKind;
-use crate::polymorph::{ConcreteStrategy, NUM_STRATEGIES};
+use crate::polymorph::{ALL_PROFILE_NAMES, ConcreteStrategy, HybridProfile, NUM_PROFILES};
 
 const LOG_RING_CAP: usize = 256;
 
@@ -30,6 +30,8 @@ pub enum TrafficLogKind {
     AckAheadInjectionDetected,
     CorrelatedProbeCloaked,
     IncompleteChDripDetected,
+    TransitTlsAlertDetected,
+    UndersizedQuicInitialDropped,
     IpBanned,
     IpUnbanned,
     ConfigUpdated,
@@ -120,15 +122,19 @@ pub struct MetricsRegistry {
     pub decoys_injected: AtomicU64,
     pub micro_paced_slices: AtomicU64,
     pub quic_protected_flows: AtomicU64,
+    pub quic_passthrough_flows: AtomicU64,
+    pub quic_standard_decoy_flows: AtomicU64,
+    pub quic_multi_decoy_flows: AtomicU64,
+    pub quic_fast_fallback_flows: AtomicU64,
     pub ech_handshakes: AtomicU64,
 
     // Raw socket injections
     pub raw_inject_ok: AtomicU64,
     pub raw_inject_err: AtomicU64,
 
-    // Strategy selections across all 8 ConcreteStrategy arms
-    pub strategy_selected: [AtomicU64; NUM_STRATEGIES],
-    pub strategy_completed: [AtomicU64; NUM_STRATEGIES],
+    // Profile selections across all 18 profiles (12 base strategies + 6 canonical 4-phase hybrids)
+    pub strategy_selected: [AtomicU64; NUM_PROFILES],
+    pub strategy_completed: [AtomicU64; NUM_PROFILES],
 
     // PROXY protocol headers parsed / emitted
     pub proxy_proto_v1: AtomicU64,
@@ -155,6 +161,12 @@ pub struct MetricsRegistry {
     pub anomaly_ack_ahead_injection: AtomicU64,
     pub anomaly_correlated_probe: AtomicU64,
     pub anomaly_incomplete_ch_drip: AtomicU64,
+    pub anomaly_synthetic_syn_options: AtomicU64,
+    pub anomaly_syn_window: AtomicU64,
+    pub anomaly_transit_tls_alert: AtomicU64,
+    pub anomaly_split_scan_metronome: AtomicU64,
+    pub anomaly_impossible_os_stack: AtomicU64,
+    pub anomaly_undersized_quic_initial: AtomicU64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -170,7 +182,7 @@ pub struct StatsSnapshot {
     pub packets: PacketCountersSnapshot,
     pub sni_routing: SniRoutingSnapshot,
     pub raw_injections: RawInjectSnapshot,
-    pub strategies: [StrategyCounterSnapshot; NUM_STRATEGIES],
+    pub strategies: [StrategyCounterSnapshot; NUM_PROFILES],
     pub proxy_protocol: ProxyProtoSnapshot,
     pub anomalies: AnomalyCountersSnapshot,
 }
@@ -200,6 +212,10 @@ pub struct SniRoutingSnapshot {
     pub decoys_injected: u64,
     pub micro_paced_slices: u64,
     pub quic_protected_flows: u64,
+    pub quic_passthrough_flows: u64,
+    pub quic_standard_decoy_flows: u64,
+    pub quic_multi_decoy_flows: u64,
+    pub quic_fast_fallback_flows: u64,
     pub ech_handshakes: u64,
 }
 
@@ -244,6 +260,12 @@ pub struct AnomalyCountersSnapshot {
     pub ack_ahead_of_snd_nxt: u64,
     pub correlated_followup_probe: u64,
     pub incomplete_ch_drip: u64,
+    pub synthetic_syn_options: u64,
+    pub syn_window_anomaly: u64,
+    pub transit_tls_alert_tamper: u64,
+    pub split_scan_and_metronome: u64,
+    pub impossible_os_stack: u64,
+    pub undersized_quic_initial: u64,
 }
 
 impl MetricsRegistry {
@@ -269,6 +291,16 @@ impl MetricsRegistry {
     #[inline]
     pub fn inc_strategy_completed(&self, s: ConcreteStrategy) {
         self.strategy_completed[s as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn inc_profile_selected(&self, h: HybridProfile) {
+        self.strategy_selected[h.metrics_profile_index()].fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn inc_profile_completed(&self, h: HybridProfile) {
+        self.strategy_completed[h.metrics_profile_index()].fetch_add(1, Ordering::Relaxed);
     }
 
     #[inline]
@@ -335,6 +367,29 @@ impl MetricsRegistry {
                 self.anomaly_incomplete_ch_drip
                     .fetch_add(1, Ordering::Relaxed);
             }
+            DpiAnomalyKind::SyntheticSynOptions => {
+                self.anomaly_synthetic_syn_options
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            DpiAnomalyKind::SynWindowAnomaly => {
+                self.anomaly_syn_window.fetch_add(1, Ordering::Relaxed);
+            }
+            DpiAnomalyKind::TransitTlsAlertTamper => {
+                self.anomaly_transit_tls_alert
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            DpiAnomalyKind::SplitScanAndMetronome => {
+                self.anomaly_split_scan_metronome
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            DpiAnomalyKind::ImpossibleOsStack => {
+                self.anomaly_impossible_os_stack
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            DpiAnomalyKind::UndersizedQuicInitial => {
+                self.anomaly_undersized_quic_initial
+                    .fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 
@@ -359,6 +414,10 @@ impl MetricsRegistry {
             &self.decoys_injected,
             &self.micro_paced_slices,
             &self.quic_protected_flows,
+            &self.quic_passthrough_flows,
+            &self.quic_standard_decoy_flows,
+            &self.quic_multi_decoy_flows,
+            &self.quic_fast_fallback_flows,
             &self.ech_handshakes,
             &self.raw_inject_ok,
             &self.raw_inject_err,
@@ -384,6 +443,12 @@ impl MetricsRegistry {
             &self.anomaly_ack_ahead_injection,
             &self.anomaly_correlated_probe,
             &self.anomaly_incomplete_ch_drip,
+            &self.anomaly_synthetic_syn_options,
+            &self.anomaly_syn_window,
+            &self.anomaly_transit_tls_alert,
+            &self.anomaly_split_scan_metronome,
+            &self.anomaly_impossible_os_stack,
+            &self.anomaly_undersized_quic_initial,
         ] {
             a.store(0, Ordering::Relaxed);
         }
@@ -407,6 +472,47 @@ impl MetricsRegistry {
         client_ip: I,
         sni: Option<&str>,
         strategy: Option<ConcreteStrategy>,
+        aux1: u16,
+        aux2: u16,
+    ) {
+        self.record_log_idx(
+            kind,
+            client_ip,
+            sni,
+            strategy.map(|s| s as u8).unwrap_or(255),
+            aux1,
+            aux2,
+        );
+    }
+
+    /// Appends a structured telemetry entry tagged with a full 18-profile `HybridProfile` index (`0` heap allocations).
+    pub fn record_log_profile<I: Into<IpAddr>>(
+        &self,
+        kind: TrafficLogKind,
+        client_ip: I,
+        sni: Option<&str>,
+        profile: Option<HybridProfile>,
+        aux1: u16,
+        aux2: u16,
+    ) {
+        self.record_log_idx(
+            kind,
+            client_ip,
+            sni,
+            profile
+                .map(|h| h.metrics_profile_index() as u8)
+                .unwrap_or(255),
+            aux1,
+            aux2,
+        );
+    }
+
+    fn record_log_idx<I: Into<IpAddr>>(
+        &self,
+        kind: TrafficLogKind,
+        client_ip: I,
+        sni: Option<&str>,
+        strategy_idx: u8,
         aux1: u16,
         aux2: u16,
     ) {
@@ -439,7 +545,7 @@ impl MetricsRegistry {
             client_ip: norm_ip,
             sni_bytes,
             sni_len,
-            strategy_idx: strategy.map(|s| s as u8).unwrap_or(255),
+            strategy_idx,
             aux1,
             aux2,
         };
@@ -496,8 +602,8 @@ impl MetricsRegistry {
                 let sni = (s.sni_len > 0).then(|| {
                     String::from_utf8_lossy(&s.sni_bytes[..s.sni_len as usize]).into_owned()
                 });
-                let strategy = (s.strategy_idx < NUM_STRATEGIES as u8)
-                    .then(|| ConcreteStrategy::from_index(s.strategy_idx as usize).as_str());
+                let strategy = (s.strategy_idx < NUM_PROFILES as u8)
+                    .then(|| ALL_PROFILE_NAMES[s.strategy_idx as usize]);
 
                 let (level, category, message) = match s.kind {
                     TrafficLogKind::DesyncApplied => (
@@ -641,6 +747,22 @@ impl MetricsRegistry {
                             s.aux1, s.aux2
                         ),
                     ),
+                    TrafficLogKind::TransitTlsAlertDetected => (
+                        "WARN",
+                        "ANOMALY",
+                        format!(
+                            "H21: Inbound fatal TLS Alert tamper (desc={}, pkts={}) -> Phase II escalation",
+                            s.aux1, s.aux2
+                        ),
+                    ),
+                    TrafficLogKind::UndersizedQuicInitialDropped => (
+                        "WARN",
+                        "SCANNER",
+                        format!(
+                            "H24: Undersized/malformed QUIC Client Initial ({}B < 1200B RFC 9000)",
+                            s.aux1
+                        ),
+                    ),
                     TrafficLogKind::IpBanned => (
                         "WARN",
                         "BAN",
@@ -730,7 +852,7 @@ impl MetricsRegistry {
         ban_drops_kernel: u64,
     ) -> StatsSnapshot {
         let strategies = std::array::from_fn(|i| StrategyCounterSnapshot {
-            strategy: ConcreteStrategy::from_index(i).as_str(),
+            strategy: ALL_PROFILE_NAMES[i],
             selected: self.strategy_selected[i].load(Ordering::Relaxed),
             completed: self.strategy_completed[i].load(Ordering::Relaxed),
         });
@@ -770,6 +892,10 @@ impl MetricsRegistry {
                 decoys_injected: self.decoys_injected.load(Ordering::Relaxed),
                 micro_paced_slices: self.micro_paced_slices.load(Ordering::Relaxed),
                 quic_protected_flows: self.quic_protected_flows.load(Ordering::Relaxed),
+                quic_passthrough_flows: self.quic_passthrough_flows.load(Ordering::Relaxed),
+                quic_standard_decoy_flows: self.quic_standard_decoy_flows.load(Ordering::Relaxed),
+                quic_multi_decoy_flows: self.quic_multi_decoy_flows.load(Ordering::Relaxed),
+                quic_fast_fallback_flows: self.quic_fast_fallback_flows.load(Ordering::Relaxed),
                 ech_handshakes: self.ech_handshakes.load(Ordering::Relaxed),
             },
             raw_injections: RawInjectSnapshot {
@@ -802,6 +928,14 @@ impl MetricsRegistry {
                 ack_ahead_of_snd_nxt: self.anomaly_ack_ahead_injection.load(Ordering::Relaxed),
                 correlated_followup_probe: self.anomaly_correlated_probe.load(Ordering::Relaxed),
                 incomplete_ch_drip: self.anomaly_incomplete_ch_drip.load(Ordering::Relaxed),
+                synthetic_syn_options: self.anomaly_synthetic_syn_options.load(Ordering::Relaxed),
+                syn_window_anomaly: self.anomaly_syn_window.load(Ordering::Relaxed),
+                transit_tls_alert_tamper: self.anomaly_transit_tls_alert.load(Ordering::Relaxed),
+                split_scan_and_metronome: self.anomaly_split_scan_metronome.load(Ordering::Relaxed),
+                impossible_os_stack: self.anomaly_impossible_os_stack.load(Ordering::Relaxed),
+                undersized_quic_initial: self
+                    .anomaly_undersized_quic_initial
+                    .load(Ordering::Relaxed),
             },
         }
     }
@@ -944,6 +1078,11 @@ impl MetricsRegistry {
              frontier_micro_paced_slices_total {}\n\
              # TYPE frontier_quic_protected_flows_total counter\n\
              frontier_quic_protected_flows_total {}\n\
+             # TYPE frontier_quic_stratified_flows_total counter\n\
+             frontier_quic_stratified_flows_total{{profile=\"passthrough\"}} {}\n\
+             frontier_quic_stratified_flows_total{{profile=\"standard_decoy\"}} {}\n\
+             frontier_quic_stratified_flows_total{{profile=\"multi_decoy\"}} {}\n\
+             frontier_quic_stratified_flows_total{{profile=\"fast_fallback_tcp\"}} {}\n\
              # TYPE frontier_ech_handshakes_total counter\n\
              frontier_ech_handshakes_total {}",
             s.sni_routing.server_hello_desync,
@@ -958,6 +1097,10 @@ impl MetricsRegistry {
             s.sni_routing.decoys_injected,
             s.sni_routing.micro_paced_slices,
             s.sni_routing.quic_protected_flows,
+            s.sni_routing.quic_passthrough_flows,
+            s.sni_routing.quic_standard_decoy_flows,
+            s.sni_routing.quic_multi_decoy_flows,
+            s.sni_routing.quic_fast_fallback_flows,
             s.sni_routing.ech_handshakes,
         );
 
@@ -998,6 +1141,12 @@ impl MetricsRegistry {
              frontier_dpi_anomalies_total{{kind=\"ack_ahead_of_snd_nxt\"}} {}\n\
              frontier_dpi_anomalies_total{{kind=\"correlated_followup_probe\"}} {}\n\
              frontier_dpi_anomalies_total{{kind=\"incomplete_ch_drip\"}} {}\n\
+             frontier_dpi_anomalies_total{{kind=\"synthetic_syn_options\"}} {}\n\
+             frontier_dpi_anomalies_total{{kind=\"syn_window_anomaly\"}} {}\n\
+             frontier_dpi_anomalies_total{{kind=\"transit_tls_alert_tamper\"}} {}\n\
+             frontier_dpi_anomalies_total{{kind=\"split_scan_and_metronome\"}} {}\n\
+             frontier_dpi_anomalies_total{{kind=\"impossible_os_stack\"}} {}\n\
+             frontier_dpi_anomalies_total{{kind=\"undersized_quic_initial\"}} {}\n\
              # TYPE frontier_threat_level gauge\n\
              frontier_threat_level {}\n\
              # TYPE frontier_tracked_subnets gauge\n\
@@ -1024,6 +1173,12 @@ impl MetricsRegistry {
             s.anomalies.ack_ahead_of_snd_nxt,
             s.anomalies.correlated_followup_probe,
             s.anomalies.incomplete_ch_drip,
+            s.anomalies.synthetic_syn_options,
+            s.anomalies.syn_window_anomaly,
+            s.anomalies.transit_tls_alert_tamper,
+            s.anomalies.split_scan_and_metronome,
+            s.anomalies.impossible_os_stack,
+            s.anomalies.undersized_quic_initial,
             s.threat_level,
             s.tracked_subnets,
             s.proxy_protocol.v1_parsed_or_sent,

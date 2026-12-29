@@ -3324,3 +3324,1943 @@ fn test_v1_1_teardown_anomalies_reflex_persistence_and_ban_variants() {
         let _ = std::fs::remove_file(&tmp_cfg);
     }
 }
+
+#[test]
+fn test_v1_2_hybrid_ensembles_neural_api_and_pre_3whs_scanner_immunity() {
+    use frontier::heuristics::{EnsembleSlot, PlaybookRule, StrategyPlaybook};
+    use frontier::neural::{QuantizedModelBundle, ViterbiRegime};
+    use frontier::polymorph::{HybridProfile, MicroKnobsConfig};
+
+    let dir = make_temp_dir("v1_2_hybrid_ml");
+    let spool_dir = dir.join("forensics");
+    fs::create_dir_all(&spool_dir).unwrap();
+
+    let mut cfg = AppConfig::default();
+    cfg.observability.api_token = Some("ml-secret".to_string());
+    cfg.forensics.enabled = true;
+    cfg.forensics.dir = spool_dir.to_string_lossy().into_owned();
+    cfg.heuristics.playbook_path = Some(dir.join("playbook.json").to_string_lossy().into_owned());
+    cfg.desync.outbound_shaping_bytes = 32_768;
+    cfg.desync.micro_pacing_enabled = true;
+    let engine = FrontierEngine::new(cfg.clone());
+
+    // 1. ViterbiRegime roundtrip & QuantizedModelBundle validation branches
+    for name in [
+        "transparent",
+        "tls_record_parser",
+        "active_injector",
+        "post_hs_etc_shaper",
+        "split_tcp_pep",
+        "short_ix_no_decoy",
+    ] {
+        let r = ViterbiRegime::from_name(name).expect(name);
+        assert_eq!(r.as_str(), name);
+    }
+    assert!(ViterbiRegime::from_name("unknown_regime").is_none());
+
+    let mut bad_bundle = QuantizedModelBundle::physics_default();
+    bad_bundle.w_lin.pop();
+    assert!(bad_bundle.compile().is_err());
+
+    // 2. Neural API endpoints (`GET /api/v1/neural-model`, `PUT /api/v1/neural-model`, `GET /api/v1/heuristics`)
+    let tel = Arc::new(LiveNftTelemetry::with_bin("frontier_ml", false, "true"));
+    let sd = Arc::new(AtomicBool::new(false));
+    let (addr, api_h) = spawn_api_server(
+        "127.0.0.1:0".parse().unwrap(),
+        Arc::clone(&engine),
+        tel,
+        Arc::clone(&sd),
+    )
+    .unwrap();
+
+    let (st_get, body_get) = send_raw_http(
+        addr,
+        "GET /api/v1/neural-model HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer ml-secret\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(st_get, 200);
+    let mut model: QuantizedModelBundle = serde_json::from_str(&body_get).unwrap();
+    model.version = 7;
+    model.source = "analytics-clickhouse-v1.2".to_string();
+    model.trained_samples = 12_500;
+    model.etc_mimicry_score_pct = 96;
+    let model_json = serde_json::to_string(&model).unwrap();
+
+    let (st_put, body_put) = send_raw_http(
+        addr,
+        &format!(
+            "PUT /api/v1/neural-model HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer ml-secret\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            model_json.len(),
+            model_json
+        ),
+    );
+    assert_eq!(st_put, 200, "PUT neural-model failed: {body_put}");
+    assert!(dir.join("neural-model.json").exists());
+
+    // Invalid JSON -> 400
+    let (st_bad_json, _) = send_raw_http(
+        addr,
+        "PUT /api/v1/neural-model HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer ml-secret\r\nContent-Length: 3\r\nConnection: close\r\n\r\n{bad",
+    );
+    assert_eq!(st_bad_json, 400);
+
+    // Invalid tensor dimension -> 400
+    let bad_json = serde_json::to_string(&bad_bundle).unwrap();
+    let (st_bad_dim, _) = send_raw_http(
+        addr,
+        &format!(
+            "POST /api/v1/neural-model HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer ml-secret\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            bad_json.len(),
+            bad_json
+        ),
+    );
+    assert_eq!(st_bad_dim, 400);
+
+    // Heuristics endpoint must include `"neural"` telemetry block
+    let (st_heur, body_heur) = send_raw_http(
+        addr,
+        "GET /api/v1/heuristics HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer ml-secret\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(st_heur, 200);
+    let heur_val: serde_json::Value = serde_json::from_str(&body_heur).unwrap();
+    assert_eq!(heur_val["neural"]["version"], 7);
+    assert_eq!(heur_val["neural"]["etc_mimicry_score_pct"], 96);
+
+    // 3. Weighted Ensemble + Canary + Soft-Failover + Operator Hybrid Pin (`hybrid_pep_morph`)
+    let now_unix = frontier::ban::now_unix_ms();
+    let pb = StrategyPlaybook {
+        version: 4,
+        generated_unix_ms: now_unix,
+        based_on_dec_hwm: 0,
+        source: "analytics-v1.2".to_string(),
+        global_allowed_mask: 0x0FFF,
+        global_preferred_strategy: Some("record_guillotine".to_string()),
+        rules: vec![
+            PlaybookRule {
+                cidr: "198.51.100.0/24".to_string(),
+                rule_scope: "subnet_24".to_string(),
+                allowed_strategies_mask: 0x0FFF,
+                preferred_strategy: Some("paws_teardown".to_string()),
+                ensemble: vec![
+                    EnsembleSlot {
+                        profile: "paws_teardown".to_string(),
+                        weight_pct: 60,
+                    },
+                    EnsembleSlot {
+                        profile: "hybrid_ix_guillotine".to_string(),
+                        weight_pct: 30,
+                    },
+                    EnsembleSlot {
+                        profile: "record_guillotine".to_string(),
+                        weight_pct: 10,
+                    },
+                ],
+                canary_pct: 4,
+                viterbi_regime: Some("short_ix_no_decoy".to_string()),
+                knobs_hint: Some(MicroKnobsConfig {
+                    synack_win_min: 18,
+                    synack_win_max: 24,
+                    pace_scale_pct: 115,
+                    shaping_budget_kib: 64,
+                    decoy_ttl_margin: 0,
+                    sni_cut_offset: 3,
+                    frame_profile: 1,
+                    jitter_pct: 22,
+                }),
+                force_128k_boost: false,
+                operator_pinned: false,
+                expires_unix_ms: now_unix + 3_600_000,
+                sample_count: 420,
+                win_rate_pct: 99.5,
+                ..Default::default()
+            },
+            PlaybookRule {
+                cidr: "203.0.113.0/24".to_string(),
+                rule_scope: "operator_pin".to_string(),
+                allowed_strategies_mask: 0x0FFF,
+                preferred_strategy: Some("hybrid_pep_morph".to_string()),
+                ensemble: vec![],
+                canary_pct: 0,
+                viterbi_regime: Some("split_tcp_pep".to_string()),
+                knobs_hint: None,
+                force_128k_boost: true,
+                operator_pinned: true,
+                expires_unix_ms: 0,
+                sample_count: 100,
+                win_rate_pct: 100.0,
+                ..Default::default()
+            },
+        ],
+    };
+    engine.heuristics.apply_playbook(pb, true, None).unwrap();
+
+    // Non-TSopt Windows socket on `198.51.100.25` must never pick `paws_teardown` from the ensemble!
+    for nonce in 0..32u64 {
+        let (hyb, knobs) = engine.heuristics.recommend_hybrid_profile(
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 25)),
+            TcpOsClass::Windows,
+            false,
+            true,
+            120,
+            8,
+            &cfg.heuristics,
+            0x0FFF,
+            &engine.neural,
+            1_000 + nonce,
+        );
+        assert_ne!(
+            hyb.inbound_strategy(),
+            ConcreteStrategy::PawsTeardown,
+            "No-TSopt socket must soft-failover away from PAWS ensemble member"
+        );
+        assert_ne!(knobs.digest_u32(), 0);
+    }
+
+    // 4. End-to-end `FrontierEngine` 4-phase execution under pinned `hybrid_pep_morph` (`203.0.113.44`)
+    let pacer_sd = Arc::new(AtomicBool::new(false));
+    let pacer_h = engine
+        .pacer
+        .spawn_worker_with_sender(Arc::clone(&pacer_sd), |_, _| {}, || {});
+
+    let mut scratch = vec![0u8; 4096];
+    let pep_cli = Ipv4Addr::new(203, 0, 113, 44);
+    let srv = Ipv4Addr::new(172, 28, 0, 10);
+    let mut syn = craft_ipv4_tcp_packet(
+        pep_cli,
+        54100,
+        srv,
+        443,
+        10_000,
+        0,
+        TCP_SYN,
+        64240,
+        54,
+        &[2, 4, 5, 180, 4, 2, 3, 3, 7],
+        &[],
+    );
+    let mut sa = craft_ipv4_tcp_packet(
+        srv,
+        443,
+        pep_cli,
+        54100,
+        20_000,
+        10_001,
+        TCP_SYN | TCP_ACK,
+        65160,
+        64,
+        &[3, 3, 7],
+        &[],
+    );
+    let ch_raw = build_client_hello_fixture("example.com", true, 540);
+    let mut ch = craft_ipv4_tcp_packet(
+        pep_cli,
+        54100,
+        srv,
+        443,
+        10_001,
+        20_001,
+        TCP_ACK | TCP_PSH,
+        2048,
+        54,
+        &[],
+        &ch_raw,
+    );
+    let sh_raw = frontier::tls::build_server_hello_flight_fixture(420);
+    let mut sh = craft_ipv4_tcp_packet(
+        srv,
+        443,
+        pep_cli,
+        54100,
+        20_001,
+        10_001 + ch_raw.len() as u32,
+        TCP_ACK | TCP_PSH,
+        4096,
+        64,
+        &[],
+        &sh_raw,
+    );
+    let mut app_payload = vec![0x17, 0x03, 0x03, 0x03, 0x20];
+    app_payload.resize(5 + 0x0320, 0x6b);
+    let mut app_pkt = craft_ipv4_tcp_packet(
+        srv,
+        443,
+        pep_cli,
+        54100,
+        20_001 + sh_raw.len() as u32,
+        10_001 + ch_raw.len() as u32,
+        TCP_ACK | TCP_PSH,
+        4096,
+        64,
+        &[],
+        &app_payload,
+    );
+
+    let _ = engine.process_packet(&mut syn, &mut scratch, 100, |_, _| true);
+    let _ = engine.process_packet(&mut sa, &mut scratch, 102, |_, _| true);
+    let _ = engine.process_packet(&mut ch, &mut scratch, 118, |_, _| true);
+    let _ = engine.process_packet(&mut sh, &mut scratch, 122, |_, _| true);
+    let v_app = engine.process_packet(&mut app_pkt, &mut scratch, 128, |_, _| true);
+    assert!(matches!(
+        v_app,
+        NfVerdict::AcceptAltered { .. } | NfVerdict::AcceptAlteredWithMark { .. }
+    ));
+    pacer_sd.store(true, Ordering::Relaxed);
+    let _ = pacer_h.join();
+    assert_eq!(
+        HybridProfile::from_name("hybrid_pep_morph")
+            .unwrap()
+            .as_str(),
+        "hybrid_pep_morph"
+    );
+
+    // 5. Pre-3WHS Cloud-Bot Immunity: unestablished socket (`SYN -> SYN+ACK -> spoofed RST` / `spoofed FIN`
+    //    with `client_ack_seen == false && desynced == false`) MUST drop forged teardown WITHOUT penalizing strategy!
+    let bot_cli = Ipv4Addr::new(198, 51, 100, 199);
+    let dec_before = engine.heuristics.current_dec_seq();
+    let mut b_syn = craft_ipv4_tcp_packet(
+        bot_cli,
+        58901,
+        srv,
+        443,
+        70_000,
+        0,
+        TCP_SYN,
+        64240,
+        54,
+        &[2, 4, 5, 180, 4, 2, 8, 10, 0, 1, 2, 3, 0, 0, 0, 0],
+        &[],
+    );
+    let mut b_sa = craft_ipv4_tcp_packet(
+        srv,
+        443,
+        bot_cli,
+        58901,
+        80_000,
+        70_001,
+        TCP_SYN | TCP_ACK,
+        64240,
+        64,
+        &[3, 3, 7],
+        &[],
+    );
+    let _ = engine.process_packet(&mut b_syn, &mut scratch, 500, |_, _| true);
+    let _ = engine.process_packet(&mut b_sa, &mut scratch, 502, |_, _| true);
+
+    // Spoofed RST with abnormal hop jump (`TTL 54 -> 41`) before 3WHS completes -> Dropped, 0 strategy rotation!
+    let mut pre_3whs_rst = craft_ipv4_tcp_packet(
+        bot_cli,
+        58901,
+        srv,
+        443,
+        70_001,
+        80_001,
+        frontier::packet::TCP_RST,
+        0,
+        41,
+        &[],
+        &[],
+    );
+    let mut pre_3whs_fin = craft_ipv4_tcp_packet(
+        bot_cli,
+        58901,
+        srv,
+        443,
+        70_001,
+        80_001,
+        TCP_FIN | TCP_ACK,
+        0,
+        41,
+        &[],
+        &[],
+    );
+    assert_eq!(
+        engine.process_packet(&mut pre_3whs_rst, &mut scratch, 505, |_, _| true),
+        NfVerdict::Drop
+    );
+    assert_eq!(
+        engine.process_packet(&mut pre_3whs_fin, &mut scratch, 506, |_, _| true),
+        NfVerdict::Drop
+    );
+    assert_eq!(
+        engine.heuristics.current_dec_seq(),
+        dec_before,
+        "pre-3WHS scanner socket teardown must NEVER rotate or penalize subnet strategies!"
+    );
+
+    // 6. Hybrid 3-Stage `WindowCascade` (`hybrid_inorder_gate`) + Hybrid Failure Attribution (`record_hot_hybrid`):
+    //    Verify Phase I (`WindowCascade` `3..=5B` -> Stage-2 -> Stage-3) advances `cascade_stage` to `2` even when
+    //    Phase II (`primary_strategy()`) is `InorderRecordStep`, AND verify forged RST attributes `"hybrid_inorder_gate"`!
+    let cascade_cli = Ipv4Addr::new(198, 51, 100, 210);
+    let mut pb_cascade = frontier::heuristics::StrategyPlaybook::default();
+    pb_cascade.rules.push(frontier::heuristics::PlaybookRule {
+        cidr: "198.51.100.0/24".into(),
+        preferred_strategy: Some("hybrid_inorder_gate".into()),
+        operator_pinned: true,
+        ..Default::default()
+    });
+    engine
+        .heuristics
+        .apply_playbook(pb_cascade, false, None)
+        .unwrap();
+
+    let mut c_syn = craft_ipv4_tcp_packet(
+        cascade_cli,
+        59100,
+        srv,
+        443,
+        90_000,
+        0,
+        TCP_SYN,
+        64240,
+        54,
+        &[2, 4, 5, 180, 4, 2, 8, 10, 0, 1, 2, 3, 0, 0, 0, 0],
+        &[],
+    );
+    let mut c_sa = craft_ipv4_tcp_packet(
+        srv,
+        443,
+        cascade_cli,
+        59100,
+        95_000,
+        90_001,
+        TCP_SYN | TCP_ACK,
+        64240,
+        64,
+        &[3, 3, 5], // wscale = 5 (unit = 32 B)
+        &[],
+    );
+    let _ = engine.process_packet(&mut c_syn, &mut scratch, 600, |_, _| true);
+    let _ = engine.process_packet(&mut c_sa, &mut scratch, 602, |_, _| true);
+    let sa_win = parse_ip_tcp(&c_sa).unwrap().window;
+    assert!(
+        (3..=5).contains(&sa_win),
+        "Phase I WindowCascade must clamp SYN+ACK to 3..=5B, got {sa_win}"
+    );
+
+    let ch_full = build_client_hello_fixture("example.com", true, 512);
+    // Stage 1: client sends first `sa_win` bytes (`5B` outer TLS header)
+    let end1 = sa_win as usize;
+    let mut ch_p1 = craft_ipv4_tcp_packet(
+        cascade_cli,
+        59100,
+        srv,
+        443,
+        90_001,
+        95_001,
+        TCP_ACK | TCP_PSH,
+        2048,
+        54,
+        &[],
+        &ch_full[..end1],
+    );
+    assert_eq!(
+        engine.process_packet(&mut ch_p1, &mut scratch, 610, |_, _| true),
+        NfVerdict::Accept
+    );
+    // Server empty ACK #1 -> MUST advance `cascade_stage` 0 -> 1 (`Stage-2` window)
+    let mut s_ack1 = craft_ipv4_tcp_packet(
+        srv,
+        443,
+        cascade_cli,
+        59100,
+        95_001,
+        90_001 + end1 as u32,
+        TCP_ACK,
+        1024,
+        64,
+        &[],
+        &[],
+    );
+    assert!(matches!(
+        engine.process_packet(&mut s_ack1, &mut scratch, 611, |_, _| true),
+        NfVerdict::AcceptAltered { .. }
+    ));
+
+    // Stage 2: client sends bytes `[end1..80]`
+    let mut ch_p2 = craft_ipv4_tcp_packet(
+        cascade_cli,
+        59100,
+        srv,
+        443,
+        90_001 + end1 as u32,
+        95_001,
+        TCP_ACK | TCP_PSH,
+        2048,
+        54,
+        &[],
+        &ch_full[end1..80],
+    );
+    assert_eq!(
+        engine.process_packet(&mut ch_p2, &mut scratch, 615, |_, _| true),
+        NfVerdict::Accept
+    );
+    // Server empty ACK #2 -> MUST advance `cascade_stage` 1 -> 2 (`Stage-3` SNI cut window)
+    let mut s_ack2 = craft_ipv4_tcp_packet(
+        srv,
+        443,
+        cascade_cli,
+        59100,
+        95_001,
+        90_001 + 80,
+        TCP_ACK,
+        1024,
+        64,
+        &[],
+        &[],
+    );
+    assert!(matches!(
+        engine.process_packet(&mut s_ack2, &mut scratch, 616, |_, _| true),
+        NfVerdict::AcceptAltered { .. }
+    ));
+
+    // Stage 3: client sends remaining ClientHello `[80..]` -> `already_cleanly_split == true` (`0` extra slices, pure `NfVerdict::Accept`!)
+    let mut raw_slices_emitted = 0usize;
+    let mut ch_p3 = craft_ipv4_tcp_packet(
+        cascade_cli,
+        59100,
+        srv,
+        443,
+        90_001 + 80,
+        95_001,
+        TCP_ACK | TCP_PSH,
+        2048,
+        54,
+        &[],
+        &ch_full[80..],
+    );
+    let v_p3 = engine.process_packet(&mut ch_p3, &mut scratch, 620, |_, _| {
+        raw_slices_emitted += 1;
+        true
+    });
+    assert_eq!(
+        v_p3,
+        NfVerdict::Accept,
+        "cleanly cascaded hybrid_inorder_gate must accept ClientHello with 0 SACK holes!"
+    );
+    assert_eq!(raw_slices_emitted, 0);
+
+    // Forged middlebox RST on active `hybrid_inorder_gate` flow -> forensics MUST attribute `"hybrid_inorder_gate"` (NOT `"inorder_record_step"`)!
+    let mut hyb_rst = craft_ipv4_tcp_packet(
+        cascade_cli,
+        59100,
+        srv,
+        443,
+        90_001 + ch_full.len() as u32,
+        95_001,
+        frontier::packet::TCP_RST,
+        0,
+        41,
+        &[],
+        &[],
+    );
+    assert_eq!(
+        engine.process_packet(&mut hyb_rst, &mut scratch, 622, |_, _| true),
+        NfVerdict::Drop
+    );
+    let f_cfg = engine.config.read().unwrap().forensics.clone();
+    let _ = engine.forensics.flush_pending(&f_cfg);
+    let exported = String::from_utf8(engine.forensics.export_jsonl(&f_cfg, 32, true)).unwrap();
+    assert!(
+        exported.contains("\"strategy\":\"hybrid_inorder_gate\"")
+            && exported.contains("\"kind\":\"spoofed_rst\""),
+        "hybrid failure must attribute exact hybrid profile in forensics, got:\n{exported}"
+    );
+
+    // 7. Playbook TTL refresh when `ensemble` weights change while `preferred_strategy` stays identical:
+    let now_u = frontier::ban::now_unix_ms();
+    let mut pb_v1 = frontier::heuristics::StrategyPlaybook::default();
+    pb_v1.rules.push(frontier::heuristics::PlaybookRule {
+        cidr: "203.0.113.0/24".into(),
+        preferred_strategy: Some("hybrid_cpe_shield".into()),
+        ensemble: vec![
+            frontier::heuristics::EnsembleSlot {
+                profile: "hybrid_cpe_shield".into(),
+                weight_pct: 80,
+            },
+            frontier::heuristics::EnsembleSlot {
+                profile: "jitter_frame_morph".into(),
+                weight_pct: 20,
+            },
+        ],
+        expires_unix_ms: now_u + 60_000,
+        ..Default::default()
+    });
+    engine.heuristics.apply_playbook(pb_v1, true, None).unwrap();
+
+    let mut pb_v2 = frontier::heuristics::StrategyPlaybook::default();
+    pb_v2.rules.push(frontier::heuristics::PlaybookRule {
+        cidr: "203.0.113.0/24".into(),
+        preferred_strategy: Some("hybrid_cpe_shield".into()),
+        ensemble: vec![
+            frontier::heuristics::EnsembleSlot {
+                profile: "hybrid_cpe_shield".into(),
+                weight_pct: 55,
+            },
+            frontier::heuristics::EnsembleSlot {
+                profile: "hybrid_stealth_h2".into(),
+                weight_pct: 45,
+            },
+        ],
+        expires_unix_ms: now_u + 7_200_000,
+        ..Default::default()
+    });
+    let applied_v2 = engine.heuristics.apply_playbook(pb_v2, true, None).unwrap();
+    assert_eq!(
+        applied_v2
+            .rules
+            .iter()
+            .find(|r| r.cidr == "203.0.113.0/24")
+            .unwrap()
+            .expires_unix_ms,
+        now_u + 7_200_000,
+        "updated ensemble weights must refresh rule TTL instead of treating rule as unchanged!"
+    );
+
+    sd.store(true, Ordering::Relaxed);
+    let _ = TcpStream::connect(addr);
+    api_h.join().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn build_grease_pq_browser_client_hello(sni: &str) -> Vec<u8> {
+    let mut ch = build_client_hello_fixture(sni, true, 1534);
+    // Inject RFC 8701 GREASE cipher suite `0x1a1a` into the first 2-byte cipher slot (`5 + 4 + 2 + 32 + 1 + 32 + 2 = 78`)
+    ch[78] = 0x1a;
+    ch[79] = 0x1a;
+    ch
+}
+
+#[test]
+fn test_h19_to_h24_zero_fp_detectors_and_four_tier_quic_stratification() {
+    use frontier::config::{QuicMode, QuicProfile};
+    use frontier::heuristics::{PlaybookRule, StrategyPlaybook};
+    use frontier::polymorph::ConcreteStrategy;
+
+    let srv = Ipv4Addr::new(172, 28, 0, 10);
+    let srv6: Ipv6Addr = "2001:db8:20::10".parse().unwrap();
+    let mut cfg = AppConfig::default();
+    cfg.targets.ips = vec![srv];
+    cfg.targets.ipv6_ips = vec![srv6];
+    cfg.quic.mode = QuicMode::Protect;
+    cfg.quic.decoy_enabled = true;
+    cfg.desync.sni_domains = vec!["example.com".into()];
+    cfg.desync.outbound_shaping_bytes = 65_536;
+    cfg.desync.outbound_shaping_packets = 16;
+    let engine = FrontierEngine::new(cfg);
+    engine.set_outbound_raw_enabled(true);
+    let mut scratch = vec![0u8; 4096];
+
+    // Helper running a 3WHS + ClientHello and returning ClientHello verdict
+    let run_tcp_ch = |cli: Ipv4Addr,
+                      port: u16,
+                      syn_win: u16,
+                      syn_ttl: u8,
+                      syn_opts: &[u8],
+                      ch_ttl: u8,
+                      ch_bytes: &[u8],
+                      t_ms: u64,
+                      sc: &mut [u8]|
+     -> NfVerdict {
+        let mut syn = craft_ipv4_tcp_packet(
+            cli,
+            port,
+            srv,
+            443,
+            10_000,
+            0,
+            TCP_SYN,
+            syn_win,
+            syn_ttl,
+            syn_opts,
+            &[],
+        );
+        let _ = engine.process_packet(&mut syn, sc, t_ms, |_, _| true);
+        let mut sa = craft_ipv4_tcp_packet(
+            srv,
+            443,
+            cli,
+            port,
+            50_000,
+            10_001,
+            TCP_SYN | TCP_ACK,
+            64240,
+            64,
+            &[3, 3, 7],
+            &[],
+        );
+        let _ = engine.process_packet(&mut sa, sc, t_ms + 5, |_, _| true);
+        let mut ch_pkt = craft_ipv4_tcp_packet(
+            cli,
+            port,
+            srv,
+            443,
+            10_001,
+            50_001,
+            TCP_ACK | TCP_PSH,
+            512,
+            ch_ttl,
+            &[],
+            ch_bytes,
+        );
+        engine.process_packet(&mut ch_pkt, sc, t_ms + 15, |_, _| true)
+    };
+
+    let classic_ch = build_client_hello_fixture("example.com", false, 517);
+    let browser_ch = build_grease_pq_browser_client_hello("example.com");
+
+    // --- 1. H19 (`SyntheticSynOptions`): Zero-FP on Windows 3-opt & Browser JA4 rescue; TP on bare `[MSS]` & malformed/small MSS ---
+    let win_cli = Ipv4Addr::new(198, 51, 100, 10);
+    // Real Windows 10/11 3-option SYN: `[MSS=1460, NOP, WS=8, NOP, NOP, SACK_PERM]` (`0` TSopt!)
+    let win_3opts = [2, 4, 5, 180, 1, 3, 3, 8, 1, 1, 4, 2];
+    let v_win = run_tcp_ch(
+        win_cli,
+        51010,
+        64240,
+        118,
+        &win_3opts,
+        118,
+        &classic_ch,
+        100,
+        &mut scratch,
+    );
+    assert!(
+        matches!(v_win, NfVerdict::AcceptAltered { .. }),
+        "Windows 3-option SYN must desync with 0% FP, got {v_win:?}"
+    );
+    assert_eq!(
+        engine
+            .metrics
+            .anomaly_synthetic_syn_options
+            .load(Ordering::Relaxed),
+        0
+    );
+
+    // Authentic Chrome (GREASE + PQ ML-KEM) behind option-stripping middlebox (`bare [MSS]`) -> Rescued!
+    let rescued_cli = Ipv4Addr::new(198, 51, 100, 11);
+    let bare_mss = [2, 4, 5, 180];
+    let v_rescued = run_tcp_ch(
+        rescued_cli,
+        51011,
+        64240,
+        54,
+        &bare_mss,
+        54,
+        &browser_ch[..1200],
+        200,
+        &mut scratch,
+    );
+    assert!(
+        matches!(v_rescued, NfVerdict::AcceptAltered { .. }),
+        "GREASE+PQ browser behind bare-MSS CPE must be rescued with 0% FP"
+    );
+    assert_eq!(
+        engine
+            .metrics
+            .anomaly_synthetic_syn_options
+            .load(Ordering::Relaxed),
+        0
+    );
+
+    // ZMap/Masscan bare `[MSS]` + non-browser ClientHello -> Stealth Cloaked + H19 counted, NO subnet boost/rotation!
+    let zmap_cli = Ipv4Addr::new(198, 51, 100, 12);
+    let v_zmap = run_tcp_ch(
+        zmap_cli,
+        51012,
+        64240,
+        54,
+        &bare_mss,
+        54,
+        &classic_ch,
+        300,
+        &mut scratch,
+    );
+    assert!(matches!(v_zmap, NfVerdict::AcceptWithMark { .. }));
+    assert_eq!(
+        engine
+            .metrics
+            .anomaly_synthetic_syn_options
+            .load(Ordering::Relaxed),
+        1
+    );
+    assert!(
+        !engine
+            .heuristics
+            .has_byte_freeze_boost(IpAddr::V4(zmap_cli))
+    );
+
+    // Undersized MSS `< 536` (`MSS = 256`) -> hard H19 counted immediately on SYN!
+    let bad_mss_cli = Ipv4Addr::new(198, 51, 100, 13);
+    let tiny_mss_opts = [2, 4, 1, 0, 1, 3, 3, 7, 4, 2];
+    let v_bad_mss = run_tcp_ch(
+        bad_mss_cli,
+        51013,
+        64240,
+        54,
+        &tiny_mss_opts,
+        54,
+        &browser_ch[..1200],
+        400,
+        &mut scratch,
+    );
+    assert!(matches!(v_bad_mss, NfVerdict::AcceptWithMark { .. }));
+    assert_eq!(
+        engine
+            .metrics
+            .anomaly_synthetic_syn_options
+            .load(Ordering::Relaxed),
+        2
+    );
+
+    // --- 2. H20 (`SynWindowAnomaly`): Zero-Window NF_DROP, Tiny Unscaled Window Cloak, Zero-FP on Apple `65535` ---
+    let zero_win_ip = Ipv4Addr::new(203, 0, 113, 20);
+    let mut syn_zero = craft_ipv4_tcp_packet(
+        zero_win_ip,
+        52001,
+        srv,
+        443,
+        1_000,
+        0,
+        TCP_SYN,
+        0,
+        54,
+        &win_3opts,
+        &[],
+    );
+    assert_eq!(
+        engine.process_packet(&mut syn_zero, &mut scratch, 500, |_, _| true),
+        NfVerdict::Drop
+    );
+    assert_eq!(engine.metrics.anomaly_syn_window.load(Ordering::Relaxed), 1);
+
+    // Apple Darwin `Window = 65535` -> 0% FP!
+    let apple_cli = Ipv4Addr::new(203, 0, 113, 21);
+    let apple_opts = [
+        2, 4, 5, 180, 1, 3, 3, 6, 1, 1, 8, 10, 0, 1, 2, 3, 0, 0, 0, 0, 4, 2,
+    ];
+    let v_apple = run_tcp_ch(
+        apple_cli,
+        52002,
+        65535,
+        54,
+        &apple_opts,
+        54,
+        &classic_ch,
+        600,
+        &mut scratch,
+    );
+    assert!(matches!(v_apple, NfVerdict::AcceptAltered { .. }));
+    assert_eq!(engine.metrics.anomaly_syn_window.load(Ordering::Relaxed), 1);
+
+    // Unscaled `Window = 1024` without `WSopt` -> Stealth Cloaked + H20!
+    let tiny_win_ip = Ipv4Addr::new(203, 0, 113, 22);
+    let no_ws_opts = [2, 4, 5, 180, 4, 2, 8, 10, 0, 1, 2, 3, 0, 0, 0, 0];
+    let v_tiny = run_tcp_ch(
+        tiny_win_ip,
+        52003,
+        1024,
+        54,
+        &no_ws_opts,
+        54,
+        &classic_ch,
+        700,
+        &mut scratch,
+    );
+    assert!(matches!(v_tiny, NfVerdict::AcceptWithMark { .. }));
+    assert_eq!(engine.metrics.anomaly_syn_window.load(Ordering::Relaxed), 2);
+
+    // --- 3. H23 (`ImpossibleOsStack`): Zero-FP on Windows `TTL=58` Tethering & RFC793 EOL; TP on `TTL=118` or `Win=65535` + Linux SACK<TS ---
+    let tether_win = Ipv4Addr::new(192, 0, 2, 30);
+    let v_tether = run_tcp_ch(
+        tether_win,
+        53001,
+        64240,
+        58,
+        &win_3opts,
+        58,
+        &classic_ch,
+        800,
+        &mut scratch,
+    );
+    assert!(matches!(v_tether, NfVerdict::AcceptAltered { .. }));
+    assert_eq!(
+        engine
+            .metrics
+            .anomaly_impossible_os_stack
+            .load(Ordering::Relaxed),
+        0
+    );
+
+    let linux_order = [
+        2, 4, 5, 180, 4, 2, 8, 10, 0, 1, 2, 3, 0, 0, 0, 0, 1, 3, 3, 7,
+    ];
+    let forged_win_linux = Ipv4Addr::new(192, 0, 2, 31);
+    let v_imp1 = run_tcp_ch(
+        forged_win_linux,
+        53002,
+        64240,
+        118,
+        &linux_order,
+        118,
+        &browser_ch[..1200],
+        900,
+        &mut scratch,
+    );
+    assert!(matches!(v_imp1, NfVerdict::AcceptWithMark { .. }));
+    let forged_apple_linux = Ipv4Addr::new(192, 0, 2, 32);
+    let v_imp2 = run_tcp_ch(
+        forged_apple_linux,
+        53003,
+        65535,
+        54,
+        &linux_order,
+        54,
+        &classic_ch,
+        950,
+        &mut scratch,
+    );
+    assert!(matches!(v_imp2, NfVerdict::AcceptWithMark { .. }));
+    assert_eq!(
+        engine
+            .metrics
+            .anomaly_impossible_os_stack
+            .load(Ordering::Relaxed),
+        2
+    );
+
+    // --- 4. H22 (`SplitScanAndMetronome`): Zero-FP on `<18 ms` Parallel Tab Burst; TP on Split-TTL Handoff & 7-SYN Metronome ---
+    let burst_cli = Ipv4Addr::new(198, 18, 10, 40);
+    for i in 0..5u16 {
+        let mut syn_b = craft_ipv4_tcp_packet(
+            burst_cli,
+            54000 + i,
+            srv,
+            443,
+            1_000,
+            0,
+            TCP_SYN,
+            64240,
+            54,
+            &linux_order,
+            &[],
+        );
+        let _ = engine.process_packet(&mut syn_b, &mut scratch, 1_000 + (i as u64) * 4, |_, _| {
+            true
+        });
+    }
+    let v_burst = run_tcp_ch(
+        burst_cli,
+        54010,
+        64240,
+        54,
+        &linux_order,
+        54,
+        &classic_ch,
+        1_025,
+        &mut scratch,
+    );
+    assert!(
+        matches!(v_burst, NfVerdict::AcceptAltered { .. }),
+        "parallel browser tab burst (<18ms) must NOT trigger H22 metronome!"
+    );
+    assert_eq!(
+        engine
+            .metrics
+            .anomaly_split_scan_metronome
+            .load(Ordering::Relaxed),
+        0
+    );
+
+    // Signal A: Split-stack `SYN TTL = 55` -> `ClientHello TTL = 46` (`|ΔTTL| = 9 >= 5`)
+    let split_cli = Ipv4Addr::new(198, 18, 10, 41);
+    let v_split = run_tcp_ch(
+        split_cli,
+        54020,
+        64240,
+        55,
+        &linux_order,
+        46,
+        &classic_ch,
+        1_200,
+        &mut scratch,
+    );
+    assert!(matches!(v_split, NfVerdict::AcceptWithMark { .. }));
+    assert_eq!(
+        engine
+            .metrics
+            .anomaly_split_scan_metronome
+            .load(Ordering::Relaxed),
+        1
+    );
+
+    // Signal B: 7 equidistant SYNs every `100 ms` (`t = 2000..2600`)
+    let metro_cli = Ipv4Addr::new(198, 18, 10, 42);
+    for step in 0..6u16 {
+        let mut syn_m = craft_ipv4_tcp_packet(
+            metro_cli,
+            54100 + step,
+            srv,
+            443,
+            2_000,
+            0,
+            TCP_SYN,
+            64240,
+            54,
+            &linux_order,
+            &[],
+        );
+        let _ = engine.process_packet(
+            &mut syn_m,
+            &mut scratch,
+            2_000 + (step as u64) * 100,
+            |_, _| true,
+        );
+    }
+    let v_metro = run_tcp_ch(
+        metro_cli,
+        54106,
+        64240,
+        54,
+        &linux_order,
+        54,
+        &classic_ch,
+        2_600,
+        &mut scratch,
+    );
+    assert!(matches!(v_metro, NfVerdict::AcceptWithMark { .. }));
+    assert_eq!(
+        engine
+            .metrics
+            .anomaly_split_scan_metronome
+            .load(Ordering::Relaxed),
+        2
+    );
+
+    // --- 5. H21 (`TransitTlsAlertTamper`): Zero-FP on `close_notify` / `user_canceled`; 2-Hit Causal Escalation on Fatal `decode_error` ---
+    let alert_sub_1 = Ipv4Addr::new(198, 19, 55, 10);
+    let alert_sub_2 = Ipv4Addr::new(198, 19, 55, 11);
+    let sh_flight = frontier::tls::build_server_hello_flight_fixture(320);
+
+    // Pin `/24` to start on `SingleHole` (unpinned auto rule) so we verify causal escalation away from `SingleHole`
+    let mut pb_alert = StrategyPlaybook::default();
+    pb_alert.rules.push(PlaybookRule {
+        cidr: "198.19.55.0/24".into(),
+        preferred_strategy: Some("single_hole".into()),
+        ..Default::default()
+    });
+    engine
+        .heuristics
+        .apply_playbook(pb_alert, false, None)
+        .unwrap();
+
+    for (idx, (cli, port)) in [(alert_sub_1, 55001u16), (alert_sub_2, 55002u16)]
+        .into_iter()
+        .enumerate()
+    {
+        let t0 = 3_000 + (idx as u64) * 500;
+        let v_c = run_tcp_ch(
+            cli,
+            port,
+            64240,
+            54,
+            &linux_order,
+            54,
+            &classic_ch,
+            t0,
+            &mut scratch,
+        );
+        assert!(matches!(v_c, NfVerdict::AcceptAltered { .. }));
+        let mut sh_pkt = craft_ipv4_tcp_packet(
+            srv,
+            443,
+            cli,
+            port,
+            50_001,
+            10_001 + classic_ch.len() as u32,
+            TCP_ACK | TCP_PSH,
+            512,
+            64,
+            &[],
+            &sh_flight,
+        );
+        let _ = engine.process_packet(&mut sh_pkt, &mut scratch, t0 + 25, |_, _| true);
+
+        // First send benign `close_notify (level=1, desc=0)` & `user_canceled (level=1, desc=90)` -> 0% FP!
+        for benign in [
+            [0x15u8, 0x03, 0x03, 0x00, 0x02, 0x01, 0x00],
+            [0x15u8, 0x03, 0x03, 0x00, 0x02, 0x01, 90],
+        ] {
+            let mut b_pkt = craft_ipv4_tcp_packet(
+                cli,
+                port,
+                srv,
+                443,
+                10_001 + classic_ch.len() as u32,
+                50_001 + sh_flight.len() as u32,
+                TCP_ACK | TCP_PSH,
+                512,
+                54,
+                &[],
+                &benign,
+            );
+            let _ = engine.process_packet(&mut b_pkt, &mut scratch, t0 + 30, |_, _| true);
+        }
+        assert_eq!(
+            engine
+                .metrics
+                .anomaly_transit_tls_alert
+                .load(Ordering::Relaxed),
+            idx as u64
+        );
+
+        // Now send cleartext Fatal TLS Alert `decode_error (level=2, desc=50)`
+        let fatal_decode = [0x15u8, 0x03, 0x03, 0x00, 0x02, 0x02, 50];
+        let mut f_pkt = craft_ipv4_tcp_packet(
+            cli,
+            port,
+            srv,
+            443,
+            10_001 + classic_ch.len() as u32,
+            50_001 + sh_flight.len() as u32,
+            TCP_ACK | TCP_PSH,
+            512,
+            54,
+            &[],
+            &fatal_decode,
+        );
+        let _ = engine.process_packet(&mut f_pkt, &mut scratch, t0 + 35, |_, _| true);
+    }
+    assert_eq!(
+        engine
+            .metrics
+            .anomaly_transit_tls_alert
+            .load(Ordering::Relaxed),
+        2
+    );
+    let escalated = engine.heuristics.recommend_strategy(
+        alert_sub_1,
+        &engine.config.read().unwrap().heuristics,
+        4_000,
+    );
+    assert_eq!(
+        escalated,
+        ConcreteStrategy::RecordGuillotine,
+        "2x H21 Fatal TLS Alerts must causally escalate Phase II to RecordGuillotine!"
+    );
+
+    // --- 6. H24 (`UndersizedQuicInitial`) + 4-Tier QUIC Stratification (`Passthrough`, `StandardDecoy`, `MultiDecoy`, `FastFallbackTcp`) ---
+    let q_scan_ip = Ipv4Addr::new(45, 55, 66, 77);
+    // 6a. Undersized 48-byte QUIC v1 Client Initial (< 1200B) -> NF_DROP + H24
+    let mut bad_q1 = vec![0xc3u8; 48];
+    bad_q1[1..5].copy_from_slice(&0x0000_0001u32.to_be_bytes());
+    bad_q1[5] = 8;
+    bad_q1[14] = 8;
+    let mut u_bad1 = craft_ipv4_udp_packet(q_scan_ip, 60001, srv, 443, 52, &bad_q1);
+    assert_eq!(
+        engine.process_packet(&mut u_bad1, &mut scratch, 5_000, |_, _| true),
+        NfVerdict::Drop
+    );
+    // 6b. Malformed CID length (`DCID = 25 > 20`) on 1200B QUIC v1 -> NF_DROP + H24
+    let mut bad_q2 = vec![0xc3u8; 1200];
+    bad_q2[1..5].copy_from_slice(&0x0000_0001u32.to_be_bytes());
+    bad_q2[5] = 25;
+    let mut u_bad2 =
+        craft_ipv4_udp_packet(Ipv4Addr::new(45, 55, 66, 78), 60002, srv, 443, 52, &bad_q2);
+    assert_eq!(
+        engine.process_packet(&mut u_bad2, &mut scratch, 5_010, |_, _| true),
+        NfVerdict::Drop
+    );
+    assert_eq!(
+        engine
+            .metrics
+            .anomaly_undersized_quic_initial
+            .load(Ordering::Relaxed),
+        2
+    );
+
+    // 6c. Zero-FP on QUIC v2 (`0x6b3343cf`, `pkt_type=0b01 -> 0xd3`), 1-RTT Short Header (`42B` Connection Migration), & Version-GREASE (`0x1a2a3a4a`)
+    let clean_q_ip = Ipv4Addr::new(91, 200, 12, 10);
+    let mut q_v2 = vec![0xd3u8; 1200];
+    q_v2[1..5].copy_from_slice(&0x6b33_43cfu32.to_be_bytes());
+    q_v2[5] = 8;
+    q_v2[14] = 8;
+    let mut u_qv2 = craft_ipv4_udp_packet(clean_q_ip, 60100, srv, 443, 52, &q_v2);
+    assert_eq!(
+        engine.process_packet(&mut u_qv2, &mut scratch, 5_100, |_, _| true),
+        NfVerdict::Accept
+    );
+    let short_1rtt = vec![0x43u8; 42]; // 1-RTT Short Header Connection Migration
+    let mut u_short = craft_ipv4_udp_packet(clean_q_ip, 60101, srv, 443, 52, &short_1rtt);
+    assert_eq!(
+        engine.process_packet(&mut u_short, &mut scratch, 5_105, |_, _| true),
+        NfVerdict::Accept
+    );
+    let mut q_grease = vec![0xc3u8; 64];
+    q_grease[1..5].copy_from_slice(&0x1a2a_3a4au32.to_be_bytes());
+    q_grease[5] = 8;
+    q_grease[14] = 8;
+    let mut u_grease = craft_ipv4_udp_packet(clean_q_ip, 60102, srv, 443, 52, &q_grease);
+    assert_eq!(
+        engine.process_packet(&mut u_grease, &mut scratch, 5_110, |_, _| true),
+        NfVerdict::Accept
+    );
+    assert_eq!(
+        engine
+            .metrics
+            .anomaly_undersized_quic_initial
+            .load(Ordering::Relaxed),
+        2,
+        "QUIC v2, 1-RTT Short Header, and Version-GREASE must produce 0% H24 false positives!"
+    );
+
+    // 6d. Verify all 4 QUIC Stratification profiles via Playbook (`Passthrough`, `MultiDecoy`, `FastFallbackTcp` IPv4 + IPv6)
+    let mut pb_quic = StrategyPlaybook::default();
+    pb_quic.rules.push(PlaybookRule {
+        cidr: "80.90.100.0/24".into(),
+        quic_profile: Some("passthrough".into()),
+        operator_pinned: true,
+        ..Default::default()
+    });
+    pb_quic.rules.push(PlaybookRule {
+        cidr: "80.90.101.0/24".into(),
+        quic_profile: Some("multi_decoy".into()),
+        operator_pinned: true,
+        ..Default::default()
+    });
+    pb_quic.rules.push(PlaybookRule {
+        cidr: "80.90.102.0/24".into(),
+        quic_profile: Some("fast_fallback_tcp".into()),
+        operator_pinned: true,
+        ..Default::default()
+    });
+    pb_quic.rules.push(PlaybookRule {
+        cidr: "2001:db8:99::/48".into(),
+        quic_profile: Some("fast_fallback_tcp".into()),
+        operator_pinned: true,
+        ..Default::default()
+    });
+    engine
+        .heuristics
+        .apply_playbook(pb_quic, false, None)
+        .unwrap();
+
+    let mut valid_q1 = vec![0xc3u8; 1200];
+    valid_q1[1..5].copy_from_slice(&0x0000_0001u32.to_be_bytes());
+    valid_q1[5] = 8;
+    valid_q1[14] = 8;
+
+    // Tier A: `Passthrough` -> 0 decoys injected, fast-path handoff on packet 2!
+    let pass_ip = Ipv4Addr::new(80, 90, 100, 5);
+    assert_eq!(
+        engine.heuristics.recommend_quic_profile(
+            IpAddr::V4(pass_ip),
+            &engine.config.read().unwrap().heuristics,
+            5_200
+        ),
+        QuicProfile::Passthrough
+    );
+    let mut u_pass_in = craft_ipv4_udp_packet(pass_ip, 61100, srv, 443, 54, &valid_q1);
+    let _ = engine.process_packet(&mut u_pass_in, &mut scratch, 5_200, |_, _| true);
+    let mut pass_decoys = 0usize;
+    let mut u_pass_out1 = craft_ipv4_udp_packet(srv, 443, pass_ip, 61100, 64, &valid_q1);
+    let _ = engine.process_packet(&mut u_pass_out1, &mut scratch, 5_205, |_, _| {
+        pass_decoys += 1;
+        true
+    });
+    let mut u_pass_out2 = craft_ipv4_udp_packet(srv, 443, pass_ip, 61100, 64, &valid_q1);
+    let v_pass_out2 = engine.process_packet(&mut u_pass_out2, &mut scratch, 5_206, |_, _| {
+        pass_decoys += 1;
+        true
+    });
+    assert_eq!(
+        pass_decoys, 0,
+        "QuicProfile::Passthrough must emit 0 decoys"
+    );
+    assert!(matches!(v_pass_out2, NfVerdict::AcceptWithMark { .. }));
+    assert_eq!(
+        engine
+            .metrics
+            .quic_passthrough_flows
+            .load(Ordering::Relaxed),
+        1
+    );
+
+    // Tier B: `MultiDecoy` -> 2 staggered decoys (`Version Negotiation 0x00000000` + `GREASE Initial 0x1a2a3a4a`)!
+    let multi_ip = Ipv4Addr::new(80, 90, 101, 5);
+    let mut u_multi_in = craft_ipv4_udp_packet(multi_ip, 61101, srv, 443, 52, &valid_q1);
+    let _ = engine.process_packet(&mut u_multi_in, &mut scratch, 5_300, |_, _| true);
+    let mut multi_injected: Vec<Vec<u8>> = Vec::new();
+    let mut u_multi_out = craft_ipv4_udp_packet(srv, 443, multi_ip, 61101, 64, &valid_q1);
+    let _ = engine.process_packet(&mut u_multi_out, &mut scratch, 5_305, |seg, _| {
+        multi_injected.push(seg.to_vec());
+        true
+    });
+    assert_eq!(
+        multi_injected.len(),
+        2,
+        "QuicProfile::MultiDecoy must emit 2 staggered decoys"
+    );
+    let m_vn = parse_ip_udp(&multi_injected[0]).unwrap();
+    let m_gr = parse_ip_udp(&multi_injected[1]).unwrap();
+    assert_eq!(
+        &multi_injected[0][m_vn.payload_offset + 1..m_vn.payload_offset + 5],
+        &[0, 0, 0, 0]
+    );
+    assert_eq!(
+        &multi_injected[1][m_gr.payload_offset + 1..m_gr.payload_offset + 5],
+        &[0x1a, 0x2a, 0x3a, 0x4a]
+    );
+    assert!(m_vn.ttl > m_gr.ttl);
+    assert_eq!(
+        engine
+            .metrics
+            .quic_multi_decoy_flows
+            .load(Ordering::Relaxed),
+        1
+    );
+
+    // Tier C: `FastFallbackTcp` on IPv4 (ICMPv4 Type=3 Code=3) AND IPv6 (ICMPv6 Type=1 Code=4)!
+    let fb4_ip = Ipv4Addr::new(80, 90, 102, 5);
+    let mut icmp4_pkts: Vec<Vec<u8>> = Vec::new();
+    let mut u_fb4 = craft_ipv4_udp_packet(fb4_ip, 61102, srv, 443, 52, &valid_q1);
+    assert_eq!(
+        engine.process_packet(&mut u_fb4, &mut scratch, 5_400, |seg, _| {
+            icmp4_pkts.push(seg.to_vec());
+            true
+        }),
+        NfVerdict::Drop
+    );
+    assert_eq!(icmp4_pkts.len(), 1);
+    assert_eq!(icmp4_pkts[0][9], 1); // IPPROTO_ICMP
+    assert_eq!(&icmp4_pkts[0][20..22], &[3, 3]);
+
+    let fb6_ip: Ipv6Addr = "2001:db8:99::42".parse().unwrap();
+    let mut icmp6_pkts: Vec<Vec<u8>> = Vec::new();
+    let mut u_fb6 = craft_ipv6_udp_packet(fb6_ip, 61103, srv6, 443, 52, false, &valid_q1);
+    assert_eq!(
+        engine.process_packet_ip(&mut u_fb6, &mut scratch, 5_410, |seg, _, _| {
+            icmp6_pkts.push(seg.to_vec());
+            true
+        }),
+        NfVerdict::Drop
+    );
+    assert_eq!(icmp6_pkts.len(), 1);
+    assert_eq!(icmp6_pkts[0][6], 58); // IPPROTO_ICMPV6
+    assert_eq!(&icmp6_pkts[0][40..42], &[1, 4]); // Type=1 (Dest Unreachable), Code=4 (Port Unreachable)
+    assert_eq!(
+        engine
+            .metrics
+            .quic_fast_fallback_flows
+            .load(Ordering::Relaxed),
+        2
+    );
+
+    let prom = engine.metrics.render_prometheus(0, 4, 0, 0);
+    assert!(prom.contains("frontier_dpi_anomalies_total{kind=\"synthetic_syn_options\"} 2"));
+    assert!(prom.contains("frontier_dpi_anomalies_total{kind=\"syn_window_anomaly\"} 2"));
+    assert!(prom.contains("frontier_dpi_anomalies_total{kind=\"transit_tls_alert_tamper\"} 2"));
+    assert!(prom.contains("frontier_dpi_anomalies_total{kind=\"split_scan_and_metronome\"} 2"));
+    assert!(prom.contains("frontier_dpi_anomalies_total{kind=\"impossible_os_stack\"} 2"));
+    assert!(prom.contains("frontier_dpi_anomalies_total{kind=\"undersized_quic_initial\"} 2"));
+    assert!(prom.contains("frontier_quic_stratified_flows_total{profile=\"multi_decoy\"} 1"));
+}
+
+#[test]
+fn test_security_and_logic_audit_regressions_all_fixes() {
+    use frontier::api::{KernelTelemetry, spawn_api_server};
+    use frontier::config::{
+        RuntimeConfigPatch, validate_alert_target_url, validate_telegram_bot_token,
+    };
+    use frontier::heuristics::{EnsembleSlot, PlaybookRule, StrategyPlaybook};
+    use frontier::neural::{QuantizedModelBundle, SocketContext};
+    use frontier::nfqueue::encode_nfq_verdict_into;
+    use frontier::packet::{
+        build_quic_udp_decoy_packet_ip, build_quic_version_neg_decoy_packet_ip,
+        build_tcp_decoy_segment_ip, craft_ipv4_udp_packet, parse_ip_tcp, parse_ip_udp,
+    };
+    use frontier::polymorph::HybridProfile;
+    use frontier::proxy_proto::encode_proxy_v1;
+
+    struct DummyNft;
+    impl KernelTelemetry for DummyNft {
+        fn is_nft_healthy(&self) -> bool {
+            true
+        }
+        fn read_syn_drops(&self) -> u64 {
+            0
+        }
+    }
+
+    // 1. Fix #1: Alert URL & Telegram token validation against curl `--config -` newline injection & SSRF
+    assert!(validate_alert_target_url("https://hooks.example.com/frontier").is_ok());
+    assert!(
+        validate_alert_target_url("https://hooks.example.com/x\noutput = \"/tmp/pwn\"").is_err()
+    );
+    assert!(validate_alert_target_url("file:///etc/passwd").is_err());
+    assert!(validate_alert_target_url("gopher://127.0.0.1:6379/_INFO").is_err());
+    assert!(validate_alert_target_url("http://169.254.169.254/latest/meta-data/").is_err());
+    assert!(validate_alert_target_url("http://metadata.google.internal/computeMetadata").is_err());
+    assert!(validate_alert_target_url("https://user:pass@hooks.example.com/w").is_err());
+    assert!(validate_telegram_bot_token("123456:ABC-DEF_789").is_ok());
+    assert!(validate_telegram_bot_token("123456:ABC\noutput = \"/tmp/x\"").is_err());
+    assert!(validate_telegram_bot_token("123456:ABC/../../etc").is_err());
+
+    let mut bad_cfg = AppConfig::default();
+    assert!(
+        bad_cfg
+            .apply_patch(RuntimeConfigPatch {
+                webhook_url: Some("https://ok.example.com/a\r\nconfig = \"/etc/shadow\"".into()),
+                ..Default::default()
+            })
+            .is_err()
+    );
+
+    // 2. Fix #3: Untrusted public WAN IP sending `PROXY TCP4 <victim_ip>` cannot spoof `effective_client_ip` or ban `<victim_ip>`
+    let mut cfg = AppConfig::default();
+    cfg.ban.non_tls_strikes = 1;
+    let engine = FrontierEngine::new(cfg);
+    let srv = Ipv4Addr::new(172, 28, 0, 10);
+    let attacker_wan = Ipv4Addr::new(45, 155, 205, 88);
+    let innocent_victim = Ipv4Addr::new(8, 8, 8, 8);
+    let mut scratch = vec![0u8; 4096];
+
+    let mut syn = craft_ipv4_tcp_packet(
+        attacker_wan,
+        51234,
+        srv,
+        443,
+        1_000,
+        0,
+        TCP_SYN,
+        64240,
+        52,
+        &[],
+        &[],
+    );
+    let _ = engine.process_packet(&mut syn, &mut scratch, 10, |_, _| true);
+    let mut sa = craft_ipv4_tcp_packet(
+        srv,
+        443,
+        attacker_wan,
+        51234,
+        5_000,
+        1_001,
+        TCP_SYN | TCP_ACK,
+        64240,
+        64,
+        &[],
+        &[],
+    );
+    let _ = engine.process_packet(&mut sa, &mut scratch, 12, |_, _| true);
+
+    let mut spoofed_pp = Vec::new();
+    encode_proxy_v1(
+        std::net::SocketAddr::new(IpAddr::V4(innocent_victim), 44444),
+        std::net::SocketAddr::new(IpAddr::V4(srv), 443),
+        &mut spoofed_pp,
+    );
+    spoofed_pp.extend_from_slice(b"GET /env HTTP/1.1\r\n\r\n");
+    let mut attack_pkt = craft_ipv4_tcp_packet(
+        attacker_wan,
+        51234,
+        srv,
+        443,
+        1_001,
+        5_001,
+        TCP_ACK | TCP_PSH,
+        502,
+        52,
+        &[],
+        &spoofed_pp,
+    );
+    assert_eq!(
+        engine.process_packet(&mut attack_pkt, &mut scratch, 15, |_, _| true),
+        NfVerdict::Drop
+    );
+    let now_u = frontier::ban::now_unix_ms();
+    assert!(
+        !engine
+            .bans
+            .is_banned_and_count(IpAddr::V4(innocent_victim), now_u),
+        "innocent third-party victim IP must NEVER be auto-banned via untrusted PROXY header!"
+    );
+    assert!(
+        engine
+            .bans
+            .is_banned_and_count(IpAddr::V4(attacker_wan), now_u),
+        "untrusted WAN attacker's own IP must receive the NonTlsPayload ban!"
+    );
+
+    // 3. Fix #4: `QuicProfile::FastFallbackTcp` anti-amplification (0 ICMP on 28B Version-Negotiation / Retry / Handshake!)
+    let mut pb_fb = StrategyPlaybook::default();
+    pb_fb.rules.push(PlaybookRule {
+        cidr: "80.95.10.0/24".into(),
+        quic_profile: Some("fast_fallback_tcp".into()),
+        operator_pinned: true,
+        ..Default::default()
+    });
+    engine
+        .heuristics
+        .apply_playbook(pb_fb, false, None)
+        .unwrap();
+    let spoof_src = Ipv4Addr::new(80, 95, 10, 44);
+    // 32-byte Version Negotiation (`ver = 0`) passes H24, hits FastFallbackTcp, MUST NOT emit raw ICMP!
+    let mut small_vn = [0u8; 32];
+    small_vn[0] = 0x80;
+    let mut u_small = craft_ipv4_udp_packet(spoof_src, 53000, srv, 443, 54, &small_vn);
+    let mut icmp_emitted = 0usize;
+    assert_eq!(
+        engine.process_packet(&mut u_small, &mut scratch, 100, |_, _| {
+            icmp_emitted += 1;
+            true
+        }),
+        NfVerdict::Drop
+    );
+    assert_eq!(
+        icmp_emitted, 0,
+        "undersized / non-Initial UDP packets must NEVER trigger raw ICMP amplification!"
+    );
+
+    // 4. Fix #6: Decoy builders return 0 on undersized `out_buf` (no slice panic) & NFQ verdict guards u16 overflow
+    let sample_tcp = craft_ipv4_tcp_packet(
+        srv,
+        443,
+        spoof_src,
+        53000,
+        1,
+        1,
+        TCP_ACK,
+        500,
+        64,
+        &[],
+        b"hello",
+    );
+    let m_tcp = parse_ip_tcp(&sample_tcp).unwrap();
+    let mut tiny_buf = [0u8; 16];
+    assert_eq!(
+        build_tcp_decoy_segment_ip(&sample_tcp, &m_tcp, 8, &mut tiny_buf),
+        (0, false)
+    );
+    let m_udp = parse_ip_udp(&u_small).unwrap();
+    assert_eq!(
+        build_quic_udp_decoy_packet_ip(&u_small, &m_udp, 8, &mut tiny_buf),
+        0
+    );
+    assert_eq!(
+        build_quic_version_neg_decoy_packet_ip(&u_small, &m_udp, 8, &mut tiny_buf),
+        0
+    );
+    let mut nfq_out = vec![0u8; 70_000];
+    let jumbo_payload = vec![0x45u8; 65_534];
+    let nfq_len = encode_nfq_verdict_into(
+        1,
+        1,
+        NfVerdict::AcceptAltered {
+            new_len: jumbo_payload.len(),
+        },
+        &jumbo_payload,
+        &mut nfq_out,
+    );
+    assert!(
+        nfq_len < 64,
+        "oversized >65531B payload must omit NFQA_PAYLOAD instead of wrapping u16!"
+    );
+
+    // 5. Fix #8: Stray 1-RTT Short Header packets without prior `Initial + Server Response` cannot close H11 QUIC breaker!
+    let brk_ip = Ipv4Addr::new(81, 22, 33, 44);
+    {
+        let hcfg = engine.config.read().unwrap().heuristics.clone();
+        engine
+            .heuristics
+            .observe_quic_stall(IpAddr::V4(brk_ip), &hcfg, 200);
+        engine
+            .heuristics
+            .observe_quic_stall(IpAddr::V4(brk_ip), &hcfg, 210);
+        engine
+            .heuristics
+            .observe_quic_stall(IpAddr::V4(brk_ip), &hcfg, 220);
+        assert!(
+            engine
+                .heuristics
+                .is_quic_circuit_open(IpAddr::V4(brk_ip), &hcfg, 225)
+        );
+    }
+    let short_hdr_spoof = [0x43u8; 40];
+    for i in 0..5u64 {
+        let mut u_sh =
+            craft_ipv4_udp_packet(brk_ip, 60000 + i as u16, srv, 443, 54, &short_hdr_spoof);
+        let _ = engine.process_packet(&mut u_sh, &mut scratch, 230 + i, |_, _| true);
+    }
+    {
+        let hcfg = engine.config.read().unwrap().heuristics.clone();
+        assert!(
+            engine
+                .heuristics
+                .is_quic_circuit_open(IpAddr::V4(brk_ip), &hcfg, 240),
+            "unauthenticated 1-RTT Short Header packets without bidirectional handshake must NOT reset H11 breaker!"
+        );
+    }
+
+    // 6. Fix #9: `HybridProfile::phases_mask()` excludes ensemble hybrids whose Phase-II `server_hello` strategy was vetoed by H21!
+    let h_stealth = HybridProfile::from_name("hybrid_stealth_h2").unwrap(); // MultiSlice (Phase I) + RecordGuillotine (Phase II)
+    assert_ne!(
+        h_stealth.phases_mask() & (1u16 << (ConcreteStrategy::RecordGuillotine as u8)),
+        0
+    );
+    let mut pb_ens = StrategyPlaybook::default();
+    pb_ens.rules.push(PlaybookRule {
+        cidr: "82.33.44.0/24".into(),
+        preferred_strategy: Some("hybrid_stealth_h2".into()),
+        ensemble: vec![
+            EnsembleSlot {
+                profile: "hybrid_stealth_h2".into(),
+                weight_pct: 90,
+            },
+            EnsembleSlot {
+                profile: "ccs_ack_gate".into(),
+                weight_pct: 10,
+            },
+        ],
+        ..Default::default()
+    });
+    engine
+        .heuristics
+        .apply_playbook(pb_ens, false, None)
+        .unwrap();
+    let ens_ip = IpAddr::V4(Ipv4Addr::new(82, 33, 44, 9));
+    {
+        let hcfg = engine.config.read().unwrap().heuristics.clone();
+        // Trigger 2x H21 Fatal TLS Alerts on Phase-II `RecordGuillotine` -> vetoes `RecordGuillotine`!
+        engine.heuristics.observe_transit_tls_alert_tamper(
+            ens_ip,
+            ConcreteStrategy::RecordGuillotine,
+            50,
+            &hcfg,
+            1_000,
+        );
+        assert!(engine.heuristics.observe_transit_tls_alert_tamper(
+            ens_ip,
+            ConcreteStrategy::RecordGuillotine,
+            50,
+            &hcfg,
+            1_400,
+        ));
+        // Even with a fresh playbook hwm, `hybrid_stealth_h2` contains vetoed `RecordGuillotine` in Phase II and MUST be skipped!
+        let mut pb_ens2 = engine.heuristics.playbook_snapshot();
+        pb_ens2.based_on_dec_hwm = engine.heuristics.current_dec_seq() + 10;
+        engine
+            .heuristics
+            .apply_playbook(pb_ens2, false, None)
+            .unwrap();
+        let dec = engine.heuristics.recommend_hybrid_route_ctx(
+            ens_ip,
+            frontier::packet::TcpOsClass::LinuxAndroid,
+            true,
+            true,
+            54,
+            7,
+            20,
+            true,
+            false,
+            &hcfg,
+            0x0fff,
+            &engine.neural,
+            1_500,
+        );
+        assert_ne!(
+            dec.hybrid.server_hello_strategy(),
+            ConcreteStrategy::RecordGuillotine,
+            "Ensemble Soft-Failover must exclude hybrids whose Phase-II ServerHello strategy is vetoed!"
+        );
+    }
+
+    // 7. Fix #10a: `frontier` API accepts >64 KiB (`~100 KiB`) Playbook JSON and returns 413 on >512 KiB!
+    let sd = Arc::new(AtomicBool::new(false));
+    let (api_addr, api_h) = spawn_api_server(
+        "127.0.0.1:0".parse().unwrap(),
+        Arc::clone(&engine),
+        Arc::new(DummyNft),
+        Arc::clone(&sd),
+    )
+    .unwrap();
+    let mut big_pb = StrategyPlaybook::default();
+    for i in 0..380u16 {
+        big_pb.rules.push(PlaybookRule {
+            cidr: format!("100.{}.{}.0/24", (i >> 8) & 0xff, i & 0xff),
+            preferred_strategy: Some("hybrid_cpe_shield".into()),
+            as_org: "Large Carrier Backbone Autonomous System Organization Name".into(),
+            ensemble: vec![
+                EnsembleSlot {
+                    profile: "hybrid_cpe_shield".into(),
+                    weight_pct: 70,
+                },
+                EnsembleSlot {
+                    profile: "record_guillotine".into(),
+                    weight_pct: 30,
+                },
+            ],
+            ..Default::default()
+        });
+    }
+    let big_json = serde_json::to_string(&big_pb).unwrap();
+    assert!(
+        big_json.len() > 75_000,
+        "expected > 64 KiB Playbook JSON, got {} B",
+        big_json.len()
+    );
+    let (st_big, _) = send_raw_http(
+        api_addr,
+        &format!(
+            "PUT /api/v1/playbook HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            big_json.len(),
+            big_json
+        ),
+    );
+    assert_eq!(
+        st_big, 200,
+        ">64 KiB 380-rule Playbook must succeed without truncation!"
+    );
+
+    let (st_413, _) = send_raw_http(
+        api_addr,
+        "PUT /api/v1/playbook HTTP/1.1\r\nHost: localhost\r\nContent-Length: 600000\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(st_413, 413);
+    sd.store(true, Ordering::Relaxed);
+    let _ = TcpStream::connect(api_addr);
+    api_h.join().unwrap();
+
+    // 8. Fix #11: One-way `FastPath` ClientHello IP_TTL/JA4 rotation from single OS cannot self-grant CGNAT immunity
+    let fp_spoof_ip = IpAddr::V4(Ipv4Addr::new(91, 200, 14, 77));
+    for (i, ttl) in [50u8, 51, 52, 53].into_iter().enumerate() {
+        engine.bans.record_fastpath_client_hello(
+            fp_spoof_ip,
+            frontier::packet::TcpOsClass::LinuxAndroid,
+            ttl,
+            i as u8,
+            86_400_000,
+            now_u,
+        );
+    }
+    assert!(
+        !engine.bans.has_human_immunity(fp_spoof_ip, now_u),
+        "one-way FastPath ClientHello TTL/JA4 rotation from a single OS must NOT grant CGNAT immunity!"
+    );
+
+    // 9. Fix #14: `NeuralEngine` seqlock 8x wraparound & bit-exact match between `infer_from_atomic_bank` and `CompiledInt8Model::infer_hot`
+    let ctx = SocketContext::default();
+    for step in 1..=8u64 {
+        let mut b = QuantizedModelBundle::physics_default();
+        b.version = step;
+        b.b_out[0] = (step as i16) * 7;
+        let compiled = b.compile().unwrap();
+        let expected = compiled.infer_hot(&ctx, 0x1234_5678);
+        engine.neural.apply_bundle(b, None).unwrap();
+        let actual = engine.neural.infer_hot(&ctx, 0x1234_5678);
+        assert_eq!(actual.profile_logits, expected.profile_logits);
+        assert_eq!(actual.knobs, expected.knobs);
+    }
+
+    // 10. Live-Traffic Refinements (AWS/Azure Windows Raw-SYN 64->128 H13, iOS 0-Byte Preconnect, & 122.88s RstGuard Shield Save):
+    // (a) Windows Cloud Raw-SYN Scanner (`SYN TTL=56` from raw Initial=64 -> host OS `RST TTL=119` from Windows Initial=128, delta=-63)
+    let win_cloud_scanner = Ipv4Addr::new(192, 0, 2, 61);
+    let mut raw64_syn = craft_ipv4_tcp_packet(
+        win_cloud_scanner,
+        54111,
+        srv,
+        443,
+        9000,
+        0,
+        TCP_SYN,
+        64240,
+        56,
+        &[],
+        &[],
+    );
+    assert_eq!(
+        engine.process_packet(&mut raw64_syn, &mut scratch, 60_000, |_, _| true),
+        NfVerdict::Accept
+    );
+    let h13_before = engine
+        .metrics
+        .anomaly_stateless_syn_scanner
+        .load(Ordering::Relaxed);
+    let mut win128_rst = craft_ipv4_tcp_packet(
+        win_cloud_scanner,
+        54111,
+        srv,
+        443,
+        9001,
+        1,
+        frontier::packet::TCP_RST,
+        0,
+        119,
+        &[],
+        &[],
+    );
+    assert_eq!(
+        engine.process_packet(&mut win128_rst, &mut scratch, 60_005, |_, _| true),
+        NfVerdict::Accept,
+        "Windows raw-SYN scanner OS RST must be accepted once to free HAProxy SYN_RECV while auto-banning IP!"
+    );
+    assert_eq!(
+        engine
+            .metrics
+            .anomaly_stateless_syn_scanner
+            .load(Ordering::Relaxed),
+        h13_before + 1
+    );
+    assert!(
+        engine
+            .bans
+            .is_banned_readonly(IpAddr::V4(win_cloud_scanner), frontier::ban::now_unix_ms()),
+        "Windows 64->128 raw-SYN cloud scanner must be auto-banned on packet #1!"
+    );
+
+    // (b) Safari/iOS speculative 0-byte TCP 3WHS preconnect (`SYN -> SYN+ACK -> ACK`, 0 ClientHello bytes)
+    let ios_ip = Ipv4Addr::new(203, 0, 113, 253);
+    let mut pre_syn = craft_ipv4_tcp_packet(
+        ios_ip,
+        54222,
+        srv,
+        443,
+        10_000,
+        0,
+        TCP_SYN,
+        65535,
+        55,
+        &[],
+        &[],
+    );
+    let mut pre_synack = craft_ipv4_tcp_packet(
+        srv,
+        443,
+        ios_ip,
+        54222,
+        20_000,
+        10_001,
+        TCP_SYN | TCP_ACK,
+        65535,
+        64,
+        &[],
+        &[],
+    );
+    let mut pre_ack = craft_ipv4_tcp_packet(
+        ios_ip,
+        54222,
+        srv,
+        443,
+        10_001,
+        20_001,
+        TCP_ACK,
+        65535,
+        55,
+        &[],
+        &[],
+    );
+    let _ = engine.process_packet(&mut pre_syn, &mut scratch, 70_000, |_, _| true);
+    let _ = engine.process_packet(&mut pre_synack, &mut scratch, 70_010, |_, _| true);
+    let _ = engine.process_packet(&mut pre_ack, &mut scratch, 70_040, |_, _| true);
+    let post_ch_before = engine
+        .metrics
+        .anomaly_post_ch_blackhole
+        .load(Ordering::Relaxed);
+    let _ = engine.sweep_expired_flows(100_000);
+    assert_eq!(
+        engine
+            .metrics
+            .anomaly_post_ch_blackhole
+            .load(Ordering::Relaxed),
+        post_ch_before,
+        "unused 0-byte speculative TCP 3WHS preconnect must not pollute post_ch_blackhole!"
+    );
+
+    // (c) Late (`122.88 s`) post-handshake forged middlebox `RST` blocked by `RstGuardTable` is a shield save (no causal strategy penalty!)
+    let mut cfg_zero_shape = AppConfig::default();
+    cfg_zero_shape.desync.sni_domains = vec!["example.com".into()];
+    cfg_zero_shape.desync.outbound_shaping_bytes = 0;
+    let rt_engine = FrontierEngine::new(cfg_zero_shape);
+    let rt_ip = Ipv4Addr::new(198, 51, 100, 75);
+    let rt_ch = build_client_hello_fixture("example.com", true, 64);
+    let rt_sh = vec![0x16, 0x03, 0x03, 0x00, 0x30, 0x02, 0x00, 0x00, 0x2c];
+    let mut rt_sh_full = rt_sh;
+    rt_sh_full.resize(53, 0xAA);
+    let mut rt_syn = craft_ipv4_tcp_packet(
+        rt_ip,
+        54333,
+        srv,
+        443,
+        30_000,
+        0,
+        TCP_SYN,
+        64240,
+        121,
+        &[],
+        &[],
+    );
+    let mut rt_synack = craft_ipv4_tcp_packet(
+        srv,
+        443,
+        rt_ip,
+        54333,
+        40_000,
+        30_001,
+        TCP_SYN | TCP_ACK,
+        64240,
+        64,
+        &[],
+        &[],
+    );
+    let mut rt_ch_pkt = craft_ipv4_tcp_packet(
+        rt_ip,
+        54333,
+        srv,
+        443,
+        30_001,
+        40_001,
+        TCP_ACK | TCP_PSH,
+        64240,
+        121,
+        &[],
+        &rt_ch,
+    );
+    let mut rt_sh_pkt = craft_ipv4_tcp_packet(
+        srv,
+        443,
+        rt_ip,
+        54333,
+        40_001,
+        30_001 + rt_ch.len() as u32,
+        TCP_ACK | TCP_PSH,
+        64240,
+        64,
+        &[],
+        &rt_sh_full,
+    );
+    let _ = rt_engine.process_packet(&mut rt_syn, &mut scratch, 1_000, |_, _| true);
+    let _ = rt_engine.process_packet(&mut rt_synack, &mut scratch, 1_010, |_, _| true);
+    let _ = rt_engine.process_packet(&mut rt_ch_pkt, &mut scratch, 1_040, |_, _| true);
+    let _ = rt_engine.process_packet(&mut rt_sh_pkt, &mut scratch, 1_050, |_, _| true);
+    let dec_before = rt_engine.heuristics.recent_decisions().len();
+    let mut rt_keepalive_rst = craft_ipv4_tcp_packet(
+        rt_ip,
+        54333,
+        srv,
+        443,
+        30_001 + rt_ch.len() as u32,
+        40_001 + rt_sh_full.len() as u32,
+        frontier::packet::TCP_RST,
+        0,
+        53,
+        &[],
+        &[],
+    );
+    assert_eq!(
+        rt_engine.process_packet(&mut rt_keepalive_rst, &mut scratch, 123_930, |_, _| true),
+        NfVerdict::Drop,
+        "RstGuardTable must NF_DROP 122.88s middlebox RST injection!"
+    );
+    assert_eq!(
+        rt_engine.heuristics.recent_decisions().len(),
+        dec_before,
+        "late (>10s) blocked post-handshake RST shield save must NOT penalize or rotate the proven handshake strategy!"
+    );
+}

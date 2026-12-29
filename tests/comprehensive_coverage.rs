@@ -28,6 +28,9 @@ fn test_engine_all_branches_probers_stalls_blackholes_and_safety_valve() {
     cfg.heuristics.syn_burst_threshold = 3;
     cfg.heuristics.hole_stall_retransmits = 2;
     cfg.ban.auto_ban_enabled = false;
+    cfg.proxy_protocol
+        .trusted_cidrs
+        .push("93.184.216.34/32".into());
     let engine = FrontierEngine::new(cfg);
 
     let target_ip = Ipv4Addr::new(172, 28, 0, 10);
@@ -872,6 +875,9 @@ fn test_server_hello_fallback_split_proxy_header_and_ipv6_ext_headers() {
 
     let mut cfg = AppConfig::default();
     cfg.desync.randomize = false;
+    cfg.proxy_protocol
+        .trusted_cidrs
+        .push("93.184.216.50/32".into());
     let engine = FrontierEngine::new(cfg);
     let mut scratch = vec![0u8; 4096];
     let client_ip = Ipv4Addr::new(93, 184, 216, 50);
@@ -1823,6 +1829,8 @@ fn test_v100_all_seven_12_of_10_heuristics_h6_to_h12() {
         let lte_ip = Ipv4Addr::new(31, 173, 80, 44);
         let mut quic_init = vec![0xc3; 1200];
         quic_init[1..5].copy_from_slice(&1u32.to_be_bytes());
+        quic_init[5] = 8; // RFC 9000 §17.2 DCID length <= 20
+        quic_init[14] = 8; // RFC 9000 §17.2 SCID length <= 20
 
         for attempt in 0..3u16 {
             let qp = 62000 + attempt;
@@ -2391,6 +2399,8 @@ fn test_v040_killer_features_ja4_cloaking_ttl_paws_decoy_quic_udp_cgnat_immunity
         let qport = 61000;
         let mut quic_init = vec![0xc3; 1200]; // QUIC v1 Long Header Initial
         quic_init[1..5].copy_from_slice(&0x0000_0001u32.to_be_bytes());
+        quic_init[5] = 8;
+        quic_init[14] = 8;
         let mut in_udp = craft_ipv4_udp_packet(quic_client, qport, target_ip, 443, 52, &quic_init);
         assert_eq!(
             engine.process_packet(&mut in_udp, &mut scratch, 50, |_, _| true),

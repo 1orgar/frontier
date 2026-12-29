@@ -59,6 +59,47 @@ pub enum QuicMode {
     FastFallbackTcp,
 }
 
+/// Per-ASN / BGP / `/24` stratified `QUIC / UDP :443` handling profile (`v1.2.0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum QuicProfile {
+    /// Clean short-IX / residential fiber route (`0` decoys, instant `ct_bypass` mark on first `1-RTT` Short Header).
+    Passthrough,
+    /// Standard single calibrated TTL-scoped GREASE-Version QUIC decoy on outbound Server Initial.
+    #[default]
+    StandardDecoy,
+    /// Multi-decoy flight (`Version Negotiation 0x0000_0000` + `GREASE Initial 0x1a2a3a4a` at staggered `d_ttl` & `d_ttl - 1`)
+    /// protecting `QUIC Initial` across stateful transit HKDF initial-salt trackers.
+    MultiDecoy,
+    /// Instant `0 ms` RFC 792 / RFC 4443 `ICMP / ICMPv6 Port Unreachable` on `QUIC Initial` so browsers
+    /// switch immediately to protected `TCP / HTTP/2` on UDP-blackholed mobile / Split-TCP routes.
+    FastFallbackTcp,
+}
+
+impl QuicProfile {
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Passthrough => "passthrough",
+            Self::StandardDecoy => "standard_decoy",
+            Self::MultiDecoy => "multi_decoy",
+            Self::FastFallbackTcp => "fast_fallback_tcp",
+        }
+    }
+
+    pub fn from_name(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "passthrough" | "pass" => Some(Self::Passthrough),
+            "standard_decoy" | "standard-decoy" | "protect" => Some(Self::StandardDecoy),
+            "multi_decoy" | "multi-decoy" => Some(Self::MultiDecoy),
+            "fast_fallback_tcp" | "fast-fallback-tcp" | "fallback_tcp" => {
+                Some(Self::FastFallbackTcp)
+            }
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Parser)]
 #[command(
     name = "frontier",
@@ -351,6 +392,9 @@ pub struct AlertsConfig {
 pub struct ProxyProtocolConfig {
     /// Parse inbound HAProxy PROXY protocol v1 & v2 headers ahead of TLS ClientHello.
     pub parse_inbound: bool,
+    /// Explicit trusted proxy source CIDRs allowed to supply inbound PROXY v1/v2 headers (HAProxy spec §2.7).
+    /// Packets from untrusted public IPs are never allowed to override `effective_client_ip`.
+    pub trusted_cidrs: Vec<String>,
     /// Optional userspace L4 TCP relay mode with outbound PROXY v1/v2 emission & randomized writes.
     pub relay: L4RelayConfig,
 }
@@ -667,6 +711,15 @@ impl Default for ProxyProtocolConfig {
     fn default() -> Self {
         Self {
             parse_inbound: true,
+            trusted_cidrs: vec![
+                "127.0.0.0/8".to_string(),
+                "10.0.0.0/8".to_string(),
+                "100.64.0.0/10".to_string(),
+                "172.16.0.0/12".to_string(),
+                "192.168.0.0/16".to_string(),
+                "::1/128".to_string(),
+                "fc00::/7".to_string(),
+            ],
             relay: L4RelayConfig::default(),
         }
     }
@@ -798,6 +851,26 @@ impl AppConfig {
         parse_ban_ttl_secs(&self.ban.auto_ban_ttl)?;
         parse_duration_str(&self.ban.strike_window)?;
         parse_duration_str(&self.ban.cgnat_immunity_ttl)?;
+        for cidr in &self.proxy_protocol.trusted_cidrs {
+            crate::ban::IpNet::parse(cidr)
+                .map_err(|e| format!("invalid proxy_protocol.trusted_cidrs `{cidr}`: {e}"))?;
+        }
+        if let Some(ref url) = self.alerts.webhook_url
+            && !url.trim().is_empty()
+        {
+            validate_alert_target_url(url)?;
+        }
+        if let Some(ref tok) = self.alerts.telegram_bot_token
+            && !tok.trim().is_empty()
+            && tok != "***"
+        {
+            validate_telegram_bot_token(tok)?;
+        }
+        if let Some(ref chat) = self.alerts.telegram_chat_id
+            && !chat.trim().is_empty()
+        {
+            validate_telegram_chat_id(chat)?;
+        }
         Ok(())
     }
 
@@ -1035,6 +1108,72 @@ impl AppConfig {
         *self = next;
         Ok(())
     }
+}
+
+/// Validates alert/Telegram target URLs against `curl --config -` newline/directive injection,
+/// non-HTTP(S) schemes (`file://`, `gopher://`, `dict://`), userinfo `@` tricks, and cloud metadata / link-local SSRF.
+pub fn validate_alert_target_url(raw: &str) -> Result<(), String> {
+    let url = raw.trim();
+    if url.is_empty() || url.len() > 2048 {
+        return Err("alert target URL must be 1..=2048 chars".into());
+    }
+    if url != raw || url.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err("alert target URL must not contain whitespace or control characters".into());
+    }
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .ok_or_else(|| "alert target URL must start with https:// or http://".to_string())?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return Err("alert target URL contains invalid host or userinfo `@`".into());
+    }
+    let host = if let Some(bracketed) = authority.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    let host_lc = host.to_ascii_lowercase();
+    if host_lc.is_empty()
+        || host_lc == "0.0.0.0"
+        || host_lc == "::"
+        || host_lc == "metadata.google.internal"
+        || host_lc.starts_with("169.254.")
+        || host_lc.starts_with("fe80:")
+    {
+        return Err(format!(
+            "alert target host `{host}` is forbidden (link-local / cloud metadata SSRF guard)"
+        ));
+    }
+    Ok(())
+}
+
+pub fn validate_telegram_bot_token(raw: &str) -> Result<(), String> {
+    let tok = raw.trim();
+    if tok.is_empty()
+        || tok.len() > 128
+        || tok != raw
+        || !tok
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'-'))
+    {
+        return Err("telegram_bot_token contains invalid characters or whitespace".into());
+    }
+    Ok(())
+}
+
+pub fn validate_telegram_chat_id(raw: &str) -> Result<(), String> {
+    let chat = raw.trim();
+    if chat.is_empty()
+        || chat.len() > 64
+        || chat != raw
+        || !chat
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'@'))
+    {
+        return Err("telegram_chat_id contains invalid characters".into());
+    }
+    Ok(())
 }
 
 /// Parses a ban TTL string where `"0"`, `"0s"`, or `"permanent"` denotes an indefinite (`0` sec) ban.

@@ -8,10 +8,12 @@ use std::sync::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 
 use crate::ban::{IpNet, now_unix_ms};
-use crate::config::HeuristicsConfig;
+use crate::config::{HeuristicsConfig, QuicProfile};
+use crate::neural::{NeuralEngine, SocketContext, ViterbiRegime};
 use crate::packet::TcpOsClass;
 use crate::polymorph::{
-    ALL_STRATEGIES_MASK, ANTI_FREEZE_MASK, ConcreteStrategy, FastRng, NUM_STRATEGIES,
+    ALL_STRATEGIES_MASK, ANTI_FREEZE_MASK, ConcreteStrategy, FastRng, HybridProfile, MicroKnobs,
+    MicroKnobsConfig, NUM_PROFILES, NUM_STRATEGIES,
 };
 
 const MAX_TRACKED_SUBNETS: usize = 2048;
@@ -24,6 +26,8 @@ const REPLAY_SLOTS_PER_SHARD: usize = 128;
 const REPLAY_WINDOW_MS: u64 = 120_000;
 const ANOMALY_SNI_RING_CAP: usize = 16;
 const CORRELATED_PROBE_WINDOW_MS: u64 = 15_000;
+const METRONOME_SETS: usize = 32;
+const METRONOME_WAYS: usize = 4;
 
 /// Unix-epoch persistence & operational reflex TTL matrix:
 /// - `LOCAL_VETO_TTL_MS`: 6 hours quarantine for an arm that failed repeatedly on a subnet
@@ -151,6 +155,12 @@ pub enum DpiAnomalyKind {
     SpoofedPayloadAckDesync,
     CoordinatedFollowupProbe,
     IncompleteChDripScanner,
+    SyntheticSynOptions,
+    SynWindowAnomaly,
+    TransitTlsAlertTamper,
+    SplitScanAndMetronome,
+    ImpossibleOsStack,
+    UndersizedQuicInitial,
 }
 
 impl DpiAnomalyKind {
@@ -174,6 +184,12 @@ impl DpiAnomalyKind {
             Self::SpoofedPayloadAckDesync => "ack_ahead_of_snd_nxt",
             Self::CoordinatedFollowupProbe => "correlated_followup_probe",
             Self::IncompleteChDripScanner => "incomplete_ch_drip",
+            Self::SyntheticSynOptions => "synthetic_syn_options",
+            Self::SynWindowAnomaly => "syn_window_anomaly",
+            Self::TransitTlsAlertTamper => "transit_tls_alert_tamper",
+            Self::SplitScanAndMetronome => "split_scan_and_metronome",
+            Self::ImpossibleOsStack => "impossible_os_stack",
+            Self::UndersizedQuicInitial => "undersized_quic_initial",
         }
     }
 }
@@ -302,6 +318,16 @@ pub fn causal_fallback_chain(
                 ConcreteStrategy::RecordGuillotine,
             ],
             TINY_WIN_CLASS,
+        ),
+        // Transit middlebox corrupted/injected into Phase II ServerHello flight causing Fatal TLS Alert (H21) -> Guillotine / Gate!
+        DpiAnomalyKind::TransitTlsAlertTamper => (
+            &[
+                ConcreteStrategy::RecordGuillotine,
+                ConcreteStrategy::CcsAckGate,
+                ConcreteStrategy::PawsTeardown,
+                ConcreteStrategy::InorderRecordStep,
+            ],
+            1 << (ConcreteStrategy::SingleHole as u8),
         ),
         _ => (
             &[
@@ -468,6 +494,13 @@ fn expand_decision_slot(slot: &CompactDecisionSlot) -> StrategyDecisionRecord {
     }
 }
 
+/// Weighted co-optimal member inside a `PlaybookRule` strategy ensemble (`Top-3 + Canary`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EnsembleSlot {
+    pub profile: String,
+    pub weight_pct: u8,
+}
+
 /// Rule synthesized by `frontier-analytics` (from ClickHouse) or manually pinned by an operator.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PlaybookRule {
@@ -488,6 +521,21 @@ pub struct PlaybookRule {
     pub allowed_strategies_mask: u16,
     #[serde(default)]
     pub preferred_strategy: Option<String>,
+    /// Weighted co-optimal strategy/hybrid ensemble (`2..=3` members) defeating statistical monoculture & enabling soft-failover.
+    #[serde(default)]
+    pub ensemble: Vec<EnsembleSlot>,
+    /// Canary exploration budget (`0..=10%`, typically `2%`) refreshing unvetoed profiles in ClickHouse.
+    #[serde(default)]
+    pub canary_pct: u8,
+    /// Decoded `HMM + Viterbi` hidden carrier transit regime (`transparent`, `tls_record_parser`, `active_injector`, etc.).
+    #[serde(default)]
+    pub viterbi_regime: Option<String>,
+    /// Stratified `QUIC / UDP :443` profile (`passthrough`, `standard_decoy`, `multi_decoy`, `fast_fallback_tcp`).
+    #[serde(default)]
+    pub quic_profile: Option<String>,
+    /// Synthesized dynamic micro-parameters (`SYN+ACK` window, RTT pace scale, shaping budget, decoy margin, frame profile).
+    #[serde(default)]
+    pub knobs_hint: Option<MicroKnobsConfig>,
     #[serde(default)]
     pub force_128k_boost: bool,
     /// Manual operator pin (`true` = overrides bandit & analytics auto-sync).
@@ -548,6 +596,14 @@ struct CompiledPlaybookRule {
     prefix_len: u8,
     allowed_mask: u16,
     preferred: Option<ConcreteStrategy>,
+    preferred_hybrid: Option<HybridProfile>,
+    ensemble_profiles: [HybridProfile; 3],
+    ensemble_weights: [u8; 3],
+    ensemble_len: u8,
+    canary_pct: u8,
+    regime: ViterbiRegime,
+    quic_profile: Option<QuicProfile>,
+    knobs_hint: Option<MicroKnobs>,
     force_128k_boost: bool,
     operator_pinned: bool,
     expires_unix_ms: u64,
@@ -568,6 +624,27 @@ struct AnomalySniTrace {
     sni_hash: u64,
     victim_subnet: SubnetKey,
     seen_ms: u64,
+}
+
+#[derive(Clone, Copy)]
+struct MetronomeSlot {
+    active: bool,
+    ip: IpAddr,
+    last_syn_ms: u64,
+    last_delta_ms: u16,
+    streak: u8,
+}
+
+impl Default for MetronomeSlot {
+    fn default() -> Self {
+        Self {
+            active: false,
+            ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            last_syn_ms: 0,
+            last_delta_ms: 0,
+            streak: 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -646,6 +723,9 @@ struct SubnetProfile {
     min_synack_win: u16,
     min_synack_win_until_unix_ms: u64,
     quic_consecutive_stalls: u8,
+    quic_total_stalls: u16,
+    quic_successes: u32,
+    tls_alert_hits: u8,
     quic_breaker_until_ms: u64,
     quic_breaker_until_unix_ms: u64,
     last_dec_seq: u64,
@@ -681,6 +761,9 @@ impl SubnetProfile {
             min_synack_win: 0,
             min_synack_win_until_unix_ms: 0,
             quic_consecutive_stalls: 0,
+            quic_total_stalls: 0,
+            quic_successes: 0,
+            tls_alert_hits: 0,
             quic_breaker_until_ms: 0,
             quic_breaker_until_unix_ms: 0,
             last_dec_seq: 0,
@@ -1096,6 +1179,8 @@ struct PersistedReflexFile {
 pub struct SubnetTelemetry {
     pub subnet: String,
     pub preferred_strategy: ConcreteStrategy,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_hybrid: Option<&'static str>,
     pub anomaly_score: u32,
     pub successes: u32,
     pub failures: u32,
@@ -1130,12 +1215,13 @@ struct InnerHeuristics {
     anomaly_sni_cursor: usize,
 }
 
-/// Proactive DPI anomaly detector (`H1–H13`), per-`/24` (IPv4) / per-`/48` (IPv6) polymorphic bandit controller,
+/// Proactive DPI anomaly detector (`H1–H24`), per-`/24` (IPv4) / per-`/48` (IPv6) polymorphic bandit controller,
 /// persistent operational reflex (`reflex-state.json`), and L2 `StrategyPlaybook` executor.
 pub struct HeuristicsEngine {
     inner: Mutex<InnerHeuristics>,
     playbook: RwLock<CompiledPlaybookState>,
     replay_shards: Box<[Mutex<[ReplaySlot; REPLAY_SLOTS_PER_SHARD]>; REPLAY_SHARDS]>,
+    metronome_sets: Box<[Mutex<[MetronomeSlot; METRONOME_WAYS]>; METRONOME_SETS]>,
     threat_level: AtomicU8,
     dec_seq: AtomicU64,
     dirty: AtomicBool,
@@ -1165,6 +1251,9 @@ impl HeuristicsEngine {
             }),
             replay_shards: Box::new(std::array::from_fn(|_| {
                 Mutex::new([ReplaySlot::default(); REPLAY_SLOTS_PER_SHARD])
+            })),
+            metronome_sets: Box::new(std::array::from_fn(|_| {
+                Mutex::new([MetronomeSlot::default(); METRONOME_WAYS])
             })),
             threat_level: AtomicU8::new(0),
             dec_seq: AtomicU64::new(0),
@@ -1477,6 +1566,21 @@ impl HeuristicsEngine {
                     && norm_mask(prev.allowed_strategies_mask)
                         == norm_mask(rule.allowed_strategies_mask)
                     && prev.force_128k_boost == rule.force_128k_boost
+                    && prev.canary_pct == rule.canary_pct
+                    && prev
+                        .viterbi_regime
+                        .as_deref()
+                        .unwrap_or("")
+                        .trim()
+                        .eq_ignore_ascii_case(rule.viterbi_regime.as_deref().unwrap_or("").trim())
+                    && prev
+                        .quic_profile
+                        .as_deref()
+                        .unwrap_or("")
+                        .trim()
+                        .eq_ignore_ascii_case(rule.quic_profile.as_deref().unwrap_or("").trim())
+                    && prev.ensemble == rule.ensemble
+                    && prev.knobs_hint == rule.knobs_hint
                 {
                     rule.expires_unix_ms = prev.expires_unix_ms;
                 }
@@ -1514,7 +1618,8 @@ impl HeuristicsEngine {
             .filter(|s| !s.is_empty())
         {
             Some(name) => Some(
-                ConcreteStrategy::from_name(name)
+                HybridProfile::from_name(name)
+                    .map(HybridProfile::primary_strategy)
                     .ok_or_else(|| format!("unknown global_preferred_strategy `{name}`"))?,
             ),
             None => None,
@@ -1532,18 +1637,52 @@ impl HeuristicsEngine {
                 IpNet::V4 { prefix, .. } => prefix,
                 IpNet::V6 { prefix, .. } => prefix,
             };
-            let preferred = match rule
+            let preferred_hybrid = match rule
                 .preferred_strategy
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
                 Some(name) => Some(
-                    ConcreteStrategy::from_name(name)
+                    HybridProfile::from_name(name)
                         .ok_or_else(|| format!("unknown playbook strategy `{name}`"))?,
                 ),
                 None => None,
             };
+            let preferred = preferred_hybrid.map(HybridProfile::primary_strategy);
+
+            let mut ensemble_profiles = [HybridProfile::default(); 3];
+            let mut ensemble_weights = [0u8; 3];
+            let mut ensemble_len = 0usize;
+            for slot in rule.ensemble.iter().take(3) {
+                if slot.weight_pct == 0 {
+                    continue;
+                }
+                let hp = HybridProfile::from_name(&slot.profile)
+                    .ok_or_else(|| format!("unknown ensemble profile `{}`", slot.profile))?;
+                ensemble_profiles[ensemble_len] = hp;
+                ensemble_weights[ensemble_len] = slot.weight_pct;
+                ensemble_len += 1;
+            }
+            let regime = rule
+                .viterbi_regime
+                .as_deref()
+                .and_then(ViterbiRegime::from_name)
+                .unwrap_or(ViterbiRegime::Transparent);
+            let quic_profile = match rule
+                .quic_profile
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(name) => Some(
+                    QuicProfile::from_name(name)
+                        .ok_or_else(|| format!("unknown playbook quic_profile `{name}`"))?,
+                ),
+                None => None,
+            };
+            let knobs_hint = rule.knobs_hint.map(MicroKnobs::from);
+
             if !rule.operator_pinned && rule.expires_unix_ms == 0 {
                 rule.expires_unix_ms = now_unix.saturating_add(DEFAULT_PLAYBOOK_TTL_MS);
             }
@@ -1556,6 +1695,14 @@ impl HeuristicsEngine {
                     rule.allowed_strategies_mask & ALL_STRATEGIES_MASK
                 },
                 preferred,
+                preferred_hybrid,
+                ensemble_profiles,
+                ensemble_weights,
+                ensemble_len: ensemble_len as u8,
+                canary_pct: rule.canary_pct.min(25),
+                regime,
+                quic_profile,
+                knobs_hint,
                 force_128k_boost: rule.force_128k_boost,
                 operator_pinned: rule.operator_pinned,
                 expires_unix_ms: rule.expires_unix_ms,
@@ -1731,7 +1878,9 @@ impl HeuristicsEngine {
                 && (is_new || entry.arms[entry.preferred as usize].successes == 0)
             {
                 entry.preferred = pref;
-                if is_new {
+                if entry.arms[pref as usize].successes == 0
+                    && entry.arms[pref as usize].failures == 0
+                {
                     entry.warm_seeded = true;
                 }
             }
@@ -1745,7 +1894,9 @@ impl HeuristicsEngine {
                 && (is_new || entry.arms[entry.preferred as usize].successes == 0)
             {
                 entry.preferred = g_pref;
-                if is_new {
+                if entry.arms[g_pref as usize].successes == 0
+                    && entry.arms[g_pref as usize].failures == 0
+                {
                     entry.warm_seeded = true;
                 }
             }
@@ -1753,6 +1904,527 @@ impl HeuristicsEngine {
 
         // 12-arm UCB1 selection within `eff_mask`
         entry.select_best_strategy(eff_mask, nonce)
+    }
+}
+
+/// Consolidated single-lock routing & micro-parameter snapshot returned on `SYN+ACK` and `ClientHello`.
+#[derive(Debug, Clone, Copy)]
+pub struct HybridRouteDecision {
+    pub hybrid: HybridProfile,
+    pub knobs: MicroKnobs,
+    pub pep_mode: bool,
+    pub boost_128k: bool,
+    pub decoy_suppressed: bool,
+    pub min_synack_floor: u16,
+}
+
+impl HeuristicsEngine {
+    /// Zero-allocation v1.2.0 selector uniting:
+    /// 1. 4-Phase Composable Hybrid Profiles (`HybridProfile`) with Cross-Phase Physical Invariants,
+    /// 2. Weighted Strategy Ensembles (`Top-3 + Canary`) with instant Soft-Failover against local 6h vetoes,
+    /// 3. `Int8 Residual NeuralEngine` socket-context scoring & dynamic `MicroKnobs(u64)` synthesis.
+    #[allow(clippy::too_many_arguments)]
+    pub fn recommend_hybrid_profile(
+        &self,
+        client_ip: IpAddr,
+        os: TcpOsClass,
+        has_tsopt: bool,
+        has_sack: bool,
+        syn_ttl: u8,
+        client_wscale: u8,
+        cfg: &HeuristicsConfig,
+        enabled_mask: u16,
+        neural: &NeuralEngine,
+        now_ms: u64,
+    ) -> (HybridProfile, MicroKnobs) {
+        let dec = self.recommend_hybrid_route_ctx(
+            client_ip,
+            os,
+            has_tsopt,
+            has_sack,
+            syn_ttl,
+            client_wscale,
+            0,
+            true,
+            false,
+            cfg,
+            enabled_mask,
+            neural,
+            now_ms,
+        );
+        (dec.hybrid, dec.knobs)
+    }
+
+    /// Single-lock context-aware hybrid route + `MicroKnobs` evaluator (`0` redundant `Mutex` roundtrips).
+    #[allow(clippy::too_many_arguments)]
+    pub fn recommend_hybrid_route_ctx(
+        &self,
+        client_ip: IpAddr,
+        os: TcpOsClass,
+        has_tsopt: bool,
+        has_sack: bool,
+        syn_ttl: u8,
+        client_wscale: u8,
+        measured_rtt_ms: u16,
+        has_h2_alpn: bool,
+        has_ech: bool,
+        cfg: &HeuristicsConfig,
+        enabled_mask: u16,
+        neural: &NeuralEngine,
+        now_ms: u64,
+    ) -> HybridRouteDecision {
+        let nonce = self.rng.next_u64();
+        let now_unix = now_unix_ms();
+        let base_mask = if (enabled_mask & ALL_STRATEGIES_MASK) == 0 {
+            ALL_STRATEGIES_MASK
+        } else {
+            enabled_mask & ALL_STRATEGIES_MASK
+        };
+        let (pb_match, pb_hwm, global_mask, global_pref) =
+            self.match_playbook_hot(client_ip, now_unix);
+
+        let prefix = SubnetKey::from_ip(client_ip);
+        // Single-lock read/update of SubnetProfile + UCB1 fallback arm selection (`0` extra locks!)
+        let (
+            pep_mode,
+            boost_128k,
+            decoy_suppressed,
+            min_synack_floor,
+            avg_rtt_ms,
+            veto_mask,
+            local_fresher,
+            ucb_fallback_strat,
+        ) = {
+            let mut guard = self.inner.lock().unwrap();
+            if cfg.enabled && cfg.subnet_bandit {
+                let is_new = !guard.subnets.contains_key(&prefix);
+                let entry =
+                    Self::get_or_insert_subnet(&mut guard.subnets, prefix, now_ms, now_unix, nonce);
+                entry.apply_time_decay(now_ms);
+                entry.refresh_unix_ttls(now_unix);
+                entry.last_seen_ms = now_ms;
+                entry.last_seen_unix_ms = now_unix;
+                entry.touch_member(client_ip, 0, 0, 0, now_ms);
+
+                let v_mask = entry.active_veto_mask(now_unix);
+                let mut eff_mask = if (base_mask & !v_mask) != 0 {
+                    base_mask & !v_mask
+                } else {
+                    base_mask
+                };
+
+                if let Some(ref rule) = pb_match {
+                    let fresher = entry.last_dec_seq > pb_hwm;
+                    let pb_m = eff_mask & rule.allowed_mask;
+                    if pb_m != 0 {
+                        eff_mask = pb_m;
+                    }
+                    if rule.force_128k_boost && !entry.byte_freeze_boost {
+                        entry.byte_freeze_boost = true;
+                        entry.boost_until_unix_ms = now_unix.saturating_add(BOOST_128K_TTL_MS);
+                    }
+                    if let Some(pref) = rule.preferred
+                        && !fresher
+                        && (eff_mask & (1u16 << (pref as u8))) != 0
+                        && (is_new || entry.arms[entry.preferred as usize].successes == 0)
+                    {
+                        entry.preferred = pref;
+                        if entry.arms[pref as usize].successes == 0
+                            && entry.arms[pref as usize].failures == 0
+                        {
+                            entry.warm_seeded = true;
+                        }
+                    }
+                } else if entry.last_dec_seq == 0 {
+                    let g_int = eff_mask & global_mask;
+                    if g_int != 0 {
+                        eff_mask = g_int;
+                    }
+                    if let Some(g_pref) = global_pref
+                        && (eff_mask & (1u16 << (g_pref as u8))) != 0
+                        && (is_new || entry.arms[entry.preferred as usize].successes == 0)
+                    {
+                        entry.preferred = g_pref;
+                        if entry.arms[g_pref as usize].successes == 0
+                            && entry.arms[g_pref as usize].failures == 0
+                        {
+                            entry.warm_seeded = true;
+                        }
+                    }
+                }
+
+                let min_floor = if entry.min_synack_win_until_unix_ms > now_unix {
+                    entry.min_synack_win
+                } else {
+                    0
+                };
+                (
+                    entry.pep_mode,
+                    entry.byte_freeze_boost
+                        || pb_match.as_ref().is_some_and(|r| r.force_128k_boost),
+                    entry.decoy_suppressed,
+                    min_floor,
+                    entry.avg_rtt_ms,
+                    v_mask,
+                    entry.last_dec_seq > pb_hwm && entry.causal_override,
+                    entry.select_best_strategy(eff_mask, nonce),
+                )
+            } else if let Some(prof) = guard.subnets.get_mut(&prefix) {
+                prof.refresh_unix_ttls(now_unix);
+                let min_floor = if prof.min_synack_win_until_unix_ms > now_unix {
+                    prof.min_synack_win
+                } else {
+                    0
+                };
+                (
+                    prof.pep_mode,
+                    prof.byte_freeze_boost || pb_match.as_ref().is_some_and(|r| r.force_128k_boost),
+                    prof.decoy_suppressed,
+                    min_floor,
+                    prof.avg_rtt_ms,
+                    prof.active_veto_mask(now_unix),
+                    prof.last_dec_seq > pb_hwm && prof.causal_override,
+                    SubnetProfile::pick_from_mask(base_mask, nonce),
+                )
+            } else {
+                (
+                    false,
+                    pb_match.as_ref().is_some_and(|r| r.force_128k_boost),
+                    false,
+                    0,
+                    0,
+                    0,
+                    false,
+                    SubnetProfile::pick_from_mask(base_mask, nonce),
+                )
+            }
+        };
+
+        let eff_rtt = if measured_rtt_ms > 0 {
+            measured_rtt_ms
+        } else {
+            avg_rtt_ms
+        };
+        let regime = pb_match.as_ref().map(|r| r.regime).unwrap_or(if pep_mode {
+            ViterbiRegime::SplitTcpPep
+        } else if decoy_suppressed {
+            ViterbiRegime::ShortIxNoDecoy
+        } else if boost_128k {
+            ViterbiRegime::PostHsEtcShaper
+        } else {
+            ViterbiRegime::Transparent
+        });
+
+        let sock_ctx = SocketContext::build(
+            os,
+            has_tsopt,
+            has_sack,
+            syn_ttl,
+            eff_rtt,
+            client_wscale,
+            has_h2_alpn,
+            has_ech,
+            regime,
+            pep_mode,
+            boost_128k,
+            decoy_suppressed,
+        );
+        let ml = neural.infer_hot(&sock_ctx, nonce);
+        let mut knobs = if let Some(ref rule) = pb_match
+            && let Some(hint) = rule.knobs_hint
+        {
+            // Blend Playbook carrier route hint with per-socket jitter, measured RTT & boost flags
+            let jitter = ((nonce >> 8) % 7) as i8 - 3;
+            let eff_pace = if eff_rtt > 0 && eff_rtt <= 6 {
+                hint.pace_scale_pct().min(80)
+            } else if eff_rtt >= 70 {
+                hint.pace_scale_pct().max(125)
+            } else {
+                hint.pace_scale_pct()
+            };
+            MicroKnobs::pack(
+                hint.synack_win_min(),
+                hint.synack_win_max(),
+                eff_pace,
+                if boost_128k {
+                    hint.shaping_budget_kib().max(128)
+                } else {
+                    hint.shaping_budget_kib()
+                },
+                if sock_ctx.estimated_hops <= 7 {
+                    4
+                } else {
+                    hint.decoy_ttl_margin()
+                },
+                hint.sni_cut_offset().saturating_add(jitter).clamp(-8, 14),
+                hint.frame_profile(),
+                hint.jitter_pct(),
+            )
+        } else {
+            ml.knobs
+        };
+        if boost_128k {
+            knobs = knobs.with_boost_128k();
+        }
+
+        let finish = |hp: HybridProfile| -> HybridRouteDecision {
+            let enforced = hp.enforce_invariants(has_tsopt, pep_mode, decoy_suppressed);
+            if enforced.is_hybrid() {
+                neural
+                    .hybrid_selections_total
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            HybridRouteDecision {
+                hybrid: enforced,
+                knobs,
+                pep_mode,
+                boost_128k,
+                decoy_suppressed,
+                min_synack_floor,
+            }
+        };
+
+        let all_twelve_open = base_mask == ALL_STRATEGIES_MASK;
+
+        // Tier 1: Manual Operator Pin (supports both classic strategies and 4-phase canonical hybrids!)
+        if let Some(ref rule) = pb_match
+            && rule.operator_pinned
+        {
+            if let Some(hp) = rule.preferred_hybrid {
+                if hp.is_hybrid() && all_twelve_open && (veto_mask & hp.phases_mask()) == 0 {
+                    return finish(hp);
+                }
+                if let Some(pref) = rule.preferred
+                    && (base_mask & (1u16 << (pref as u8))) != 0
+                {
+                    return finish(HybridProfile::uniform(pref));
+                }
+            }
+            let pinned_mask = base_mask & rule.allowed_mask;
+            if pinned_mask != 0 {
+                return finish(HybridProfile::uniform(SubnetProfile::pick_from_mask(
+                    pinned_mask,
+                    nonce,
+                )));
+            }
+        }
+
+        // Tier 2: Weighted Strategy Ensemble (`Top-3 + Canary`) with Soft-Failover & ML Socket Context
+        if cfg.enabled
+            && cfg.subnet_bandit
+            && !local_fresher
+            && let Some(ref rule) = pb_match
+            && rule.ensemble_len > 0
+        {
+            // Canary exploration budget (`1..=25%`) picks highest-ML-logit unvetoed profile outside primary leader
+            if rule.canary_pct > 0 && ((nonce % 100) as u8) < rule.canary_pct && all_twelve_open {
+                let primary_pid = rule.ensemble_profiles[0].preset_id();
+                let mut best_canary = None;
+                let mut best_logit = i32::MIN;
+                for (idx, &logit) in ml.profile_logits.iter().enumerate().take(NUM_PROFILES) {
+                    if idx as u8 == primary_pid {
+                        continue;
+                    }
+                    let cand = HybridProfile::from_profile_index(idx);
+                    let cand_phases = cand.phases_mask();
+                    if (veto_mask & cand_phases) != 0
+                        || (rule.allowed_mask & (1u16 << (cand.primary_strategy() as u8))) == 0
+                    {
+                        continue;
+                    }
+                    if logit > best_logit {
+                        best_logit = logit;
+                        best_canary = Some(cand);
+                    }
+                }
+                if let Some(c) = best_canary {
+                    neural
+                        .ensemble_rotations_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    return finish(c);
+                }
+            }
+
+            // Soft-Failover + ML Socket Context reweighting over Ensemble slots (`0` heap allocs)
+            let mut eff_w = [0u32; 3];
+            let mut total_w = 0u32;
+            let count = (rule.ensemble_len as usize).min(3);
+            for (i, slot_w) in eff_w.iter_mut().enumerate().take(count) {
+                let hp = rule.ensemble_profiles[i];
+                let prim = hp.primary_strategy() as u8;
+                if (veto_mask & hp.phases_mask()) != 0 {
+                    continue;
+                }
+                if !all_twelve_open && (base_mask & (1u16 << prim)) == 0 {
+                    continue;
+                }
+                let pid = (hp.preset_id() as usize).min(NUM_PROFILES - 1);
+                let logit = ml.profile_logits[pid];
+                if logit <= -1_000 {
+                    continue; // Hard physical incompatibility (e.g. PAWS without TSopt or OOO on PEP)
+                }
+                let context_mult = (100 + logit.clamp(-60, 120)) as u32;
+                let w = (rule.ensemble_weights[i] as u32).saturating_mul(context_mult);
+                *slot_w = w;
+                total_w = total_w.saturating_add(w);
+            }
+
+            if total_w > 0 {
+                let mut ticket = ((nonce >> 16) as u32) % total_w;
+                let mut chosen_idx = 0usize;
+                for (i, &w) in eff_w.iter().enumerate().take(count) {
+                    if w == 0 {
+                        continue;
+                    }
+                    if ticket < w {
+                        chosen_idx = i;
+                        break;
+                    }
+                    ticket -= w;
+                }
+                if chosen_idx > 0 {
+                    neural
+                        .ensemble_rotations_total
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                return finish(rule.ensemble_profiles[chosen_idx]);
+            }
+        }
+
+        // Tier 3: Standard 3-Level Playbook + Reflex Bandit + Fast ML Hybrid Upgrade on cascaded conditions
+        let mut chosen = if let Some(ref rule) = pb_match
+            && !local_fresher
+            && let Some(hp) = rule.preferred_hybrid
+            && hp.is_hybrid()
+            && all_twelve_open
+            && (veto_mask & (1u16 << (hp.primary_strategy() as u8))) == 0
+        {
+            hp
+        } else {
+            HybridProfile::uniform(ucb_fallback_strat)
+        };
+
+        // Automatic Fast-ML Hybrid synthesis when multiple cascaded conditions co-exist on the route:
+        if all_twelve_open && !chosen.is_hybrid() {
+            if pep_mode && boost_128k {
+                // Split-TCP PEP + Post-HS byte freeze -> `hybrid_pep_morph` (100% In-Order + Prime Morphing!)
+                chosen = HybridProfile::from_profile_index(12);
+            } else if decoy_suppressed && boost_128k {
+                // Short IX hop (H14) + Post-HS freeze (H7/H15) -> `hybrid_ix_guillotine`
+                chosen = HybridProfile::from_profile_index(13);
+            } else if min_synack_floor >= 32 && boost_128k && has_tsopt {
+                // Narrow SYN+ACK rejected by CPE (H3) + Post-HS freeze -> `hybrid_cpe_shield`
+                chosen = HybridProfile::from_profile_index(14);
+            }
+        }
+
+        finish(chosen)
+    }
+
+    /// Refreshes `MicroKnobs` and subnet safety flags once actual `syn_rtt_ms`, `ALPN h2`, and `TLS ECH`
+    /// are observed on `ClientHello` for a direct connection whose `HybridProfile` was selected on `SYN+ACK`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn refresh_knobs_for_client_hello(
+        &self,
+        client_ip: IpAddr,
+        os: TcpOsClass,
+        has_tsopt: bool,
+        has_sack: bool,
+        eff_ttl: u8,
+        client_wscale: u8,
+        measured_rtt_ms: u16,
+        has_h2_alpn: bool,
+        has_ech: bool,
+        neural: &NeuralEngine,
+    ) -> (MicroKnobs, bool, bool, bool) {
+        let nonce = self.rng.next_u64();
+        let now_unix = now_unix_ms();
+        let (pb_match, _, _, _) = self.match_playbook_hot(client_ip, now_unix);
+        let prefix = SubnetKey::from_ip(client_ip);
+        let (pep_mode, boost_128k, decoy_suppressed, avg_rtt_ms) = {
+            let mut guard = self.inner.lock().unwrap();
+            if let Some(prof) = guard.subnets.get_mut(&prefix) {
+                prof.refresh_unix_ttls(now_unix);
+                (
+                    prof.pep_mode,
+                    prof.byte_freeze_boost || pb_match.as_ref().is_some_and(|r| r.force_128k_boost),
+                    prof.decoy_suppressed,
+                    prof.avg_rtt_ms,
+                )
+            } else {
+                (
+                    false,
+                    pb_match.as_ref().is_some_and(|r| r.force_128k_boost),
+                    false,
+                    0,
+                )
+            }
+        };
+        let eff_rtt = if measured_rtt_ms > 0 {
+            measured_rtt_ms
+        } else {
+            avg_rtt_ms
+        };
+        let regime = pb_match.as_ref().map(|r| r.regime).unwrap_or(if pep_mode {
+            ViterbiRegime::SplitTcpPep
+        } else if decoy_suppressed {
+            ViterbiRegime::ShortIxNoDecoy
+        } else if boost_128k {
+            ViterbiRegime::PostHsEtcShaper
+        } else {
+            ViterbiRegime::Transparent
+        });
+        let sock_ctx = SocketContext::build(
+            os,
+            has_tsopt,
+            has_sack,
+            eff_ttl,
+            eff_rtt,
+            client_wscale,
+            has_h2_alpn,
+            has_ech,
+            regime,
+            pep_mode,
+            boost_128k,
+            decoy_suppressed,
+        );
+        let ml = neural.infer_hot(&sock_ctx, nonce);
+        let mut knobs = if let Some(ref rule) = pb_match
+            && let Some(hint) = rule.knobs_hint
+        {
+            let jitter = ((nonce >> 8) % 7) as i8 - 3;
+            let eff_pace = if eff_rtt > 0 && eff_rtt <= 6 {
+                hint.pace_scale_pct().min(80)
+            } else if eff_rtt >= 70 {
+                hint.pace_scale_pct().max(125)
+            } else {
+                hint.pace_scale_pct()
+            };
+            MicroKnobs::pack(
+                hint.synack_win_min(),
+                hint.synack_win_max(),
+                eff_pace,
+                if boost_128k {
+                    hint.shaping_budget_kib().max(128)
+                } else {
+                    hint.shaping_budget_kib()
+                },
+                if sock_ctx.estimated_hops <= 7 {
+                    4
+                } else {
+                    hint.decoy_ttl_margin()
+                },
+                hint.sni_cut_offset().saturating_add(jitter).clamp(-8, 14),
+                hint.frame_profile(),
+                hint.jitter_pct(),
+            )
+        } else {
+            ml.knobs
+        };
+        if boost_128k {
+            knobs = knobs.with_boost_128k();
+        }
+        (knobs, pep_mode, boost_128k, decoy_suppressed)
     }
 
     /// Records a clean handshake completion (`ct_bypass` reached) for `strategy`.
@@ -1956,7 +2628,12 @@ impl HeuristicsEngine {
         cfg.drop_spoofed_rst
     }
 
-    /// Heuristic H13: detects stateless raw-socket SYN scanners (`masscan` / `zmap`) on pre-ACK flows.
+    /// Heuristic H13: detects stateless raw-socket SYN scanners (`masscan` / `zmap` & cloud raw-SYN bots) on pre-ACK flows.
+    ///
+    /// Covers three deterministic single-host dual-stack TTL signatures (`SYN` vs kernel `OS RST` from the same hop distance `h ± 3`):
+    /// 1. `SYN Initial TTL = 255` -> Linux host `OS RST Initial TTL = 64` (`SYN_TTL - RST_TTL in 189..=193`, `RST_TTL <= 64`)
+    /// 2. `SYN Initial TTL = 255` -> Windows host `OS RST Initial TTL = 128` (`SYN_TTL - RST_TTL in 125..=129`, `RST_TTL in 88..=128`)
+    /// 3. `SYN Initial TTL = 64`  -> Windows host `OS RST Initial TTL = 128` (`RST_TTL - SYN_TTL in 61..=67`, `SYN_TTL in 28..=64`, `RST_TTL in 88..=128`)
     pub fn check_stateless_syn_scanner<I: Into<IpAddr>>(
         &self,
         client_ip: I,
@@ -1965,19 +2642,24 @@ impl HeuristicsEngine {
         cfg: &HeuristicsConfig,
         now_ms: u64,
     ) -> bool {
-        if !cfg.enabled
-            || !cfg.detect_stateless_syn_scanner
-            || recorded_syn_ttl < 215
-            || recorded_syn_ttl <= rst_ttl
-        {
+        if !cfg.enabled || !cfg.detect_stateless_syn_scanner {
             return false;
         }
-        let diff = recorded_syn_ttl - rst_ttl;
-        let is_linux_raw_scanner = (189..=193).contains(&diff) && rst_ttl <= 64;
-        let is_win_raw_scanner = (125..=129).contains(&diff) && (88..=128).contains(&rst_ttl);
-        if !is_linux_raw_scanner && !is_win_raw_scanner {
+        let is_raw255_scanner = if recorded_syn_ttl >= 215 && recorded_syn_ttl > rst_ttl {
+            let diff = recorded_syn_ttl - rst_ttl;
+            let is_linux_raw = (189..=193).contains(&diff) && rst_ttl <= 64;
+            let is_win_raw = (125..=129).contains(&diff) && (88..=128).contains(&rst_ttl);
+            is_linux_raw || is_win_raw
+        } else {
+            false
+        };
+        let is_win_raw64_scanner = (28..=64).contains(&recorded_syn_ttl)
+            && (88..=128).contains(&rst_ttl)
+            && (61..=67).contains(&(rst_ttl - recorded_syn_ttl));
+        if !is_raw255_scanner && !is_win_raw64_scanner {
             return false;
         }
+        let signed_delta = (recorded_syn_ttl as i16) - (rst_ttl as i16);
 
         let ip = client_ip.into();
         let prefix = SubnetKey::from_ip(ip);
@@ -1996,7 +2678,7 @@ impl HeuristicsEngine {
             DpiAnomalyKind::StatelessSynScanner,
             None,
             format!(
-                "stateless raw-SYN scanner detected (masscan/zmap: SYN TTL={recorded_syn_ttl}, OS RST TTL={rst_ttl}, delta={diff})"
+                "stateless raw-SYN scanner detected (masscan/zmap: SYN TTL={recorded_syn_ttl}, OS RST TTL={rst_ttl}, delta={signed_delta})"
             ),
         );
         true
@@ -2684,19 +3366,20 @@ impl HeuristicsEngine {
         profile.record_member_rtt(client_ip, rtt_ms, now_ms);
     }
 
-    /// Heuristic H11: records successful QUIC `1-RTT` handshake completion on a subnet (`0` heap allocs).
+    /// Heuristic H11 + QUIC Stratification: records successful QUIC `1-RTT` handshake completion (`0` heap allocs).
     #[inline]
     pub fn record_quic_success(&self, client_ip: IpAddr, now_ms: u64) {
         let prefix = SubnetKey::from_ip(client_ip);
+        let nonce = self.rng.next_u64();
         let now_unix = now_unix_ms();
         let mut guard = self.inner.lock().unwrap();
-        if let Some(p) = guard.subnets.get_mut(&prefix) {
-            p.quic_consecutive_stalls = 0;
-            p.quic_breaker_until_ms = 0;
-            p.quic_breaker_until_unix_ms = 0;
-            p.last_seen_ms = now_ms;
-            p.last_seen_unix_ms = now_unix;
-        }
+        let p = Self::get_or_insert_subnet(&mut guard.subnets, prefix, now_ms, now_unix, nonce);
+        p.quic_consecutive_stalls = 0;
+        p.quic_successes = p.quic_successes.saturating_add(1);
+        p.quic_breaker_until_ms = 0;
+        p.quic_breaker_until_unix_ms = 0;
+        p.last_seen_ms = now_ms;
+        p.last_seen_unix_ms = now_unix;
     }
 
     /// Heuristic H11: observes an incomplete QUIC Initial flow and opens the 30-min per-subnet
@@ -2718,6 +3401,7 @@ impl HeuristicsEngine {
             let profile =
                 Self::get_or_insert_subnet(&mut guard.subnets, prefix, now_ms, now_unix, nonce);
             profile.quic_consecutive_stalls = profile.quic_consecutive_stalls.saturating_add(1);
+            profile.quic_total_stalls = profile.quic_total_stalls.saturating_add(1);
             if profile.quic_consecutive_stalls >= 3
                 && profile.quic_breaker_until_ms <= now_ms
                 && profile.quic_breaker_until_unix_ms <= now_unix
@@ -2782,6 +3466,97 @@ impl HeuristicsEngine {
         guard.subnets.get(&prefix).is_some_and(|p| {
             p.quic_breaker_until_ms > now_ms || p.quic_breaker_until_unix_ms > now_unix
         })
+    }
+
+    /// 4-Tier Per-ASN / BGP / `/24` QUIC Stratification (`0` heap allocations):
+    /// 1. Local `H11` QUIC circuit breaker or operator-pinned `FastFallbackTcp` -> `FastFallbackTcp` (`0 ms` ICMP fallback).
+    /// 2. `H14` `decoy_suppressed` / `ShortIxNoDecoy` or proven clean fiber route (`>= 4` clean 1-RTT handshakes, `0` stalls) -> `Passthrough`.
+    /// 3. Degraded route (`1..=2` stalls, `TlsRecordParser`/`ActiveInjector`/`PostHsEtcShaper`, or Playbook `multi_decoy`) -> `MultiDecoy`.
+    /// 4. Default unseen or mobile route -> `StandardDecoy`.
+    #[inline]
+    pub fn recommend_quic_profile(
+        &self,
+        client_ip: IpAddr,
+        cfg: &HeuristicsConfig,
+        now_ms: u64,
+    ) -> QuicProfile {
+        let now_unix = now_unix_ms();
+        let (pb_match, _, _, _) = self.match_playbook_hot(client_ip, now_unix);
+        if let Some(ref rule) = pb_match
+            && rule.operator_pinned
+            && let Some(qp) = rule.quic_profile
+        {
+            return qp;
+        }
+        if !cfg.enabled {
+            return pb_match
+                .and_then(|r| r.quic_profile)
+                .unwrap_or(QuicProfile::StandardDecoy);
+        }
+
+        let prefix = SubnetKey::from_ip(client_ip);
+        let (breaker_open, decoy_sup, pep_mode, consec_stalls, total_stalls, q_succ, conf_score) = {
+            let guard = self.inner.lock().unwrap();
+            if let Some(p) = guard.subnets.get(&prefix) {
+                let b_open = cfg.smart_quic_circuit_breaker
+                    && (p.quic_breaker_until_ms > now_ms
+                        || p.quic_breaker_until_unix_ms > now_unix);
+                let d_sup = p.decoy_suppressed
+                    && (p.decoy_suppressed_until_unix_ms == 0
+                        || p.decoy_suppressed_until_unix_ms > now_unix);
+                let pep =
+                    p.pep_mode && (p.pep_until_unix_ms == 0 || p.pep_until_unix_ms > now_unix);
+                (
+                    b_open,
+                    d_sup,
+                    pep,
+                    p.quic_consecutive_stalls,
+                    p.quic_total_stalls,
+                    p.quic_successes,
+                    p.confirmed_score,
+                )
+            } else {
+                (false, false, false, 0, 0, 0, 0)
+            }
+        };
+
+        if breaker_open {
+            return QuicProfile::FastFallbackTcp;
+        }
+        if decoy_sup {
+            return QuicProfile::Passthrough;
+        }
+        if let Some(ref rule) = pb_match {
+            if let Some(qp) = rule.quic_profile {
+                // Local stall evidence upgrades Passthrough/StandardDecoy to MultiDecoy before full breaker opens
+                if consec_stalls >= 1
+                    && matches!(qp, QuicProfile::Passthrough | QuicProfile::StandardDecoy)
+                {
+                    return QuicProfile::MultiDecoy;
+                }
+                return qp;
+            }
+            match rule.regime {
+                ViterbiRegime::ShortIxNoDecoy => return QuicProfile::Passthrough,
+                ViterbiRegime::SplitTcpPep if consec_stalls >= 1 => {
+                    return QuicProfile::FastFallbackTcp;
+                }
+                ViterbiRegime::TlsRecordParser
+                | ViterbiRegime::ActiveInjector
+                | ViterbiRegime::PostHsEtcShaper => return QuicProfile::MultiDecoy,
+                _ => {}
+            }
+        }
+        if pep_mode && consec_stalls >= 2 {
+            return QuicProfile::FastFallbackTcp;
+        }
+        if consec_stalls >= 1 || conf_score >= 4 {
+            return QuicProfile::MultiDecoy;
+        }
+        if q_succ >= 4 && total_stalls == 0 && conf_score == 0 {
+            return QuicProfile::Passthrough;
+        }
+        QuicProfile::StandardDecoy
     }
 
     /// Heuristic H12: detects transparent ISP Split-TCP / LTE-PEP proxies that strip SACK or reassemble
@@ -3218,6 +3993,208 @@ impl HeuristicsEngine {
         true
     }
 
+    /// Heuristic H22 (Signal B): 4-way set-associative zero-allocation (`0` heap allocs) inter-`SYN`
+    /// metronomic cadence tracker (`128` slots). Ignores `< 18 ms` browser parallel tab bursts and `> 600 ms`
+    /// human pauses; returns `true` only after `>= 7` equidistant `SYN` arrivals (`20..=600 ms`, `<= 12.5%` jitter).
+    #[inline]
+    pub fn observe_syn_metronome(
+        &self,
+        client_ip: IpAddr,
+        cfg: &HeuristicsConfig,
+        now_ms: u64,
+    ) -> bool {
+        if !cfg.enabled || !cfg.detect_active_probers {
+            return false;
+        }
+        let ip = canonical_ip(client_ip);
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        match ip {
+            IpAddr::V4(v4) => {
+                for &b in &v4.octets() {
+                    h ^= b as u64;
+                    h = h.wrapping_mul(0x0100_0000_01b3);
+                }
+            }
+            IpAddr::V6(v6) => {
+                for &b in &v6.octets() {
+                    h ^= b as u64;
+                    h = h.wrapping_mul(0x0100_0000_01b3);
+                }
+            }
+        }
+        let set_idx = (h as usize) & (METRONOME_SETS - 1);
+        let mut set = self.metronome_sets[set_idx].lock().unwrap();
+        let mut free_idx: Option<usize> = None;
+        let mut oldest_idx = 0usize;
+        let mut oldest_ts = u64::MAX;
+
+        for (i, slot) in set.iter_mut().enumerate() {
+            if slot.active {
+                if slot.ip == ip {
+                    let delta = now_ms.saturating_sub(slot.last_syn_ms);
+                    if delta < 18 {
+                        // Browser HTTP/2 preconnect / happy-eyeballs parallel tab burst -> ignore!
+                        return slot.streak >= 6;
+                    }
+                    slot.last_syn_ms = now_ms;
+                    if (20..=600).contains(&delta) {
+                        let d16 = delta as u16;
+                        let tol = (slot.last_delta_ms / 8).max(8);
+                        if slot.last_delta_ms > 0 && d16.abs_diff(slot.last_delta_ms) <= tol {
+                            slot.streak = slot.streak.saturating_add(1);
+                        } else {
+                            slot.streak = 1;
+                        }
+                        slot.last_delta_ms = d16;
+                        return slot.streak >= 6;
+                    }
+                    slot.last_delta_ms = 0;
+                    slot.streak = 0;
+                    return false;
+                }
+                if slot.last_syn_ms < oldest_ts {
+                    oldest_ts = slot.last_syn_ms;
+                    oldest_idx = i;
+                }
+            } else if free_idx.is_none() {
+                free_idx = Some(i);
+            }
+        }
+
+        let target = free_idx.unwrap_or(oldest_idx);
+        set[target] = MetronomeSlot {
+            active: true,
+            ip,
+            last_syn_ms: now_ms,
+            last_delta_ms: 0,
+            streak: 0,
+        };
+        false
+    }
+
+    /// Strict Scanner-Contour telemetry observer (`H19`, `H20`, `H22`, `H23`, `H24`):
+    /// Increments ONLY `scanner_score` (`<= 6`) and member anomaly counter — NEVER rotates or vetoes
+    /// subnet L3/L4 strategies and NEVER triggers `128K Boost` (`0` cross-subscriber CGNAT poisoning).
+    pub fn observe_scanner_contour_anomaly(
+        &self,
+        client_ip: IpAddr,
+        kind: DpiAnomalyKind,
+        detail: String,
+        cfg: &HeuristicsConfig,
+        now_ms: u64,
+    ) -> bool {
+        if !cfg.enabled || !cfg.detect_active_probers {
+            return false;
+        }
+        let ip = canonical_ip(client_ip);
+        let prefix = SubnetKey::from_ip(ip);
+        let nonce = self.rng.next_u64();
+        let now_unix = now_unix_ms();
+        let mut guard = self.inner.lock().unwrap();
+        let profile =
+            Self::get_or_insert_subnet(&mut guard.subnets, prefix, now_ms, now_unix, nonce);
+        profile.apply_time_decay(now_ms);
+        profile.touch_member(ip, 0, 0, 1, now_ms);
+        profile.scanner_score = profile.scanner_score.saturating_add(1).min(6);
+        profile.last_anomaly_ms = now_ms;
+
+        Self::push_event(&mut guard.events, now_ms, prefix, ip, kind, None, detail);
+        self.recompute_threat_locked(&guard);
+        true
+    }
+
+    /// Heuristic H21: Transport-Contour detector for inbound cleartext `Fatal TLS Alert` (`0x15, Level=2`)
+    /// immediately following `ServerHello` on a protected target SNI. Requires `>= 2` hits on the `/24`
+    /// before causally escalating Phase II to `RecordGuillotine` / `CcsAckGate` (`0` single-glitch FP).
+    pub fn observe_transit_tls_alert_tamper<I: Into<IpAddr>>(
+        &self,
+        client_ip: I,
+        strategy: ConcreteStrategy,
+        alert_desc: u8,
+        cfg: &HeuristicsConfig,
+        now_ms: u64,
+    ) -> bool {
+        if !cfg.enabled {
+            return false;
+        }
+        let ip = canonical_ip(client_ip.into());
+        let prefix = SubnetKey::from_ip(ip);
+        let nonce = self.rng.next_u64();
+        let now_unix = now_unix_ms();
+        let mut guard = self.inner.lock().unwrap();
+        let maybe_escalation = {
+            let profile =
+                Self::get_or_insert_subnet(&mut guard.subnets, prefix, now_ms, now_unix, nonce);
+            profile.apply_time_decay(now_ms);
+            profile.last_seen_unix_ms = now_unix;
+            profile.tls_alert_hits = profile.tls_alert_hits.saturating_add(1);
+            if profile.tls_alert_hits < 2
+                || profile.is_parallel_burst_duplicate(
+                    strategy,
+                    DpiAnomalyKind::TransitTlsAlertTamper,
+                    now_ms,
+                )
+            {
+                profile.touch_member(ip, 0, 0, 1, now_ms);
+                None
+            } else {
+                profile.tls_alert_hits = 0;
+                profile.touch_member(ip, 0, 1, 1, now_ms);
+                profile.arms[strategy as usize].failures =
+                    profile.arms[strategy as usize].failures.saturating_add(2);
+                let (cand, veto_mask) = profile.escalate_causally(
+                    strategy,
+                    DpiAnomalyKind::TransitTlsAlertTamper,
+                    true,
+                    now_unix,
+                );
+                profile.confirmed_score = profile.confirmed_score.saturating_add(3);
+                profile.last_anomaly_ms = now_ms;
+                let seq = self.dec_seq.fetch_add(1, Ordering::Relaxed) + 1;
+                profile.last_dec_seq = seq;
+                Some((
+                    cand,
+                    CompactDecisionSlot {
+                        dec_seq: seq,
+                        unix_ms: now_unix,
+                        prefix,
+                        client_ip: ip,
+                        trigger: DpiAnomalyKind::TransitTlsAlertTamper,
+                        old_strategy_idx: strategy as u8,
+                        new_strategy_idx: cand as u8,
+                        local_veto_mask: veto_mask,
+                        boost_128k: profile.byte_freeze_boost,
+                        pep_mode: profile.pep_mode,
+                        quic_breaker: profile.quic_breaker_until_ms > now_ms
+                            || profile.quic_breaker_until_unix_ms > now_unix,
+                        rtt_ms: profile.avg_rtt_ms,
+                        arm_scores: profile.compact_arm_scores(),
+                    },
+                ))
+            }
+        };
+
+        if let Some((next, slot)) = maybe_escalation {
+            guard.decision_ring.push(slot);
+            Self::push_event(
+                &mut guard.events,
+                now_ms,
+                prefix,
+                ip,
+                DpiAnomalyKind::TransitTlsAlertTamper,
+                Some(next),
+                format!(
+                    "H21 inbound fatal TLS Alert (desc={alert_desc}) post-ServerHello -> escalating Phase II to {}",
+                    next.as_str()
+                ),
+            );
+            self.dirty.store(true, Ordering::Relaxed);
+            self.recompute_threat_locked(&guard);
+            return true;
+        }
+        false
+    }
+
     pub fn snapshot(&self) -> HeuristicsSnapshot {
         let now_unix = now_unix_ms();
         let (pb_ver, pb_rules, g_pref) = {
@@ -3263,6 +4240,7 @@ impl HeuristicsEngine {
                 SubnetTelemetry {
                     subnet: p.format_cidr(),
                     preferred_strategy: prof.preferred,
+                    active_hybrid: None,
                     anomaly_score: prof.total_anomaly_score(),
                     successes,
                     failures,
@@ -3286,16 +4264,53 @@ impl HeuristicsEngine {
             std::cmp::Reverse((a.anomaly_score, a.successes.saturating_add(a.failures)))
         });
         list.truncate(32);
+        let tracked_subnets = guard.subnets.len();
+        let recent_events: Vec<DpiEvent> = guard.events.iter().cloned().collect();
+        drop(guard);
+
+        for item in &mut list {
+            let probe_ip = item
+                .client_ips
+                .first()
+                .and_then(|m| m.ip.parse::<IpAddr>().ok())
+                .or_else(|| item.subnet.split('/').next()?.parse::<IpAddr>().ok());
+            if let Some(ip) = probe_ip {
+                let (pb_match, _, _, _) = self.match_playbook_hot(ip, now_unix);
+                if let Some(rule) = pb_match {
+                    if let Some(hp) = rule.preferred_hybrid
+                        && hp.is_hybrid()
+                    {
+                        item.active_hybrid = Some(hp.as_str());
+                        continue;
+                    }
+                    for i in 0..(rule.ensemble_len as usize).min(3) {
+                        let hp = rule.ensemble_profiles[i];
+                        if hp.is_hybrid() {
+                            item.active_hybrid = Some(hp.as_str());
+                            break;
+                        }
+                    }
+                    if item.active_hybrid.is_some() {
+                        continue;
+                    }
+                }
+            }
+            if item.pep_mode && item.byte_freeze_boost {
+                item.active_hybrid = Some("hybrid_pep_morph");
+            } else if item.decoy_suppressed && item.byte_freeze_boost {
+                item.active_hybrid = Some("hybrid_ix_guillotine");
+            }
+        }
 
         HeuristicsSnapshot {
             threat_level: self.threat_level(),
-            tracked_subnets: guard.subnets.len(),
+            tracked_subnets,
             dec_seq: self.current_dec_seq(),
             playbook_version: pb_ver,
             playbook_rules: pb_rules,
             global_preferred_strategy: g_pref,
             top_subnets: list,
-            recent_events: guard.events.iter().cloned().collect(),
+            recent_events,
         }
     }
 
@@ -3310,6 +4325,9 @@ impl HeuristicsEngine {
         drop(guard);
         for shard in self.replay_shards.iter() {
             *shard.lock().unwrap() = [ReplaySlot::default(); REPLAY_SLOTS_PER_SHARD];
+        }
+        for mset in self.metronome_sets.iter() {
+            *mset.lock().unwrap() = [MetronomeSlot::default(); METRONOME_WAYS];
         }
         self.threat_level.store(0, Ordering::Relaxed);
         self.dirty.store(true, Ordering::Relaxed);

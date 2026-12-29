@@ -1,10 +1,10 @@
-# Frontier Analytics v1.1.2 (`frontier-analytics`)
+# Frontier Analytics v1.2.0 (`frontier-analytics`)
 
 > **Language:** **English** · [Русский](README.ru.md)
 
-Standalone headless retrospective analytics engine in **Rust**: ingests sealed forensic passport segments (`seg-*.jsonl`) and kernel reflex decision journals (`dec-*.jsonl`) via `High-Water Mark (HWM)` into **ClickHouse over binary Native TCP (`:9000`)**, enriches client IPs offline against MaxMind `.mmdb` databases (`ASN`, organization, country, and parent `BGP` supernet), exposes a Query-Driven API for `frontier-web`, and synthesizes the **3-Level Cross-ASN `StrategyPlaybook`**.
+Standalone headless retrospective analytics, **`HMM + Viterbi` regime decoder**, and **online `Int8 Residual NeuralEngine` trainer** in **Rust**: ingests sealed forensic passport segments (`seg-*.jsonl`) and kernel reflex decision journals (`dec-*.jsonl`) via `High-Water Mark (HWM)` into **ClickHouse over binary Native TCP (`:9000`)**, enriches client IPs offline against MaxMind `.mmdb` databases (`ASN`, organization, country, and parent `BGP` supernet), exposes a Query-Driven API (`hourly_strategy_rollup` `< 5 ms`) for `frontier-web`, and synthesizes the **3-Level Weighted Ensemble `StrategyPlaybook`**.
 
-| ClickHouse Slice & Dashboard (Carrier ASNs, BGP Prefixes, `H14–H18` Patterns) | 3-Level Cross-ASN Warm-Start Playbook (`Global` + `BGP Umbrella` + `/24`) |
+| ClickHouse Slice, `HMM + Viterbi` Regimes & `H1–H24` Patterns | 3-Level Weighted Ensemble Playbook & Online `Int8 NeuralEngine` |
 | :---: | :---: |
 | ![ClickHouse Analytics](../docs/assets/ui-analytics.png) | ![Cross-ASN Playbook](../docs/assets/ui-playbook.png) |
 
@@ -12,19 +12,19 @@ Standalone headless retrospective analytics engine in **Rust**: ingests sealed f
 
 ## Core Architectural Principles
 
-1. **Zero-Impact HWM Ingestion over Binary Native TCP (`:9000`, `klickhouse`)**:
+1. **Zero-Impact HWM Ingestion over Binary Native TCP (`:9000`, `klickhouse`) + `hourly_strategy_rollup`**:
    - Reads only atomically sealed `seg-*.jsonl` and `dec-*.jsonl` files from the shared `/var/lib/frontier` spool volume (never contending with the `frontier` packet daemon over `active.jsonl`).
-   - Runs idempotent DDL schema migrations for `forensic_events` and `strategy_decisions` on startup (`MergeTree`, `toYYYYMM(ts)` partitioning, retention TTLs, and `local_veto_mask UInt16` support across all 12 profiles).
+   - Runs idempotent DDL schema migrations for `forensic_events`, `strategy_decisions`, `hourly_strategy_rollup` (`SummingMergeTree`), and `hourly_strategy_mv` on startup (`MergeTree`, `toYYYYMM(ts)` partitioning, retention TTLs, `knobs_digest UInt32`, and all 18 profiles).
    - Persists its `analytics-hwm.json` cursor for duplicate-free restarts and automatically prunes aged local spool segments once ClickHouse block commits succeed.
 2. **Offline `.mmdb` Enrichment with Parent BGP Supernet Extraction (`src/mmdb.rs`)**:
    - Queries local `GeoLite2-ASN.mmdb` / `dbip-asn-lite.mmdb` and `GeoLite2-Country.mmdb` files (`0` external network requests).
    - Extracts the MaxMind prefix tree mask length (`LookupResult::network()`) to reconstruct the real carrier BGP route (`BGP /12..23`), pooling sparse telemetry across fragmented mobile `/24` CGNAT subnets belonging to the same ISP.
-3. **Query-Driven Analytics (`0` Background Database Queries)**:
+3. **Query-Driven Analytics (`0` Background Database Queries) & `HMM + Viterbi` Regime Decoding (`src/viterbi.rs`)**:
    - `GET /healthz` reports liveness without executing `SELECT` queries on ClickHouse; analytical aggregations run strictly on operator request (`POST /api/v1/query`, `POST /api/v1/export`).
-4. **3-Level Cross-ASN Playbook Synthesis (`src/backend.rs`)**:
-   - Applies exponential time-decay `exp(-age_hours / 6.0)` to prioritize fresh network conditions.
-   - Generates three hierarchical rule tiers: **`subnet_24`** (exact `/24` and `/48` subnets), **`bgp_umbrella`** (parent carrier BGP supernet for zero-penalty warm-start on new `/24` pools), and **`global_preferred_strategy` + `global_allowed_mask`** (Cross-ASN consensus for unseen ASNs).
-   - Supports both **Advisory** mode (preview diff and apply manually in `frontier-web`) and **Auto-Sync** mode while preserving manual operator pins (`preserve_pins=true`) and remaining TTLs on unchanged rules.
+   - Decodes 6 hidden carrier transit regimes (`transparent`, `tls_record_parser`, `active_injector`, `post_hs_etc_shaper`, `split_tcp_pep`, `short_ix_no_decoy`) via a log-space Viterbi trellis, absorbing single LTE radio drops while pinpointing exact policy `change_point_ms` timestamps.
+4. **3-Level Weighted Ensemble Playbook & Scheduled Online `Int8` Retraining (`src/backend.rs`, `src/ml.rs`)**:
+   - Generates three hierarchical rule tiers (`subnet_24`, `bgp_umbrella`, `global_preferred_strategy`) equipped with Weighted `Top-3 + Canary` strategy/hybrid ensembles, 4-Tier QUIC stratification (`passthrough`, `standard_decoy`, `multi_decoy`), and dynamic `MicroKnobs` hints.
+   - During scheduled `Auto-Sync` (or on-demand `POST /api/v1/ml/train-push`), truncates pre-`change_point_ms` stale rows, trains an `L2`-regularized `Int8 Residual MLP` audited by an Adversarial `ETC` Mimicry Discriminator (`HHI` dispersion), and hot-pushes weights to `frontier` (`PUT /api/v1/neural-model`).
 
 ---
 

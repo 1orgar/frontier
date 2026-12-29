@@ -2,31 +2,37 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
-use crate::ban::{BanManager, SniRouteMode, SuspectKind, now_unix_ms};
-use crate::config::{AppConfig, QuicMode};
+use crate::ban::{BanManager, IpNet, SniRouteMode, SuspectKind, now_unix_ms};
+use crate::config::{AppConfig, QuicMode, QuicProfile};
 use crate::forensics::{
     FFLAG_ANOMALY_TSOPT, FFLAG_ECH, FFLAG_H2, FFLAG_POST_HS, FFLAG_SACK, FFLAG_TSOPT, ForensicKind,
     ForensicRecorder,
 };
 use crate::heuristics::{DpiAnomalyKind, HeuristicsEngine, is_carrier_syn_proxy_splice};
 use crate::metrics::{MetricsRegistry, TrafficLogKind};
+use crate::neural::NeuralEngine;
 use crate::pacer::MicroPacer;
 use crate::packet::{
-    IpTcpMeta, IpUdpMeta, TCP_ACK, TcpOsClass, build_icmpv4_port_unreachable,
-    build_quic_udp_decoy_packet_ip, build_subrange_segment_ip, build_tcp_decoy_segment_ip,
-    build_tcp_paws_alert_decoy_ip, compute_calibrated_decoy_ttl, extract_tcp_wscale, has_tcp_tsopt,
-    inspect_syn_tcp_options, parse_ip_tcp, parse_ip_udp, set_tcp_window_and_rechecksum_ip,
-    truncate_tcp_segment_in_place_ip,
+    IpTcpMeta, IpUdpMeta, TCP_ACK, TcpOsClass, build_icmp_port_unreachable_ip,
+    build_quic_udp_decoy_packet_ip, build_quic_version_neg_decoy_packet_ip,
+    build_subrange_segment_ip, build_tcp_decoy_segment_ip, build_tcp_paws_alert_decoy_ip,
+    compute_calibrated_decoy_ttl, extract_tcp_wscale, has_tcp_tsopt,
+    inspect_fatal_tls_tamper_alert, inspect_syn_tcp_options, is_padded_quic_client_initial,
+    is_undersized_or_malformed_quic_client_initial, parse_ip_tcp, parse_ip_udp,
+    set_tcp_window_and_rechecksum_ip, truncate_tcp_segment_in_place_ip,
 };
 use crate::polymorph::{
-    ConcreteStrategy, FastRng, choose_cascade_ack_window, choose_clamped_ack_window,
-    choose_stage2_ack_window, choose_synack_window_for_strategy, plan_client_hello_slicing,
-    plan_outbound_burst_shaping_payload, plan_server_hello_slicing_payload, resolve_strategy,
+    ConcreteStrategy, FastRng, HybridProfile, MicroKnobs, choose_cascade_ack_window_with_offset,
+    choose_clamped_ack_window, choose_stage2_ack_window_with_offset,
+    choose_synack_window_for_strategy, choose_synack_window_with_knobs,
+    plan_client_hello_slicing_with_offset, plan_outbound_burst_shaping_hybrid,
+    plan_server_hello_slicing_payload, resolve_strategy,
 };
 use crate::proxy_proto::{PP2_SIGNATURE, parse_proxy_protocol};
 use crate::state::{
-    FlowKey, FlowState, PREFIX_BUF_CAP, RstGuardEntry, SNI_BUF_CAP, ShardedFlowTable,
-    ShardedRstGuardTable, ShardedUdpFlowTable,
+    FlowKey, FlowState, PREFIX_BUF_CAP, RstGuardEntry, SNI_BUF_CAP, SYN_ANOM_HARD_OPTIONS,
+    SYN_ANOM_IMPOSSIBLE_STACK, SYN_ANOM_METRONOME, SYN_ANOM_OPTIONS, SYN_ANOM_WINDOW,
+    ShardedFlowTable, ShardedRstGuardTable, ShardedUdpFlowTable,
 };
 use crate::tls::{
     Ja4Anatomy, TlsStreamOutcome, inspect_tls_server_hello, parse_tls_client_hello_streaming,
@@ -35,6 +41,12 @@ use crate::tls::{
 use crate::xray::{
     MAX_XRAY_SLICES, PacketXRayRegistry, XRayAction, XRayProto, XRayRecordInput, XRaySliceSpec,
 };
+
+/// Post-handshake forged `RST` / `FIN` injections arriving within `<= 10 s` of handshake completion
+/// indicate immediate transit rejection of the shaped handshake and trigger causal escalation;
+/// later periodic middlebox keepalive injections (e.g. `122.88 s`) blocked by `RstGuardTable` are
+/// recorded as shield saves without penalizing the already-proven handshake strategy.
+const EARLY_POST_HS_PENALTY_WINDOW_MS: u64 = 10_000;
 
 /// Verdict returned by `FrontierEngine` for `NFQUEUE`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,9 +73,12 @@ pub struct FrontierEngine {
     pub pacer: Arc<MicroPacer>,
     pub xray: PacketXRayRegistry,
     pub heuristics: HeuristicsEngine,
+    pub neural: Arc<NeuralEngine>,
     pub forensics: Arc<ForensicRecorder>,
     pub metrics: MetricsRegistry,
     pub ram_patches_count: std::sync::atomic::AtomicU64,
+    icmp_fallback_window_ms: std::sync::atomic::AtomicU64,
+    icmp_fallback_budget: std::sync::atomic::AtomicU64,
     outbound_raw_enabled: AtomicBool,
     rng: FastRng,
 }
@@ -81,12 +96,47 @@ impl FrontierEngine {
             pacer: Arc::new(MicroPacer::new()),
             xray: PacketXRayRegistry::new(),
             heuristics: HeuristicsEngine::new(),
+            neural: Arc::new(NeuralEngine::new()),
             forensics: Arc::new(ForensicRecorder::new()),
             metrics: MetricsRegistry::new(),
             ram_patches_count: std::sync::atomic::AtomicU64::new(0),
+            icmp_fallback_window_ms: std::sync::atomic::AtomicU64::new(0),
+            icmp_fallback_budget: std::sync::atomic::AtomicU64::new(0),
             outbound_raw_enabled: AtomicBool::new(true),
             rng: FastRng::new(),
         })
+    }
+
+    /// Lock-free token-bucket cap (`<= 64` raw ICMP Port Unreachable packets per `100 ms` window)
+    /// preventing flood-driven raw ICMP emission bursts on `QuicProfile::FastFallbackTcp`.
+    #[inline]
+    fn allow_icmp_fallback_emission(&self, now_ms: u64) -> bool {
+        const WINDOW_MS: u64 = 100;
+        const MAX_PER_WINDOW: u64 = 64;
+        let cur_win = now_ms / WINDOW_MS;
+        let prev_win = self.icmp_fallback_window_ms.load(Ordering::Relaxed);
+        if cur_win != prev_win
+            && self
+                .icmp_fallback_window_ms
+                .compare_exchange(prev_win, cur_win, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            self.icmp_fallback_budget.store(1, Ordering::Relaxed);
+            return true;
+        }
+        self.icmp_fallback_budget.fetch_add(1, Ordering::Relaxed) < MAX_PER_WINDOW
+    }
+
+    #[inline]
+    fn is_trusted_proxy_peer(src_ip: IpAddr, trusted_cidrs: &[String]) -> bool {
+        for cidr in trusted_cidrs {
+            if let Ok((net, _)) = IpNet::parse(cidr)
+                && net.contains(src_ip)
+            {
+                return true;
+            }
+        }
+        false
     }
 
     #[inline]
@@ -224,6 +274,10 @@ impl FrontierEngine {
                                     0,
                                 );
                             }
+                        } else if st.client_ack_seen && !st.desynced && st.prefix_len == 0 {
+                            // Unused 0-byte browser speculative TCP 3WHS preconnect (e.g. Safari/iOS):
+                            // client completed 3WHS, never transmitted a single ClientHello byte, and
+                            // allowed the spare socket to expire idle. Evict without logging a false PostChBlackhole.
                         } else {
                             let kind = self.heuristics.observe_expired_handshake(
                                 st.real_client_ip,
@@ -247,12 +301,17 @@ impl FrontierEngine {
                                 }
                                 _ => ForensicKind::SynAckBlackhole,
                             };
-                            self.forensics.record_hot(
+                            self.forensics.record_hot_hybrid(
                                 &cfg.forensics,
                                 f_kind,
                                 st.real_client_ip,
                                 st.client_os,
-                                st.desynced.then_some(st.strategy),
+                                st.desynced.then_some(st.hybrid),
+                                if st.desynced {
+                                    st.knobs.digest_u32()
+                                } else {
+                                    0
+                                },
                                 st.client_ttl,
                                 0,
                                 st.syn_rtt_ms,
@@ -304,10 +363,13 @@ impl FrontierEngine {
                     sni_len: state.sni_len,
                     sni_buf: state.sni_buf,
                     strategy: state.strategy,
+                    hybrid: state.hybrid,
+                    knobs_digest: state.knobs.digest_u32(),
                     real_client_ip: state.real_client_ip,
                     syn_rtt_ms: state.syn_rtt_ms,
                     last_decoy_sent_ms: state.last_decoy_sent_ms,
                     decoy_ttl_sent: state.decoy_ttl_sent,
+                    hs_completed_ms: state.created_ms,
                     updated_ms: now_ms,
                 },
             );
@@ -482,15 +544,84 @@ impl FrontierEngine {
         let is_long_hdr = (udp_payload[0] & 0x80) != 0;
         let is_short_hdr = !is_long_hdr && (udp_payload[0] & 0x40) != 0;
 
-        // Heuristic H11: if this subnet's QUIC circuit breaker is open, emit instant ICMP Port Unreachable
-        // so Chrome/Safari/Cronet fall back to protected TCP/HTTP/2 in 0 ms instead of hanging 3-5 seconds!
-        if is_long_hdr
-            && self
-                .heuristics
-                .is_quic_circuit_open(meta.src_ip, &cfg.heuristics, now_ms)
+        // Heuristic H24: RFC 9000 §14.1 / §17.2 + RFC 9369 (`QUIC v2`) Client Initial validation.
+        // Drops undersized `< 1200 B` QUIC Initials & malformed CID/Fixed-Bit probes without polluting H11 circuit breaker!
+        if cfg.heuristics.enabled
+            && cfg.heuristics.detect_active_probers
+            && is_undersized_or_malformed_quic_client_initial(udp_payload)
         {
+            self.metrics
+                .inc_anomaly(DpiAnomalyKind::UndersizedQuicInitial);
+            let _ = self.heuristics.observe_scanner_contour_anomaly(
+                meta.src_ip,
+                DpiAnomalyKind::UndersizedQuicInitial,
+                format!(
+                    "H24 undersized/malformed QUIC Client Initial ({}B < 1200B RFC 9000)",
+                    udp_payload.len()
+                ),
+                &cfg.heuristics,
+                now_ms,
+            );
+            self.forensics.record_hot(
+                &cfg.forensics,
+                ForensicKind::UndersizedQuicInitial,
+                meta.src_ip,
+                TcpOsClass::Unknown,
+                None,
+                meta.ttl,
+                0,
+                0,
+                0,
+                udp_payload.len() as u32,
+                0,
+                17,
+                0,
+                None,
+                udp_payload,
+            );
+            self.metrics.record_log(
+                TrafficLogKind::UndersizedQuicInitialDropped,
+                meta.src_ip,
+                Some("QUIC/HTTP3"),
+                None,
+                udp_payload.len().min(u16::MAX as usize) as u16,
+                0,
+            );
+            if let Some(ban_src) = self.bans.record_suspect_strike(
+                meta.src_ip,
+                SuspectKind::NonTlsPayload,
+                udp_payload,
+                cfg,
+                unix_ms,
+            ) {
+                self.metrics.in_drop_banned.fetch_add(1, Ordering::Relaxed);
+                self.metrics.record_log(
+                    TrafficLogKind::IpBanned,
+                    meta.src_ip,
+                    Some(ban_src.as_str()),
+                    None,
+                    0,
+                    0,
+                );
+            }
+            return NfVerdict::Drop;
+        }
+
+        // 4-Tier QUIC Stratification (`Passthrough` | `StandardDecoy` | `MultiDecoy` | `FastFallbackTcp`) + H11 Breaker
+        let q_profile =
+            self.heuristics
+                .recommend_quic_profile(meta.src_ip, &cfg.heuristics, now_ms);
+        if is_long_hdr && q_profile == QuicProfile::FastFallbackTcp {
+            self.metrics
+                .quic_fast_fallback_flows
+                .fetch_add(1, Ordering::Relaxed);
+            // RFC 9000 §8.1 anti-amplification: ONLY emit raw ICMP Port Unreachable (`<= 176 B`)
+            // in response to a verified `>= 1200 B` padded QUIC Client Initial (`<= 0.15x` ratio)
+            // within the global lock-free ICMP token-bucket budget!
             if self.outbound_raw_enabled()
-                && let Some(icmp_len) = build_icmpv4_port_unreachable(pkt, meta, raw_buf)
+                && is_padded_quic_client_initial(udp_payload)
+                && self.allow_icmp_fallback_emission(now_ms)
+                && let Some(icmp_len) = build_icmp_port_unreachable_ip(pkt, meta, raw_buf)
             {
                 if inject_raw(&raw_buf[..icmp_len], meta.src_ip, true) {
                     self.metrics.raw_inject_ok.fetch_add(1, Ordering::Relaxed);
@@ -502,11 +633,22 @@ impl FrontierEngine {
         }
 
         let key = FlowKey::from_ip(meta.src_ip, meta.dst_ip, meta.src_port, meta.dst_port);
-        if self
-            .udp_flows
-            .upsert_inbound(key, meta.ttl, is_long_hdr, is_short_hdr, now_ms)
-        {
+        let (newly_short, active_prof) = self.udp_flows.upsert_inbound_stratified(
+            key,
+            meta.ttl,
+            q_profile,
+            is_long_hdr,
+            is_short_hdr,
+            now_ms,
+        );
+        if newly_short {
             self.heuristics.record_quic_success(meta.src_ip, now_ms);
+            if active_prof == QuicProfile::Passthrough {
+                self.metrics.in_bypass_mark.fetch_add(1, Ordering::Relaxed);
+                return NfVerdict::AcceptWithMark {
+                    mark: cfg.nfqueue.ct_bypass_mark,
+                };
+            }
         }
         self.metrics.in_accept.fetch_add(1, Ordering::Relaxed);
         NfVerdict::Accept
@@ -525,24 +667,107 @@ impl FrontierEngine {
         let udp_payload = &pkt[meta.payload_offset..meta.total_len];
         let is_quic_long = udp_payload.len() >= 36 && (udp_payload[0] & 0x80) != 0;
 
-        let Some((client_ttl, do_decoy, handoff_fastpath)) =
+        let Some((client_ttl, q_prof, first_out, do_decoy, do_vn_decoy, handoff_fastpath)) =
             self.udp_flows.update_outbound(&key, |slot| {
                 slot.out_pkts = slot.out_pkts.saturating_add(1);
                 slot.updated_ms = now_ms;
-                let want_decoy = is_quic_long && !slot.decoy_sent;
-                if want_decoy {
-                    slot.decoy_sent = true;
+                let first = slot.out_pkts == 1;
+                match slot.quic_profile {
+                    QuicProfile::Passthrough => {
+                        let done = slot.out_pkts >= 2 || slot.saw_short_hdr;
+                        (
+                            !done,
+                            (
+                                slot.client_ttl,
+                                slot.quic_profile,
+                                first,
+                                false,
+                                false,
+                                done,
+                            ),
+                        )
+                    }
+                    QuicProfile::MultiDecoy => {
+                        let want_vn = is_quic_long && !slot.vn_decoy_sent;
+                        let want_decoy = is_quic_long && !slot.decoy_sent;
+                        if want_vn {
+                            slot.vn_decoy_sent = true;
+                        }
+                        if want_decoy {
+                            slot.decoy_sent = true;
+                        }
+                        let done = slot.out_pkts >= 6;
+                        (
+                            !done,
+                            (
+                                slot.client_ttl,
+                                slot.quic_profile,
+                                first,
+                                want_decoy,
+                                want_vn,
+                                done,
+                            ),
+                        )
+                    }
+                    QuicProfile::FastFallbackTcp => (
+                        false,
+                        (
+                            slot.client_ttl,
+                            slot.quic_profile,
+                            first,
+                            false,
+                            false,
+                            true,
+                        ),
+                    ),
+                    QuicProfile::StandardDecoy => {
+                        let want_decoy = is_quic_long && !slot.decoy_sent;
+                        if want_decoy {
+                            slot.decoy_sent = true;
+                        }
+                        let done = slot.out_pkts >= 6;
+                        (
+                            !done,
+                            (
+                                slot.client_ttl,
+                                slot.quic_profile,
+                                first,
+                                want_decoy,
+                                false,
+                                done,
+                            ),
+                        )
+                    }
                 }
-                let done = slot.out_pkts >= 6;
-                (!done, (slot.client_ttl, want_decoy, done))
             })
         else {
             self.metrics.out_accept.fetch_add(1, Ordering::Relaxed);
             return NfVerdict::Accept;
         };
 
+        if q_prof == QuicProfile::Passthrough && first_out {
+            let unix_ms = now_unix_ms();
+            if cfg.ban.cgnat_immunity_enabled {
+                self.bans.record_verified_handshake(
+                    meta.dst_ip,
+                    TcpOsClass::Unknown,
+                    client_ttl,
+                    17,
+                    cfg.cgnat_immunity_ttl_ms(),
+                    unix_ms,
+                );
+            }
+            self.metrics
+                .quic_passthrough_flows
+                .fetch_add(1, Ordering::Relaxed);
+            self.metrics
+                .quic_protected_flows
+                .fetch_add(1, Ordering::Relaxed);
+        }
+
         if do_decoy {
             let mut sent_decoy_ttl = 0u8;
+            let mut sent_vn_ttl = 0u8;
             let est_hops = compute_calibrated_decoy_ttl(client_ttl)
                 .map(|(h, _)| h)
                 .unwrap_or(0);
@@ -550,9 +775,24 @@ impl FrontierEngine {
                 && self.outbound_raw_enabled()
                 && let Some((_hops, d_ttl)) = compute_calibrated_decoy_ttl(client_ttl)
             {
-                let decoy_len = build_quic_udp_decoy_packet_ip(pkt, meta, d_ttl, raw_buf);
+                if do_vn_decoy {
+                    let vn_len = build_quic_version_neg_decoy_packet_ip(pkt, meta, d_ttl, raw_buf);
+                    if inject_raw(&raw_buf[..vn_len], meta.dst_ip, true) {
+                        sent_vn_ttl = d_ttl;
+                        self.metrics.raw_inject_ok.fetch_add(1, Ordering::Relaxed);
+                        self.metrics.decoys_injected.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        self.metrics.raw_inject_err.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                let grease_ttl = if do_vn_decoy {
+                    d_ttl.saturating_sub(1).max(2)
+                } else {
+                    d_ttl
+                };
+                let decoy_len = build_quic_udp_decoy_packet_ip(pkt, meta, grease_ttl, raw_buf);
                 if inject_raw(&raw_buf[..decoy_len], meta.dst_ip, true) {
-                    sent_decoy_ttl = d_ttl;
+                    sent_decoy_ttl = grease_ttl;
                     self.metrics.raw_inject_ok.fetch_add(1, Ordering::Relaxed);
                     self.metrics.decoys_injected.fetch_add(1, Ordering::Relaxed);
                 } else {
@@ -571,6 +811,18 @@ impl FrontierEngine {
                     unix_ms,
                 );
             }
+            match q_prof {
+                QuicProfile::MultiDecoy => {
+                    self.metrics
+                        .quic_multi_decoy_flows
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                _ => {
+                    self.metrics
+                        .quic_standard_decoy_flows
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+            }
             self.metrics
                 .quic_protected_flows
                 .fetch_add(1, Ordering::Relaxed);
@@ -585,8 +837,18 @@ impl FrontierEngine {
 
             let mut slices = [XRaySliceSpec::default(); MAX_XRAY_SLICES];
             let mut sc = 0usize;
+            if sent_vn_ttl > 0 {
+                slices[sc] = XRaySliceSpec {
+                    is_outbound: true,
+                    is_decoy: true,
+                    offset: 0,
+                    len: 48,
+                    delay_us: 0,
+                };
+                sc += 1;
+            }
             if sent_decoy_ttl > 0 {
-                slices[0] = XRaySliceSpec {
+                slices[sc] = XRaySliceSpec {
                     is_outbound: true,
                     is_decoy: true,
                     offset: 0,
@@ -603,6 +865,11 @@ impl FrontierEngine {
                 delay_us: 0,
             };
             sc += 1;
+            let strat_badge: &[u8] = if q_prof == QuicProfile::MultiDecoy {
+                b"quic_multi_decoy"
+            } else {
+                b"quic_ttl_decoy"
+            };
             self.xray.record(XRayRecordInput {
                 client_ip: meta.dst_ip,
                 client_os: TcpOsClass::Unknown,
@@ -611,7 +878,7 @@ impl FrontierEngine {
                 action: XRayAction::QuicProtected,
                 sni: Some("QUIC / HTTP/3 :443"),
                 ja4_tag: b"q13d_h3_aead",
-                strategy_name: b"quic_ttl_decoy",
+                strategy_name: strat_badge,
                 client_ttl,
                 estimated_hops: est_hops,
                 decoy_ttl: sent_decoy_ttl,
@@ -655,39 +922,73 @@ impl FrontierEngine {
             return NfVerdict::Accept;
         }
 
-        // Server SYN+ACK -> extract WSopt (unmodified!), store ack0, clamp unscaled TCP.Window
+        // Server SYN+ACK -> extract WSopt (unmodified!), select 4-phase HybridProfile + MicroKnobs, clamp TCP.Window
         if meta.is_syn_ack() {
             let wscale = extract_tcp_wscale(&pkt[meta.l3_header_len..meta.payload_offset]);
             let threat = self.heuristics.threat_level();
             let strat_mask = cfg.desync.enabled_strategy_mask();
-            let bandit_strat = self.heuristics.recommend_strategy_masked(
-                meta.dst_ip,
-                &cfg.heuristics,
-                strat_mask,
-                now_ms,
-            );
-            let mut strategy = resolve_strategy(cfg.desync.strategy, bandit_strat);
-            if matches!(
-                strategy,
-                ConcreteStrategy::SingleHole | ConcreteStrategy::DualHole
-            ) {
-                if self.heuristics.has_pep_mode(meta.dst_ip) {
-                    strategy = ConcreteStrategy::InorderRecordStep;
-                } else if self.heuristics.has_byte_freeze_boost(meta.dst_ip) {
-                    strategy = ConcreteStrategy::JitterFrameMorph;
-                }
-            }
-            let min_win_floor = self.heuristics.min_synack_window_floor(meta.dst_ip);
-            let synack_win =
-                choose_synack_window_for_strategy(&cfg.desync, threat, strategy, &self.rng)
-                    .max(min_win_floor);
-
             let prev = self.flows.get(&key);
             let prev_ttl = prev.map(|s| s.client_ttl).unwrap_or(0);
             let prev_client_wscale = prev.map(|s| s.client_syn_wscale).unwrap_or(0);
             let prev_os = prev.map(|s| s.client_os).unwrap_or(TcpOsClass::Unknown);
+            let prev_syn_flags = prev.map(|s| s.syn_anomaly_flags).unwrap_or(0);
             let prev_tsopt = prev.is_some_and(|s| s.client_has_tsopt);
             let prev_sack = prev.is_some_and(|s| s.client_has_sack_perm);
+
+            let route = self.heuristics.recommend_hybrid_route_ctx(
+                meta.dst_ip,
+                prev_os,
+                prev_tsopt,
+                prev_sack,
+                prev_ttl,
+                prev_client_wscale,
+                0,
+                true,
+                false,
+                &cfg.heuristics,
+                strat_mask,
+                &self.neural,
+                now_ms,
+            );
+            let mut hybrid = route.hybrid;
+            let knobs = route.knobs;
+            let mut strategy = if cfg.desync.strategy == crate::config::StrategyMode::Polymorphic {
+                hybrid.primary_strategy()
+            } else {
+                let fixed = resolve_strategy(cfg.desync.strategy, hybrid.primary_strategy());
+                hybrid = HybridProfile::uniform(fixed).enforce_invariants(
+                    prev_tsopt,
+                    route.pep_mode,
+                    route.decoy_suppressed,
+                );
+                fixed
+            };
+            if matches!(
+                hybrid.inbound_strategy(),
+                ConcreteStrategy::SingleHole | ConcreteStrategy::DualHole
+            ) {
+                if route.pep_mode {
+                    strategy = ConcreteStrategy::InorderRecordStep;
+                    hybrid = HybridProfile::from_profile_index(12);
+                } else if route.boost_128k {
+                    strategy = ConcreteStrategy::JitterFrameMorph;
+                    hybrid = hybrid.repair_phase(4, prev_tsopt, false, route.decoy_suppressed);
+                }
+            }
+            let min_win_floor = route.min_synack_floor;
+            let synack_win = if hybrid.is_hybrid() {
+                choose_synack_window_with_knobs(&cfg.desync, threat, hybrid, knobs, &self.rng)
+                    .max(min_win_floor)
+            } else {
+                choose_synack_window_for_strategy(
+                    &cfg.desync,
+                    threat,
+                    hybrid.inbound_strategy(),
+                    &self.rng,
+                )
+                .max(min_win_floor)
+            };
+
             let init_release = if synack_win < 64 {
                 1200
             } else {
@@ -701,6 +1002,7 @@ impl FrontierEngine {
                     client_syn_wscale: prev_client_wscale,
                     client_ttl: prev_ttl,
                     client_os: prev_os,
+                    syn_anomaly_flags: prev_syn_flags,
                     ja4_bucket: 0,
                     client_has_tsopt: prev_tsopt,
                     client_has_sack_perm: prev_sack,
@@ -709,6 +1011,8 @@ impl FrontierEngine {
                     synack_win,
                     release_offset: init_release,
                     strategy,
+                    hybrid,
+                    knobs,
                     hole_start_offset: cfg.desync.hole_start as u16,
                     desynced: false,
                     client_ack_seen: false,
@@ -796,13 +1100,14 @@ impl FrontierEngine {
                         state.strategy,
                         now_ms,
                     );
-                    self.metrics.inc_strategy_completed(state.strategy);
-                    self.forensics.record_hot(
+                    self.metrics.inc_profile_completed(state.hybrid);
+                    self.forensics.record_hot_hybrid(
                         &cfg.forensics,
                         ForensicKind::HandshakeOk,
                         state.real_client_ip,
                         state.client_os,
-                        Some(state.strategy),
+                        Some(state.hybrid),
+                        state.knobs.digest_u32(),
                         state.client_ttl,
                         0,
                         state.syn_rtt_ms,
@@ -814,11 +1119,11 @@ impl FrontierEngine {
                         state.sni_str(),
                         &[],
                     );
-                    self.metrics.record_log(
+                    self.metrics.record_log_profile(
                         TrafficLogKind::HandshakeCompleted,
                         state.real_client_ip,
                         state.sni_str(),
-                        Some(state.strategy),
+                        Some(state.hybrid),
                         acked.min(u16::MAX as u32) as u16,
                         0,
                     );
@@ -831,14 +1136,15 @@ impl FrontierEngine {
 
             // Multi-segment ClientHello collection phase (before target SNI decision)
             if !state.desynced && (state.prefix_len > 0 || state.tls_next_ext_offset > 0) {
-                if state.strategy == ConcreteStrategy::WindowCascade
+                if state.hybrid.inbound_strategy() == ConcreteStrategy::WindowCascade
                     && state.prefix_len > 0
                     && acked <= state.prefix_len as u32
-                    && let Some((cascade_win, next_stage)) = choose_cascade_ack_window(
+                    && let Some((cascade_win, next_stage)) = choose_cascade_ack_window_with_offset(
                         acked,
                         state.cascade_stage,
                         state.wscale,
                         &cfg.desync,
+                        state.knobs.sni_cut_offset(),
                         &self.rng,
                     )
                 {
@@ -861,8 +1167,13 @@ impl FrontierEngine {
                 if !state.two_stage_done
                     && state.prefix_len > 0
                     && acked <= state.prefix_len as u32
-                    && let Some(stage2_win) =
-                        choose_stage2_ack_window(acked, state.wscale, &cfg.desync, &self.rng)
+                    && let Some(stage2_win) = choose_stage2_ack_window_with_offset(
+                        acked,
+                        state.wscale,
+                        &cfg.desync,
+                        state.knobs.sni_cut_offset(),
+                        &self.rng,
+                    )
                 {
                     self.flows.update_or_remove(&key, |s| {
                         s.two_stage_done = true;
@@ -959,13 +1270,14 @@ impl FrontierEngine {
                     state.strategy,
                     now_ms,
                 );
-                self.metrics.inc_strategy_completed(state.strategy);
-                self.forensics.record_hot(
+                self.metrics.inc_profile_completed(state.hybrid);
+                self.forensics.record_hot_hybrid(
                     &cfg.forensics,
                     ForensicKind::HandshakeOk,
                     state.real_client_ip,
                     state.client_os,
-                    Some(state.strategy),
+                    Some(state.hybrid),
+                    state.knobs.digest_u32(),
                     state.client_ttl,
                     0,
                     state.syn_rtt_ms,
@@ -978,7 +1290,7 @@ impl FrontierEngine {
                     &[],
                 );
 
-                // Polymorphic zero-RTO outbound ServerHello slicing + Auto-Calibrated / Full-TTL PAWS Decoy + Micro-Pacing!
+                // Polymorphic zero-RTO outbound ServerHello slicing (Phase II) + Control Decoy (Phase III) + Micro-Pacing!
                 let sh_slice_len = meta.total_len.saturating_sub(meta.payload_offset);
                 if cfg.desync.desync_server_hello
                     && self.outbound_raw_enabled()
@@ -987,11 +1299,12 @@ impl FrontierEngine {
                 {
                     let rec1_len =
                         inspect_tls_server_hello(&pkt[meta.payload_offset..meta.total_len]);
+                    let sh_strat = state.hybrid.server_hello_strategy();
                     let maybe_plan = plan_server_hello_slicing_payload(
                         &pkt[meta.payload_offset..meta.total_len],
                         rec1_len,
                         &cfg.desync,
-                        state.strategy,
+                        sh_strat,
                         &self.rng,
                     );
                     if let Some(plan) = maybe_plan {
@@ -1003,7 +1316,9 @@ impl FrontierEngine {
                         let decoy_suppressed =
                             self.heuristics.is_decoy_suppressed(state.real_client_ip);
 
-                        if plan.emit_paws_alert && !decoy_suppressed {
+                        if (plan.emit_paws_alert || state.hybrid.uses_paws_teardown())
+                            && !decoy_suppressed
+                        {
                             if let Some((decoy_len, eff_ttl, paws_ok)) =
                                 build_tcp_paws_alert_decoy_ip(
                                     pkt,
@@ -1031,11 +1346,16 @@ impl FrontierEngine {
                                 }
                             }
                         } else if cfg.desync.ttl_paws_decoy
-                            && state.strategy.uses_decoys()
+                            && state.hybrid.uses_ttl_decoy()
                             && !decoy_suppressed
-                            && let Some((_hops, d_ttl)) =
-                                compute_calibrated_decoy_ttl(state.client_ttl)
+                            && let Some((hops, _)) = compute_calibrated_decoy_ttl(state.client_ttl)
                         {
+                            let eff_margin = if hops <= 6 {
+                                state.knobs.decoy_ttl_margin().max(3)
+                            } else {
+                                state.knobs.decoy_ttl_margin().clamp(2, 6)
+                            };
+                            let d_ttl = hops.saturating_sub(eff_margin).clamp(2, 22);
                             let (decoy_len, paws_ok) =
                                 build_tcp_decoy_segment_ip(pkt, meta, d_ttl, raw_buf);
                             if paws_ok {
@@ -1085,7 +1405,7 @@ impl FrontierEngine {
                                 && (cfg.desync.micro_pacing_enabled || plan.pace_slices)
                                 && self.pacer.is_attached()
                             {
-                                let d_us = if is_gated_slice {
+                                let raw_d_us = if is_gated_slice {
                                     let gate_base = ((state.syn_rtt_ms as u64).saturating_mul(650))
                                         .clamp(4_500, 18_000);
                                     gate_base.saturating_add((idx as u64) * 550)
@@ -1102,6 +1422,14 @@ impl FrontierEngine {
                                         cfg.desync.micro_pace_max_us,
                                     );
                                     self.rng.range_usize(pace_min, pace_max) as u64
+                                };
+                                let d_us = if state.hybrid.is_hybrid() {
+                                    state.knobs.scale_delay_u64_jittered(raw_d_us, &self.rng)
+                                } else {
+                                    state
+                                        .knobs
+                                        .scale_delay_us(raw_d_us.min(u32::MAX as u64) as u32)
+                                        as u64
                                 };
                                 if self
                                     .pacer
@@ -1174,11 +1502,11 @@ impl FrontierEngine {
                                 .server_hello_desync
                                 .fetch_add(1, Ordering::Relaxed);
                             self.metrics.out_altered.fetch_add(1, Ordering::Relaxed);
-                            self.metrics.record_log(
+                            self.metrics.record_log_profile(
                                 TrafficLogKind::ServerHelloDesynced,
                                 state.real_client_ip,
                                 None,
-                                Some(plan.strategy),
+                                Some(state.hybrid),
                                 plan.seg1_len as u16,
                                 plan.raw_slice_count as u16,
                             );
@@ -1194,11 +1522,11 @@ impl FrontierEngine {
                     }
                 }
 
-                self.metrics.record_log(
+                self.metrics.record_log_profile(
                     TrafficLogKind::HandshakeCompleted,
                     state.real_client_ip,
                     None,
-                    Some(state.strategy),
+                    Some(state.hybrid),
                     meta.payload_len.min(u16::MAX as usize) as u16,
                     0,
                 );
@@ -1230,9 +1558,17 @@ impl FrontierEngine {
         state: &FlowState,
         inject_raw: &mut dyn FnMut(&[u8], IpAddr, bool) -> bool,
     ) -> NfVerdict {
-        let boost = self.heuristics.has_byte_freeze_boost(state.real_client_ip);
-        let eff_budget_bytes = if boost && cfg.desync.outbound_shaping_bytes > 0 {
+        let boost = self.heuristics.has_byte_freeze_boost(state.real_client_ip)
+            || state.knobs.shaping_budget_kib() >= 128;
+        let pep_now = self.heuristics.has_pep_mode(state.real_client_ip);
+        let decoy_sup = self.heuristics.is_decoy_suppressed(state.real_client_ip);
+        let knob_budget = (state.knobs.shaping_budget_kib() as u32).saturating_mul(1024);
+        let eff_budget_bytes = if cfg.desync.outbound_shaping_bytes == 0 {
+            0
+        } else if boost {
             cfg.desync.outbound_shaping_bytes.max(131_072)
+        } else if state.hybrid.is_hybrid() && knob_budget > 0 {
+            knob_budget.max(cfg.desync.outbound_shaping_bytes)
         } else {
             cfg.desync.outbound_shaping_bytes
         };
@@ -1241,13 +1577,17 @@ impl FrontierEngine {
         } else {
             cfg.desync.outbound_shaping_packets
         };
-        let eff_strategy = if (boost || self.heuristics.has_pep_mode(state.real_client_ip))
-            && !state.strategy.is_anti_freeze()
-        {
-            ConcreteStrategy::JitterFrameMorph
+        // Phase-Targeted Causal Repair: if boost or PEP activates mid-connection, upgrade ONLY Phase IV!
+        let eff_hybrid = if (boost || pep_now) && !state.hybrid.post_hs_mode().is_anti_freeze() {
+            state
+                .hybrid
+                .repair_phase(4, state.client_has_tsopt, pep_now, decoy_sup)
         } else {
-            state.strategy
+            state
+                .hybrid
+                .enforce_invariants(state.client_has_tsopt, pep_now, decoy_sup)
         };
+        let eff_strategy = eff_hybrid.primary_strategy();
 
         let seq_end = meta.seq.wrapping_add(meta.payload_len as u32);
         let is_retransmit =
@@ -1271,12 +1611,13 @@ impl FrontierEngine {
                     now_ms,
                 );
                 self.metrics.inc_anomaly(DpiAnomalyKind::ByteBudgetFreeze);
-                self.forensics.record_hot(
+                self.forensics.record_hot_hybrid(
                     &cfg.forensics,
                     ForensicKind::ByteBudgetFreeze,
                     state.real_client_ip,
                     state.client_os,
-                    Some(state.strategy),
+                    Some(state.hybrid),
+                    state.knobs.digest_u32(),
                     state.client_ttl,
                     0,
                     state.syn_rtt_ms,
@@ -1312,10 +1653,11 @@ impl FrontierEngine {
 
         if self.outbound_raw_enabled()
             && meta.payload_len >= cfg.desync.outbound_split_min_payload
-            && let Some(plan) = plan_outbound_burst_shaping_payload(
+            && let Some(plan) = plan_outbound_burst_shaping_hybrid(
                 &pkt[meta.payload_offset..meta.total_len],
                 &cfg.desync,
-                eff_strategy,
+                eff_hybrid,
+                state.knobs,
                 &self.rng,
             )
         {
@@ -1352,8 +1694,9 @@ impl FrontierEngine {
             for (idx, spec) in plan.raw_slices[..plan.raw_slice_count].iter().enumerate() {
                 let seg_len = build_subrange_segment_ip(pkt, meta, *spec, raw_buf);
                 if idx > 0 && pace_burst {
-                    let d_us =
+                    let raw_d_us =
                         (idx.min(4) as u64).saturating_mul(self.rng.range_usize(350, 850) as u64);
+                    let d_us = state.knobs.scale_delay_us(raw_d_us as u32) as u64;
                     if self
                         .pacer
                         .try_enqueue(&raw_buf[..seg_len], meta.dst_ip, d_us)
@@ -1395,11 +1738,11 @@ impl FrontierEngine {
                     self.flows.remove(&key);
                     self.promote_to_rst_guard(key, state, now_ms);
                     self.metrics.out_bypass_mark.fetch_add(1, Ordering::Relaxed);
-                    self.metrics.record_log(
+                    self.metrics.record_log_profile(
                         TrafficLogKind::OutboundBurstShaped,
                         state.real_client_ip,
                         None,
-                        Some(eff_strategy),
+                        Some(eff_hybrid),
                         new_pkts.min(u16::MAX as u32) as u16,
                         (new_bytes / 1024).max(1).min(u16::MAX as u32) as u16,
                     );
@@ -1482,6 +1825,53 @@ impl FrontierEngine {
 
         // Observe inbound SYN to capture authentic client hop-count TTL, passive OS fingerprint (H9), & burst rate
         if meta.is_syn_only() {
+            // Heuristic H20 (Zero-Window Guard): real OS TCP stacks never emit `SYN` with `Window == 0`!
+            if cfg.heuristics.enabled && cfg.heuristics.detect_active_probers && meta.window == 0 {
+                self.metrics.inc_anomaly(DpiAnomalyKind::SynWindowAnomaly);
+                let _ = self.heuristics.observe_scanner_contour_anomaly(
+                    meta.src_ip,
+                    DpiAnomalyKind::SynWindowAnomaly,
+                    "H20 zero-window TCP SYN probe (win=0) -> dropped".into(),
+                    &cfg.heuristics,
+                    now_ms,
+                );
+                self.forensics.record_hot(
+                    &cfg.forensics,
+                    ForensicKind::ScannerPayload,
+                    meta.src_ip,
+                    TcpOsClass::RawScanner,
+                    None,
+                    meta.ttl,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    None,
+                    b"H20_SYN_WIN_ZERO",
+                );
+                if let Some(ban_src) = self.bans.record_suspect_strike(
+                    meta.src_ip,
+                    SuspectKind::IncompleteTlsDrip,
+                    b"H20_SYN_WIN_ZERO",
+                    cfg,
+                    unix_ms,
+                ) {
+                    self.metrics.in_drop_banned.fetch_add(1, Ordering::Relaxed);
+                    self.metrics.record_log(
+                        TrafficLogKind::IpBanned,
+                        meta.src_ip,
+                        Some(ban_src.as_str()),
+                        None,
+                        0,
+                        0,
+                    );
+                }
+                return NfVerdict::Drop;
+            }
+
             if self
                 .heuristics
                 .observe_client_syn(meta.src_ip, &cfg.heuristics, now_ms)
@@ -1511,6 +1901,36 @@ impl FrontierEngine {
                 meta.window,
                 &pkt[meta.l3_header_len + 20..meta.payload_offset],
             );
+            let mut syn_anomaly_flags = 0u8;
+            if syn_prof.syn_options_anomaly {
+                syn_anomaly_flags |= SYN_ANOM_OPTIONS;
+            }
+            if syn_prof.hard_options_anomaly {
+                syn_anomaly_flags |= SYN_ANOM_HARD_OPTIONS;
+                if cfg.heuristics.enabled && cfg.heuristics.detect_active_probers {
+                    self.metrics
+                        .inc_anomaly(DpiAnomalyKind::SyntheticSynOptions);
+                    let _ = self.heuristics.observe_scanner_contour_anomaly(
+                        meta.src_ip,
+                        DpiAnomalyKind::SyntheticSynOptions,
+                        "H19 malformed/duplicate/undersized-MSS TCP SYN options".into(),
+                        &cfg.heuristics,
+                        now_ms,
+                    );
+                }
+            }
+            if (1..=2_048).contains(&meta.window) && !syn_prof.has_wscale {
+                syn_anomaly_flags |= SYN_ANOM_WINDOW;
+            }
+            if syn_prof.impossible_os_stack {
+                syn_anomaly_flags |= SYN_ANOM_IMPOSSIBLE_STACK;
+            }
+            if self
+                .heuristics
+                .observe_syn_metronome(meta.src_ip, &cfg.heuristics, now_ms)
+            {
+                syn_anomaly_flags |= SYN_ANOM_METRONOME;
+            }
             let client_syn_wscale =
                 extract_tcp_wscale(&pkt[meta.l3_header_len..meta.payload_offset]);
             self.rst_guards.remove(&key);
@@ -1522,6 +1942,7 @@ impl FrontierEngine {
                     client_syn_wscale,
                     client_ttl: meta.ttl,
                     client_os: syn_prof.os_class,
+                    syn_anomaly_flags,
                     ja4_bucket: 0,
                     client_has_tsopt: syn_prof.has_tsopt,
                     client_has_sack_perm: syn_prof.has_sack_perm,
@@ -1530,6 +1951,8 @@ impl FrontierEngine {
                     synack_win: cfg.desync.synack_window,
                     release_offset: cfg.desync.synack_window as u32,
                     strategy: ConcreteStrategy::SingleHole,
+                    hybrid: HybridProfile::uniform(ConcreteStrategy::SingleHole),
+                    knobs: MicroKnobs::default(),
                     hole_start_offset: cfg.desync.hole_start as u16,
                     desynced: false,
                     client_ack_seen: false,
@@ -1595,7 +2018,7 @@ impl FrontierEngine {
                     let sample_len = {
                         use std::io::Write as _;
                         let mut cur = &mut sample_buf[..];
-                        let diff = state.client_ttl.saturating_sub(meta.ttl);
+                        let diff = (state.client_ttl as i16) - (meta.ttl as i16);
                         let _ = write!(
                             cur,
                             "SYN_TTL={} RST_TTL={} d={}",
@@ -1644,11 +2067,14 @@ impl FrontierEngine {
                     return NfVerdict::Accept;
                 }
 
-                if self.heuristics.check_spoofed_rst(
+                // Do NOT rotate/penalize subnet strategies on pre-3WHS unestablished scanner sockets (`rtt_ms == 0`)
+                let penalize_rst = state.client_ack_seen || state.desynced;
+                if self.heuristics.check_spoofed_rst_ex(
                     state.real_client_ip,
                     state.client_ttl,
                     meta.ttl,
                     state.strategy,
+                    penalize_rst,
                     &cfg.heuristics,
                     now_ms,
                 ) {
@@ -1661,12 +2087,13 @@ impl FrontierEngine {
                         .annotate_spoofed_rst(state.real_client_ip, meta.ttl);
                     self.metrics.inc_anomaly(DpiAnomalyKind::SpoofedRstDropped);
                     self.metrics.in_drop_rst.fetch_add(1, Ordering::Relaxed);
-                    self.forensics.record_hot(
+                    self.forensics.record_hot_hybrid(
                         &cfg.forensics,
                         ForensicKind::SpoofedRst,
                         state.real_client_ip,
                         state.client_os,
-                        Some(state.strategy),
+                        Some(state.hybrid),
+                        state.knobs.digest_u32(),
                         state.client_ttl,
                         meta.ttl,
                         state.syn_rtt_ms,
@@ -1689,7 +2116,9 @@ impl FrontierEngine {
                     return NfVerdict::Drop;
                 }
             } else if let Some(guard_entry) = self.rst_guards.get(&key) {
-                let penalize = guard_entry.desynced && !guard_entry.escalated;
+                let is_early_post_hs = now_ms.saturating_sub(guard_entry.hs_completed_ms)
+                    <= EARLY_POST_HS_PENALTY_WINDOW_MS;
+                let penalize = is_early_post_hs && guard_entry.desynced && !guard_entry.escalated;
                 if self.heuristics.check_spoofed_rst_ex(
                     guard_entry.real_client_ip,
                     guard_entry.client_ttl,
@@ -1716,15 +2145,20 @@ impl FrontierEngine {
                         .anomaly_post_handshake_rst
                         .fetch_add(1, Ordering::Relaxed);
                     self.metrics.in_drop_rst.fetch_add(1, Ordering::Relaxed);
-                    self.forensics.record_hot(
+                    self.forensics.record_hot_hybrid(
                         &cfg.forensics,
                         ForensicKind::SpoofedRst,
                         guard_entry.real_client_ip,
                         guard_entry.client_os,
-                        guard_entry.desynced.then_some(guard_entry.strategy),
+                        (is_early_post_hs && guard_entry.desynced).then_some(guard_entry.hybrid),
+                        if is_early_post_hs && guard_entry.desynced {
+                            guard_entry.knobs_digest
+                        } else {
+                            0
+                        },
                         guard_entry.client_ttl,
                         meta.ttl,
-                        0,
+                        guard_entry.syn_rtt_ms,
                         0,
                         0,
                         0,
@@ -1762,12 +2196,13 @@ impl FrontierEngine {
                     now_ms,
                 ) {
                     self.metrics.inc_anomaly(DpiAnomalyKind::DecoyTtlOverreach);
-                    self.forensics.record_hot(
+                    self.forensics.record_hot_hybrid(
                         &cfg.forensics,
                         ForensicKind::DecoyOverreach,
                         guard_entry.real_client_ip,
                         guard_entry.client_os,
-                        Some(guard_entry.strategy),
+                        Some(guard_entry.hybrid),
+                        guard_entry.knobs_digest,
                         guard_entry.client_ttl,
                         guard_entry.decoy_ttl_sent,
                         guard_entry.syn_rtt_ms,
@@ -1798,13 +2233,15 @@ impl FrontierEngine {
         if meta.is_fin() {
             let fin_has_ts = has_tcp_tsopt(&pkt[meta.l3_header_len + 20..meta.payload_offset]);
             if let Some(state) = self.flows.get(&key) {
-                if self.heuristics.check_spoofed_fin(
+                let penalize_fin = state.client_ack_seen || state.desynced;
+                if self.heuristics.check_spoofed_fin_ex(
                     state.real_client_ip,
                     state.client_ttl,
                     meta.ttl,
                     state.client_has_tsopt,
                     fin_has_ts,
                     state.strategy,
+                    penalize_fin,
                     &cfg.heuristics,
                     now_ms,
                 ) {
@@ -1817,12 +2254,13 @@ impl FrontierEngine {
                         .annotate_spoofed_rst(state.real_client_ip, meta.ttl);
                     self.metrics.inc_anomaly(DpiAnomalyKind::SpoofedFinDropped);
                     self.metrics.in_drop_rst.fetch_add(1, Ordering::Relaxed);
-                    self.forensics.record_hot(
+                    self.forensics.record_hot_hybrid(
                         &cfg.forensics,
                         ForensicKind::SpoofedFin,
                         state.real_client_ip,
                         state.client_os,
-                        Some(state.strategy),
+                        Some(state.hybrid),
+                        state.knobs.digest_u32(),
                         state.client_ttl,
                         meta.ttl,
                         state.syn_rtt_ms,
@@ -1846,7 +2284,9 @@ impl FrontierEngine {
                     return NfVerdict::Drop;
                 }
             } else if let Some(guard_entry) = self.rst_guards.get(&key) {
-                let penalize = guard_entry.desynced && !guard_entry.escalated;
+                let is_early_post_hs = now_ms.saturating_sub(guard_entry.hs_completed_ms)
+                    <= EARLY_POST_HS_PENALTY_WINDOW_MS;
+                let penalize = is_early_post_hs && guard_entry.desynced && !guard_entry.escalated;
                 if self.heuristics.check_spoofed_fin_ex(
                     guard_entry.real_client_ip,
                     guard_entry.client_ttl,
@@ -1872,15 +2312,20 @@ impl FrontierEngine {
                         .annotate_spoofed_rst(guard_entry.real_client_ip, meta.ttl);
                     self.metrics.inc_anomaly(DpiAnomalyKind::SpoofedFinDropped);
                     self.metrics.in_drop_rst.fetch_add(1, Ordering::Relaxed);
-                    self.forensics.record_hot(
+                    self.forensics.record_hot_hybrid(
                         &cfg.forensics,
                         ForensicKind::SpoofedFin,
                         guard_entry.real_client_ip,
                         guard_entry.client_os,
-                        guard_entry.desynced.then_some(guard_entry.strategy),
+                        (is_early_post_hs && guard_entry.desynced).then_some(guard_entry.hybrid),
+                        if is_early_post_hs && guard_entry.desynced {
+                            guard_entry.knobs_digest
+                        } else {
+                            0
+                        },
                         guard_entry.client_ttl,
                         meta.ttl,
-                        0,
+                        guard_entry.syn_rtt_ms,
                         0,
                         0,
                         0,
@@ -1913,6 +2358,60 @@ impl FrontierEngine {
         }
 
         let Some(mut state) = self.flows.get(&key) else {
+            // Heuristic H21 fallback: if outbound_shaping_bytes == 0 promoted flow directly to RstGuardTable,
+            // inspect cleartext Fatal TLS Alert arriving within 5s of ServerHello!
+            if (7..=32).contains(&meta.payload_len)
+                && let Some(guard_entry) = self.rst_guards.get(&key)
+                && guard_entry.desynced
+                && !guard_entry.escalated
+                && now_ms.saturating_sub(guard_entry.hs_completed_ms) <= 5_000
+                && let Some(alert_desc) =
+                    inspect_fatal_tls_tamper_alert(&pkt[meta.payload_offset..meta.total_len])
+            {
+                self.rst_guards.update_in_place(&key, |g| {
+                    g.escalated = true;
+                });
+                self.metrics
+                    .inc_anomaly(DpiAnomalyKind::TransitTlsAlertTamper);
+                self.heuristics.record_anomaly_sni_trace(
+                    guard_entry.real_client_ip,
+                    guard_entry.sni_str(),
+                    now_ms,
+                );
+                let _ = self.heuristics.observe_transit_tls_alert_tamper(
+                    guard_entry.real_client_ip,
+                    guard_entry.hybrid.server_hello_strategy(),
+                    alert_desc,
+                    &cfg.heuristics,
+                    now_ms,
+                );
+                self.forensics.record_hot_hybrid(
+                    &cfg.forensics,
+                    ForensicKind::TransitTlsAlert,
+                    guard_entry.real_client_ip,
+                    guard_entry.client_os,
+                    Some(guard_entry.hybrid),
+                    guard_entry.knobs_digest,
+                    guard_entry.client_ttl,
+                    meta.ttl,
+                    guard_entry.syn_rtt_ms,
+                    0,
+                    alert_desc as u32,
+                    0,
+                    guard_entry.ja4_bucket,
+                    Self::guard_forensic_flags(&guard_entry),
+                    guard_entry.sni_str(),
+                    &pkt[meta.payload_offset..meta.total_len],
+                );
+                self.metrics.record_log(
+                    TrafficLogKind::TransitTlsAlertDetected,
+                    guard_entry.real_client_ip,
+                    guard_entry.sni_str(),
+                    Some(guard_entry.hybrid.server_hello_strategy()),
+                    alert_desc as u16,
+                    0,
+                );
+            }
             self.metrics.in_accept.fetch_add(1, Ordering::Relaxed);
             return NfVerdict::Accept;
         };
@@ -1920,6 +2419,54 @@ impl FrontierEngine {
         // Heuristics H15 (middlebox rwnd clamp) & H16 (client ACK ahead of server SND.NXT) on active desynced flows
         if (state.desynced || state.shaping_outbound) && (meta.flags & TCP_ACK) != 0 {
             self.inspect_active_flow_ack(&key, &mut state, meta, cfg, now_ms);
+        }
+
+        // Heuristic H21: Inbound cleartext Fatal TLS Alert (`ContentType=0x15, Level=2`) immediately post-ServerHello
+        // indicates transit corruption / MITM tampering of Phase II ServerHello flight!
+        if state.desynced
+            && (state.awaiting_server_hello
+                || (state.shaping_outbound && state.shaped_outbound_pkts <= 12))
+            && (7..=32).contains(&meta.payload_len)
+            && let Some(alert_desc) =
+                inspect_fatal_tls_tamper_alert(&pkt[meta.payload_offset..meta.total_len])
+        {
+            self.metrics
+                .inc_anomaly(DpiAnomalyKind::TransitTlsAlertTamper);
+            self.heuristics
+                .record_anomaly_sni_trace(state.real_client_ip, state.sni_str(), now_ms);
+            let _ = self.heuristics.observe_transit_tls_alert_tamper(
+                state.real_client_ip,
+                state.hybrid.server_hello_strategy(),
+                alert_desc,
+                &cfg.heuristics,
+                now_ms,
+            );
+            self.forensics.record_hot_hybrid(
+                &cfg.forensics,
+                ForensicKind::TransitTlsAlert,
+                state.real_client_ip,
+                state.client_os,
+                Some(state.hybrid),
+                state.knobs.digest_u32(),
+                state.client_ttl,
+                meta.ttl,
+                state.syn_rtt_ms,
+                state.synack_win,
+                alert_desc as u32,
+                state.hole_retransmits,
+                state.ja4_bucket,
+                Self::flow_forensic_flags(&state),
+                state.sni_str(),
+                &pkt[meta.payload_offset..meta.total_len],
+            );
+            self.metrics.record_log(
+                TrafficLogKind::TransitTlsAlertDetected,
+                state.real_client_ip,
+                state.sni_str(),
+                Some(state.hybrid.server_hello_strategy()),
+                alert_desc as u16,
+                state.shaped_outbound_pkts,
+            );
         }
 
         // Post-handshake client requests pass straight through with zero overhead while burst-shaping
@@ -1984,9 +2531,10 @@ impl FrontierEngine {
                     retrans = s.hole_retransmits;
                     (true, ())
                 });
+                let inbound_strat = state.hybrid.inbound_strategy();
                 if self.heuristics.observe_hole_stall(
                     state.real_client_ip,
-                    state.strategy,
+                    inbound_strat,
                     retrans,
                     &cfg.heuristics,
                     now_ms,
@@ -1998,12 +2546,13 @@ impl FrontierEngine {
                     );
                     self.metrics
                         .inc_anomaly(DpiAnomalyKind::HoleRetransmitStall);
-                    self.forensics.record_hot(
+                    self.forensics.record_hot_hybrid(
                         &cfg.forensics,
                         ForensicKind::HoleStall,
                         state.real_client_ip,
                         state.client_os,
-                        Some(state.strategy),
+                        Some(state.hybrid),
+                        state.knobs.digest_u32(),
                         state.client_ttl,
                         0,
                         state.syn_rtt_ms,
@@ -2018,7 +2567,7 @@ impl FrontierEngine {
                     // Heuristic H12: SACK-capable client stalled on out-of-order hole -> carrier Split-TCP / LTE-PEP!
                     if state.client_has_sack_perm
                         && matches!(
-                            state.strategy,
+                            inbound_strat,
                             ConcreteStrategy::SingleHole | ConcreteStrategy::DualHole
                         )
                         && self.heuristics.observe_pep_coalescing(
@@ -2147,9 +2696,12 @@ impl FrontierEngine {
         let full_payload = &raw_buf[..reass_len];
 
         // Optional inbound PROXY protocol v1/v2 header ahead of TLS ClientHello
+        // Enforces HAProxy PROXY protocol §2.7: ONLY parse PROXY headers from `proxy_protocol.trusted_cidrs`!
         let mut tls_offset = 0usize;
         let mut effective_client_ip = meta.src_ip;
-        if cfg.proxy_protocol.parse_inbound {
+        if cfg.proxy_protocol.parse_inbound
+            && Self::is_trusted_proxy_peer(meta.src_ip, &cfg.proxy_protocol.trusted_cidrs)
+        {
             if let Some(pp) = parse_proxy_protocol(full_payload) {
                 tls_offset = pp.header_len;
                 match pp.version {
@@ -2532,7 +3084,7 @@ impl FrontierEngine {
                 );
                 if recognized {
                     if cfg.ban.cgnat_immunity_enabled {
-                        self.bans.record_verified_handshake(
+                        self.bans.record_fastpath_client_hello(
                             effective_client_ip,
                             state.client_os,
                             eff_ttl,
@@ -2648,10 +3200,53 @@ impl FrontierEngine {
             && !is_os_mismatch
             && cfg.desync.anti_prober_cloaking
             && ja4.is_synthetic_prober(tls_total_len);
+
+        // Zero-FP Browser Rescue for H19/H20/H22: authentic modern browsers (GREASE + PQ ML-KEM / ECH)
+        // behind option-stripping CPEs or asymmetric ECMP routes are never false-positived as raw scanners!
+        let is_modern_browser_ja4 = ja4.has_grease && (ja4.has_pq_mlkem || ja4.has_ech);
+        let has_cgnat_human_immunity = cfg.ban.cgnat_immunity_enabled
+            && self.bans.has_human_immunity(effective_client_ip, unix_ms);
+        let scanner_gates_open = prober_reason.is_none()
+            && cfg.heuristics.enabled
+            && cfg.heuristics.detect_active_probers
+            && !is_carrier_syn_proxy;
+
+        // Heuristic H23: Single-packet impossible kernel contradiction in TCP SYN (`TTL 65..128` + `EOL`/`SACK-before-TS`)
+        let is_impossible_stack =
+            scanner_gates_open && (state.syn_anomaly_flags & SYN_ANOM_IMPOSSIBLE_STACK) != 0;
+        // Heuristic H19: Synthetic / bare `[MSS]` or malformed TLV TCP SYN options
+        let had_hard_syn_opts =
+            scanner_gates_open && (state.syn_anomaly_flags & SYN_ANOM_HARD_OPTIONS) != 0;
+        let is_soft_syn_opts = scanner_gates_open
+            && !had_hard_syn_opts
+            && (state.syn_anomaly_flags & SYN_ANOM_OPTIONS) != 0
+            && !is_modern_browser_ja4;
+        let is_syn_opts_probe = had_hard_syn_opts || is_soft_syn_opts;
+        // Heuristic H20: Unscaled tiny SYN window (`1..=2048` without `WSopt`)
+        let is_syn_win_probe = scanner_gates_open
+            && (state.syn_anomaly_flags & SYN_ANOM_WINDOW) != 0
+            && !is_modern_browser_ja4;
+        // Heuristic H22: Split-stack `SYN -> ClientHello` TTL handoff (`|TTL_syn - TTL_ch| >= 5`) OR 7-packet SYN metronome
+        let is_split_handoff = scanner_gates_open
+            && state.client_ttl > 0
+            && meta.ttl > 0
+            && state.client_ttl.abs_diff(meta.ttl) >= 5
+            && !syn_proxy_spliced
+            && !is_modern_browser_ja4;
+        let is_metronome_probe = scanner_gates_open
+            && (state.syn_anomaly_flags & SYN_ANOM_METRONOME) != 0
+            && !is_modern_browser_ja4
+            && !has_cgnat_human_immunity;
+        let is_split_or_metronome = is_split_handoff || is_metronome_probe;
+
         let suspicious_followup_anatomy = prober_reason.is_none()
             && (is_replay_probe
                 || is_os_mismatch
                 || is_ja4_prober
+                || is_impossible_stack
+                || is_syn_opts_probe
+                || is_syn_win_probe
+                || is_split_or_metronome
                 || (state.client_os == TcpOsClass::RawScanner && !is_carrier_syn_proxy));
         let is_correlated_probe = suspicious_followup_anatomy
             && self.heuristics.check_coordinated_followup_probe(
@@ -2662,12 +3257,71 @@ impl FrontierEngine {
                 now_ms,
             );
 
-        if is_replay_probe || is_os_mismatch || is_ja4_prober || is_correlated_probe {
+        if is_replay_probe
+            || is_os_mismatch
+            || is_ja4_prober
+            || is_impossible_stack
+            || is_syn_opts_probe
+            || is_syn_win_probe
+            || is_split_or_metronome
+            || is_correlated_probe
+        {
             if is_replay_probe {
                 self.metrics
                     .inc_anomaly(DpiAnomalyKind::CensorReplayDetected);
             } else if is_os_mismatch {
                 self.metrics.inc_anomaly(DpiAnomalyKind::OsTlsMismatch);
+            }
+            if is_impossible_stack {
+                self.metrics.inc_anomaly(DpiAnomalyKind::ImpossibleOsStack);
+                let _ = self.heuristics.observe_scanner_contour_anomaly(
+                    effective_client_ip,
+                    DpiAnomalyKind::ImpossibleOsStack,
+                    "H23 impossible single-packet OS kernel contradiction in TCP SYN -> stealth-cloaked".into(),
+                    &cfg.heuristics,
+                    now_ms,
+                );
+            }
+            if is_soft_syn_opts {
+                self.metrics
+                    .inc_anomaly(DpiAnomalyKind::SyntheticSynOptions);
+                let _ = self.heuristics.observe_scanner_contour_anomaly(
+                    effective_client_ip,
+                    DpiAnomalyKind::SyntheticSynOptions,
+                    "H19 synthetic bare-MSS/scanner TCP SYN options -> stealth-cloaked".into(),
+                    &cfg.heuristics,
+                    now_ms,
+                );
+            }
+            if is_syn_win_probe {
+                self.metrics.inc_anomaly(DpiAnomalyKind::SynWindowAnomaly);
+                let _ = self.heuristics.observe_scanner_contour_anomaly(
+                    effective_client_ip,
+                    DpiAnomalyKind::SynWindowAnomaly,
+                    "H20 unscaled tiny TCP SYN window (1..=2048 without WSopt) -> stealth-cloaked"
+                        .into(),
+                    &cfg.heuristics,
+                    now_ms,
+                );
+            }
+            if is_split_or_metronome {
+                self.metrics
+                    .inc_anomaly(DpiAnomalyKind::SplitScanAndMetronome);
+                let detail = if is_split_handoff {
+                    format!(
+                        "H22 split-stack SYN->ClientHello handoff (SYN TTL={}, CH TTL={}) -> stealth-cloaked",
+                        state.client_ttl, meta.ttl
+                    )
+                } else {
+                    "H22 automated metronomic SYN scanner cadence -> stealth-cloaked".into()
+                };
+                let _ = self.heuristics.observe_scanner_contour_anomaly(
+                    effective_client_ip,
+                    DpiAnomalyKind::SplitScanAndMetronome,
+                    detail,
+                    &cfg.heuristics,
+                    now_ms,
+                );
             }
             if is_correlated_probe {
                 self.metrics
@@ -2677,6 +3331,12 @@ impl FrontierEngine {
                 b"correlated_probe_cloak"
             } else if is_replay_probe {
                 b"replay_cloak"
+            } else if is_impossible_stack {
+                b"impossible_stack_cloak"
+            } else if is_split_or_metronome {
+                b"split_metronome_cloak"
+            } else if is_syn_opts_probe || is_syn_win_probe {
+                b"syn_anatomy_cloak"
             } else if is_os_mismatch {
                 b"os_mismatch_cloak"
             } else {
@@ -2767,27 +3427,90 @@ impl FrontierEngine {
         self.bans
             .record_sni_hit(sni, SniRouteMode::Desync, has_h2_alpn, unix_ms);
         let total_stream_len = (tls_offset as u32).saturating_add(tls_total_len);
-        let mut chosen_strategy = if state.synack_sent_ms > 0
-            && cfg.desync.strategy == crate::config::StrategyMode::Polymorphic
-        {
-            state.strategy
-        } else {
-            let bandit_strat = self.heuristics.recommend_strategy_masked(
-                effective_client_ip,
-                &cfg.heuristics,
-                cfg.desync.enabled_strategy_mask(),
-                now_ms,
-            );
-            resolve_strategy(cfg.desync.strategy, bandit_strat)
-        };
+        // When inbound PROXY protocol v1/v2 reveals a real subscriber IP distinct from `SYN+ACK` (`meta.dst_ip`),
+        // or when `SYN+ACK` was not intercepted, evaluate full 4-phase hybrid route & `MicroKnobs` for `effective_client_ip`.
+        // For direct connections (`effective_client_ip == state.real_client_ip`), preserve the `SYN+ACK` `HybridProfile`
+        // while refreshing `MicroKnobs` with the actual measured `syn_rtt_ms`, `ALPN h2`, and `TLS ECH`!
+        let (mut chosen_hybrid, chosen_knobs, pep_mode, boost_128k, decoy_suppressed) =
+            if cfg.desync.strategy == crate::config::StrategyMode::Polymorphic {
+                if state.synack_sent_ms > 0 && effective_client_ip == state.real_client_ip {
+                    let (refreshed_knobs, pep, boost, decoy_sup) =
+                        self.heuristics.refresh_knobs_for_client_hello(
+                            effective_client_ip,
+                            state.client_os,
+                            state.client_has_tsopt,
+                            state.client_has_sack_perm,
+                            eff_ttl,
+                            state.client_syn_wscale,
+                            state.syn_rtt_ms,
+                            has_h2_alpn,
+                            ja4.has_ech,
+                            &self.neural,
+                        );
+                    (state.hybrid, refreshed_knobs, pep, boost, decoy_sup)
+                } else {
+                    let dec = self.heuristics.recommend_hybrid_route_ctx(
+                        effective_client_ip,
+                        state.client_os,
+                        state.client_has_tsopt,
+                        state.client_has_sack_perm,
+                        eff_ttl,
+                        state.client_syn_wscale,
+                        state.syn_rtt_ms,
+                        has_h2_alpn,
+                        ja4.has_ech,
+                        &cfg.heuristics,
+                        cfg.desync.enabled_strategy_mask(),
+                        &self.neural,
+                        now_ms,
+                    );
+                    (
+                        dec.hybrid,
+                        dec.knobs,
+                        dec.pep_mode,
+                        dec.boost_128k,
+                        dec.decoy_suppressed,
+                    )
+                }
+            } else {
+                let dec = self.heuristics.recommend_hybrid_route_ctx(
+                    effective_client_ip,
+                    state.client_os,
+                    state.client_has_tsopt,
+                    state.client_has_sack_perm,
+                    eff_ttl,
+                    state.client_syn_wscale,
+                    state.syn_rtt_ms,
+                    has_h2_alpn,
+                    ja4.has_ech,
+                    &cfg.heuristics,
+                    cfg.desync.enabled_strategy_mask(),
+                    &self.neural,
+                    now_ms,
+                );
+                let fixed = resolve_strategy(cfg.desync.strategy, dec.hybrid.primary_strategy());
+                (
+                    HybridProfile::uniform(fixed),
+                    dec.knobs,
+                    dec.pep_mode,
+                    dec.boost_128k,
+                    dec.decoy_suppressed,
+                )
+            };
+        chosen_hybrid =
+            chosen_hybrid.enforce_invariants(state.client_has_tsopt, pep_mode, decoy_suppressed);
+        let mut chosen_strategy = chosen_hybrid.inbound_strategy();
         if matches!(
             chosen_strategy,
             ConcreteStrategy::SingleHole | ConcreteStrategy::DualHole
         ) {
-            if self.heuristics.has_pep_mode(effective_client_ip) {
+            if pep_mode {
                 chosen_strategy = ConcreteStrategy::InorderRecordStep;
-            } else if self.heuristics.has_byte_freeze_boost(effective_client_ip) {
+                chosen_hybrid = HybridProfile::from_profile_index(12);
+            } else if boost_128k {
                 chosen_strategy = ConcreteStrategy::JitterFrameMorph;
+                chosen_hybrid =
+                    chosen_hybrid.repair_phase(4, state.client_has_tsopt, false, decoy_suppressed);
             }
         }
 
@@ -2820,12 +3543,13 @@ impl FrontierEngine {
         let maybe_plan = if already_cleanly_split {
             None
         } else {
-            plan_client_hello_slicing(
+            plan_client_hello_slicing_with_offset(
                 meta.payload_len,
                 pkt_tls_offset,
                 pkt_sni_span,
                 &cfg.desync,
                 chosen_strategy,
+                chosen_knobs.sni_cut_offset(),
                 &self.rng,
             )
         };
@@ -2841,7 +3565,9 @@ impl FrontierEngine {
                     s.ja4_bucket = ja4_b;
                     s.set_sni(sni, has_h2_alpn, ja4.has_ech);
                     s.real_client_ip = effective_client_ip;
-                    s.strategy = chosen_strategy;
+                    s.hybrid = chosen_hybrid;
+                    s.strategy = chosen_hybrid.primary_strategy();
+                    s.knobs = chosen_knobs;
                     s.release_offset = s.release_offset.min(total_stream_len);
                     s.desynced = true;
                     s.awaiting_server_hello = true;
@@ -2870,7 +3596,7 @@ impl FrontierEngine {
                     action: XRayAction::Desync4Stage,
                     sni,
                     ja4_tag,
-                    strategy_name: chosen_strategy.as_str().as_bytes(),
+                    strategy_name: chosen_hybrid.as_str().as_bytes(),
                     client_ttl: eff_ttl,
                     estimated_hops: est_hops,
                     decoy_ttl: 0,
@@ -2883,12 +3609,12 @@ impl FrontierEngine {
                     slices: xray_slices,
                 });
                 self.metrics.sni_desync.fetch_add(1, Ordering::Relaxed);
-                self.metrics.inc_strategy_selected(chosen_strategy);
-                self.metrics.record_log(
+                self.metrics.inc_profile_selected(chosen_hybrid);
+                self.metrics.record_log_profile(
                     TrafficLogKind::DesyncApplied,
                     effective_client_ip,
                     sni,
-                    Some(chosen_strategy),
+                    Some(chosen_hybrid),
                     effective_prefix.min(u16::MAX as usize) as u16,
                     0,
                 );
@@ -2902,6 +3628,9 @@ impl FrontierEngine {
             promoted.ja4_bucket = ja4_b;
             promoted.set_sni(sni, has_h2_alpn, ja4.has_ech);
             promoted.client_ttl = eff_ttl;
+            promoted.hybrid = chosen_hybrid;
+            promoted.strategy = chosen_hybrid.primary_strategy();
+            promoted.knobs = chosen_knobs;
             self.flows.remove(&key);
             self.promote_to_rst_guard(key, &promoted, now_ms);
             self.metrics.in_bypass_mark.fetch_add(1, Ordering::Relaxed);
@@ -2916,7 +3645,9 @@ impl FrontierEngine {
             s.ja4_bucket = ja4_b;
             s.set_sni(sni, has_h2_alpn, ja4.has_ech);
             s.real_client_ip = effective_client_ip;
-            s.strategy = plan.strategy;
+            s.hybrid = chosen_hybrid;
+            s.strategy = chosen_hybrid.primary_strategy();
+            s.knobs = chosen_knobs;
             s.hole_start_offset = (effective_prefix as u16).saturating_add(plan.primary_hole_start);
             s.release_offset = s.release_offset.min(total_stream_len);
             s.desynced = true;
@@ -2964,7 +3695,7 @@ impl FrontierEngine {
             action: XRayAction::Desync4Stage,
             sni,
             ja4_tag,
-            strategy_name: plan.strategy.as_str().as_bytes(),
+            strategy_name: chosen_hybrid.as_str().as_bytes(),
             client_ttl: eff_ttl,
             estimated_hops: est_hops,
             decoy_ttl: 0,
@@ -2978,12 +3709,12 @@ impl FrontierEngine {
         });
 
         self.metrics.sni_desync.fetch_add(1, Ordering::Relaxed);
-        self.metrics.inc_strategy_selected(plan.strategy);
-        self.metrics.record_log(
+        self.metrics.inc_profile_selected(chosen_hybrid);
+        self.metrics.record_log_profile(
             TrafficLogKind::DesyncApplied,
             effective_client_ip,
             sni,
-            Some(plan.strategy),
+            Some(chosen_hybrid),
             plan.seg1_len.min(u16::MAX as usize) as u16,
             plan.raw_slice_count as u16,
         );
@@ -3039,12 +3770,13 @@ impl FrontierEngine {
                         now_ms,
                     ) {
                         self.metrics.inc_anomaly(DpiAnomalyKind::DecoyTtlOverreach);
-                        self.forensics.record_hot(
+                        self.forensics.record_hot_hybrid(
                             &cfg.forensics,
                             ForensicKind::DecoyOverreach,
                             state.real_client_ip,
                             state.client_os,
-                            Some(state.strategy),
+                            Some(state.hybrid),
+                            state.knobs.digest_u32(),
                             state.client_ttl,
                             state.decoy_ttl_sent,
                             state.syn_rtt_ms,
@@ -3081,12 +3813,13 @@ impl FrontierEngine {
                     );
                     self.metrics
                         .inc_anomaly(DpiAnomalyKind::SpoofedPayloadAckDesync);
-                    self.forensics.record_hot(
+                    self.forensics.record_hot_hybrid(
                         &cfg.forensics,
                         ForensicKind::AckAheadInjection,
                         state.real_client_ip,
                         state.client_os,
-                        Some(state.strategy),
+                        Some(state.hybrid),
+                        state.knobs.digest_u32(),
                         state.client_ttl,
                         meta.ttl,
                         state.syn_rtt_ms,
@@ -3132,12 +3865,13 @@ impl FrontierEngine {
                     {
                         self.metrics
                             .inc_anomaly(DpiAnomalyKind::MiddleboxRwndThrottle);
-                        self.forensics.record_hot(
+                        self.forensics.record_hot_hybrid(
                             &cfg.forensics,
                             ForensicKind::RwndThrottle,
                             state.real_client_ip,
                             state.client_os,
-                            Some(state.strategy),
+                            Some(state.hybrid),
+                            state.knobs.digest_u32(),
                             state.client_ttl,
                             meta.ttl,
                             state.syn_rtt_ms,
@@ -3209,12 +3943,13 @@ impl FrontierEngine {
                 );
                 self.metrics
                     .inc_anomaly(DpiAnomalyKind::SpoofedPayloadAckDesync);
-                self.forensics.record_hot(
+                self.forensics.record_hot_hybrid(
                     &cfg.forensics,
                     ForensicKind::AckAheadInjection,
                     state.real_client_ip,
                     state.client_os,
-                    Some(state.strategy),
+                    Some(state.hybrid),
+                    state.knobs.digest_u32(),
                     state.client_ttl,
                     meta.ttl,
                     state.syn_rtt_ms,
@@ -3250,12 +3985,13 @@ impl FrontierEngine {
                 now_ms,
             ) {
                 self.metrics.inc_anomaly(DpiAnomalyKind::DecoyTtlOverreach);
-                self.forensics.record_hot(
+                self.forensics.record_hot_hybrid(
                     &cfg.forensics,
                     ForensicKind::DecoyOverreach,
                     state.real_client_ip,
                     state.client_os,
-                    Some(state.strategy),
+                    Some(state.hybrid),
+                    state.knobs.digest_u32(),
                     state.client_ttl,
                     state.decoy_ttl_sent,
                     state.syn_rtt_ms,

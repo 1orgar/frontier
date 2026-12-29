@@ -14,6 +14,63 @@ use crate::oidc::{OidcClient, OidcPublicMeta};
 const PBKDF2_ITERATIONS: u32 = 10_000;
 const MAX_LOGIN_FAILURES: u8 = 6;
 const LOCKOUT_WINDOW_SECS: u64 = 60;
+const MAX_TRACKED_LOGIN_IPS: usize = 4_096;
+
+/// Four-tier Role-Based Access Control (RBAC) hierarchy for `frontier-web`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum RbacRole {
+    /// Authenticated SSO account with no assigned Frontier role -> shown "Access Restricted" screen (`403` on data/control APIs).
+    None = 0,
+    /// Read-only observability, X-Ray, Shield inspection, and ClickHouse Analytics querying/export.
+    Viewer = 1,
+    /// Day-to-day NetOps operator: IP/CIDR bans, StrategyPlaybook pins/sync, NeuralEngine training, and traffic/desync tuning.
+    Editor = 2,
+    /// Full administrative control including alert webhooks/tokens, whitelists, mass ban purge, and global engine reset.
+    Admin = 3,
+}
+
+impl RbacRole {
+    pub fn from_claim_str(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "admin" | "frontier-admin" | "frontier_admin" | "superadmin" => Self::Admin,
+            "editor" | "frontier-editor" | "frontier_editor" | "operator" | "frontier-operator" => {
+                Self::Editor
+            }
+            "viewer" | "frontier-viewer" | "frontier_viewer" | "readonly" | "read-only"
+            | "auditor" => Self::Viewer,
+            _ => Self::None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Viewer => "viewer",
+            Self::Editor => "editor",
+            Self::Admin => "admin",
+        }
+    }
+
+    #[inline]
+    pub const fn satisfies(self, min_required: Self) -> bool {
+        (self as u8) >= (min_required as u8)
+    }
+}
+
+/// Maps a list of raw IdP/ZITADEL role/group claims to the highest matching canonical Frontier RBAC role.
+/// Returns `RbacRole::None` (`"none"`) when no recognized Frontier role is present (never defaults to `Admin`).
+pub fn map_oidc_roles_to_rbac(roles: &[String]) -> RbacRole {
+    let mut best = RbacRole::None;
+    for r in roles {
+        let cand = RbacRole::from_claim_str(r);
+        if cand > best {
+            best = cand;
+        }
+    }
+    best
+}
 
 #[derive(Clone, Copy)]
 struct IpAttemptState {
@@ -156,12 +213,7 @@ impl AuthManager {
         let pass_ok = ct_eq(&candidate_dk, &self.password_dk);
 
         if !(user_ok && pass_ok) {
-            let mut map = self.ip_attempts.lock().unwrap();
-            let entry = map.entry(peer_ip).or_insert(IpAttemptState {
-                failures: 0,
-                window_start: now_secs,
-            });
-            entry.failures = entry.failures.saturating_add(1);
+            self.record_login_failure(peer_ip, now_secs);
             return Err(AuthError::InvalidCredentials);
         }
 
@@ -169,6 +221,30 @@ impl AuthManager {
         self.ip_attempts.lock().unwrap().remove(&peer_ip);
 
         Ok(self.issue_token(&self.username, now_secs))
+    }
+
+    pub fn record_login_failure(&self, peer_ip: IpAddr, now_secs: u64) {
+        let mut map = self.ip_attempts.lock().unwrap();
+        if map.len() >= MAX_TRACKED_LOGIN_IPS && !map.contains_key(&peer_ip) {
+            map.retain(|_, st| now_secs.saturating_sub(st.window_start) < LOCKOUT_WINDOW_SECS);
+            if map.len() >= MAX_TRACKED_LOGIN_IPS
+                && let Some(oldest_ip) = map
+                    .iter()
+                    .min_by_key(|(_, st)| st.window_start)
+                    .map(|(&ip, _)| ip)
+            {
+                map.remove(&oldest_ip);
+            }
+        }
+        let entry = map.entry(peer_ip).or_insert(IpAttemptState {
+            failures: 0,
+            window_start: now_secs,
+        });
+        entry.failures = entry.failures.saturating_add(1);
+    }
+
+    pub fn tracked_login_ips_len(&self) -> usize {
+        self.ip_attempts.lock().unwrap().len()
     }
 
     pub fn issue_token(&self, subject: &str, now_secs: u64) -> LoginSuccess {
@@ -182,12 +258,13 @@ impl AuthManager {
         auth_method: &str,
         now_secs: u64,
     ) -> LoginSuccess {
+        let canonical_role = RbacRole::from_claim_str(role).as_str();
         let jti = base64url_encode(&os_random_bytes::<12>());
         let exp = now_secs + self.jwt_ttl_secs;
         let claims = JwtClaims {
             iss: "frontier-web".to_string(),
             sub: subject.to_string(),
-            role: role.to_string(),
+            role: canonical_role.to_string(),
             auth: auth_method.to_string(),
             iat: now_secs,
             exp,
@@ -197,7 +274,7 @@ impl AuthManager {
         LoginSuccess {
             token,
             user: subject.to_string(),
-            role: role.to_string(),
+            role: canonical_role.to_string(),
             auth: auth_method.to_string(),
             expires_at: exp,
             ttl_secs: self.jwt_ttl_secs,

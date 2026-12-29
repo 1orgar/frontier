@@ -7,6 +7,7 @@ pub mod engine;
 pub mod forensics;
 pub mod heuristics;
 pub mod metrics;
+pub mod neural;
 pub mod nfqueue;
 pub mod nft;
 pub mod pacer;

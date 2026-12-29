@@ -1,16 +1,16 @@
-# Step-by-Step Deployment Guide: Frontier v1.1.2 with HAProxy 3.2, ClickHouse & Docker Compose
+# Step-by-Step Deployment Guide: Frontier v1.2.0 with HAProxy 3.2, ClickHouse & Docker Compose
 
 > **Language:** **English** · [Русский](INSTALL_HAPROXY_DOCKER.ru.md)
 
-This guide walks through deploying the full **Frontier + HAProxy 3.2 + Frontier Analytics + Frontier Web** stack for active L3/L4 network perimeter defense, **12-profile middlebox resilience**, and transport session integrity on a single public `:443` endpoint (`TCP` + `UDP/QUIC`).
+This guide walks through deploying the full **Frontier + HAProxy 3.2 + Frontier Analytics + Frontier Web** stack for active L3/L4 network perimeter defense, **18-profile hybrid ensemble middlebox resilience**, and transport session integrity on a single public `:443` endpoint (`TCP` + `UDP/QUIC`).
 
 Architecture overview:
 - **`haproxy`** (`172.28.0.10`) terminates or routes external `:443/tcp` and `:443/udp` traffic:
   - **L4 (`mode tcp`)**: inspects `TLS SNI` without decrypting raw TLS passthrough services (`example.com -> tls-service:443`) and external web gateways;
   - **L7 (`mode http` over internal Linux abstract socket `abns@haproxy-h2-ws` + `quic4@*:443`)**: terminates TLS 1.3, multiplexes WebSockets inside **HTTP/2 (`RFC 8441 Extended CONNECT`)**, and serves **HTTP/3 (QUIC)**.
-- **`frontier`** shares HAProxy's network namespace (`network_mode: "service:haproxy"`), manages an isolated `nftables` table (`table ip frontier` **without touching the host's global ruleset**), drops scanners pre-`conntrack`, orchestrates **12 L3/L4 traffic shaping profiles (`S1–S12`)** with a Causal Escalation DAG and **18 transport anomaly detectors (`H1–H18`)**, offloads verified streams to the kernel fast-path (`ct mark |= 0x40000`), and spools forensic segments `seg-*.jsonl` / `dec-*.jsonl`.
-- **`frontier-analytics`** (`172.28.0.13:9910`, optional) ingests sealed segments by `HWM` into **ClickHouse Native TCP (`:9000`)**, enriches IPs offline via `.mmdb` databases (`ASN`, country, parent `BGP` prefix), and synthesizes the **3-Level Cross-ASN Strategy Playbook**.
-- **`frontier-web`** (`172.28.0.12`, bound to `127.0.0.1:9900`) provides the **OIDC (PKCE S256) / HS256 JWT** operator console (Retina oscilloscopes, Packet X-Ray, ClickHouse Analytics + Playbook, Kernel Shield, and hot RAM calibration) with automatic browser-region **`EN` / `RU` localization (`EN` default)**.
+- **`frontier`** shares HAProxy's network namespace (`network_mode: "service:haproxy"`), manages an isolated `nftables` table (`table ip frontier` **without touching the host's global ruleset**), drops scanners pre-`conntrack`, orchestrates **18 L3/L4 traffic shaping profiles (`S1–S12` + 6 4-phase hybrids)** with a Causal Escalation DAG, **4-tier QUIC stratification**, **Zero-Alloc `Int8 Residual NeuralEngine`**, and **24 transport anomaly detectors (`H1–H24`)**, offloads verified streams to the kernel fast-path (`ct mark |= 0x40000`), and spools forensic segments `seg-*.jsonl` / `dec-*.jsonl`.
+- **`frontier-analytics`** (`172.28.0.13:9910`, optional) ingests sealed segments by `HWM` into **ClickHouse Native TCP (`:9000`)**, enriches IPs offline via `.mmdb` databases (`ASN`, country, parent `BGP` prefix), decodes **`HMM + Viterbi`** carrier regimes, synthesizes the **3-Level Weighted Ensemble Strategy Playbook**, and automatically retrains/pushes `Int8` neural weights.
+- **`frontier-web`** (`172.28.0.12`, bound to `127.0.0.1:9900`) provides the **OIDC (PKCE S256) / HS256 JWT + 4-Tier RBAC (`admin` / `editor` / `viewer` / `none`)** operator console (Retina oscilloscopes over `SSE`, Packet X-Ray, ClickHouse Analytics + Playbook + ML, Kernel Shield, and hot RAM calibration) with 100% offline `.mmdb` GeoIP and automatic browser-region **`EN` / `RU` localization (`EN` default)**.
 
 ---
 
@@ -156,4 +156,4 @@ docker compose up -d --build
   docker exec haproxy haproxy -c -f /usr/local/etc/haproxy/haproxy.cfg && \
   docker kill -s USR2 haproxy
   ```
-- **Prometheus & Grafana**: scrape `:9104/metrics` with `Authorization: Bearer <FRONTIER_API_TOKEN>` and import [`deploy/grafana/frontier-dashboard.json`](../deploy/grafana/frontier-dashboard.json) (`v1.1.2`, covering all 12 profiles `S1–S12` and 18 detectors `H1–H18`).
+- **Prometheus & Grafana**: scrape `:9104/metrics` with `Authorization: Bearer <FRONTIER_API_TOKEN>` and import [`deploy/grafana/frontier-dashboard.json`](../deploy/grafana/frontier-dashboard.json) (`v1.2.0`, covering all 18 profiles `S1–S12 + 6 hybrids`, 4-tier QUIC, and 24 detectors `H1–H24`).

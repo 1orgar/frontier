@@ -1,7 +1,7 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use crate::checksum::{
-    internet_checksum, ipv4_header_checksum, tcp_ipv4_checksum, tcp_ipv6_checksum,
+    icmpv6_checksum, internet_checksum, ipv4_header_checksum, tcp_ipv4_checksum, tcp_ipv6_checksum,
     udp_ipv4_checksum, udp_ipv6_checksum,
 };
 
@@ -713,6 +713,9 @@ pub fn build_tcp_decoy_segment_ip(
 
     let hdr_total = meta.payload_offset;
     let total_len = hdr_total + DUMMY_SH.len();
+    if out_buf.len() < total_len || orig_pkt.len() < hdr_total {
+        return (0, false);
+    }
     out_buf[..hdr_total].copy_from_slice(&orig_pkt[..hdr_total]);
     out_buf[hdr_total..total_len].copy_from_slice(&DUMMY_SH);
 
@@ -877,6 +880,9 @@ pub fn build_quic_udp_decoy_packet_ip(
     const DECOY_QUIC_LEN: usize = 56;
     let hdr_total = meta.payload_offset;
     let total_len = hdr_total + DECOY_QUIC_LEN;
+    if out_buf.len() < total_len || orig_pkt.len() < meta.total_len || meta.total_len < hdr_total {
+        return 0;
+    }
     out_buf[..hdr_total].copy_from_slice(&orig_pkt[..hdr_total]);
 
     // Craft QUIC Long Header Version-Negotiation / GREASE-version decoy echoing connection ID prefix
@@ -919,6 +925,170 @@ pub fn build_quic_udp_decoy_packet_ip(
     }
 
     total_len
+}
+
+/// Builds a second TTL-scoped RFC 9000 §17.2.1 `QUIC Version Negotiation (version = 0x00000000)`
+/// UDP control decoy into `out_buf` (`0` heap allocations) for `QuicProfile::MultiDecoy`.
+pub fn build_quic_version_neg_decoy_packet_ip(
+    orig_pkt: &[u8],
+    meta: &IpUdpMeta,
+    decoy_ttl: u8,
+    out_buf: &mut [u8],
+) -> usize {
+    const VN_QUIC_LEN: usize = 48;
+    let hdr_total = meta.payload_offset;
+    let total_len = hdr_total + VN_QUIC_LEN;
+    if out_buf.len() < total_len || orig_pkt.len() < meta.total_len || meta.total_len < hdr_total {
+        return 0;
+    }
+    out_buf[..hdr_total].copy_from_slice(&orig_pkt[..hdr_total]);
+
+    let orig_payload = &orig_pkt[meta.payload_offset..meta.total_len];
+    let q = &mut out_buf[hdr_total..total_len];
+    q.fill(0x00);
+    q[0] = 0x80 | 0x45; // Long Header form + arbitrary unused bits per RFC 9000 §17.2.1
+    // Version = 0x0000_0000 -> RFC 9000 Version Negotiation
+    q[1..5].copy_from_slice(&[0x00, 0x00, 0x00, 0x00]);
+    let copy_cid = orig_payload.len().saturating_sub(5).min(18);
+    if copy_cid > 0 {
+        q[5..5 + copy_cid].copy_from_slice(&orig_payload[5..5 + copy_cid]);
+    }
+    // Advertise RFC 9000 GREASE versions in tail so client AEAD/VN validation safely ignores if ever reached
+    q[VN_QUIC_LEN - 8..VN_QUIC_LEN - 4].copy_from_slice(&[0x1a, 0x2a, 0x3a, 0x4a]);
+    q[VN_QUIC_LEN - 4..VN_QUIC_LEN].copy_from_slice(&[0x5a, 0x6a, 0x7a, 0x8a]);
+
+    let udp_len = (8 + VN_QUIC_LEN) as u16;
+    out_buf[meta.l3_header_len + 4..meta.l3_header_len + 6].copy_from_slice(&udp_len.to_be_bytes());
+    out_buf[meta.l3_header_len + 6..meta.l3_header_len + 8].copy_from_slice(&[0, 0]);
+
+    match (meta.src_ip, meta.dst_ip) {
+        (IpAddr::V4(src4), IpAddr::V4(dst4)) => {
+            out_buf[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+            let next_id = meta.ip_id.wrapping_sub(17);
+            out_buf[4..6].copy_from_slice(&next_id.to_be_bytes());
+            out_buf[8] = decoy_ttl;
+            let ip_csum = ipv4_header_checksum(&out_buf[..meta.l3_header_len]);
+            out_buf[10..12].copy_from_slice(&ip_csum.to_be_bytes());
+            let udp_csum = udp_ipv4_checksum(src4, dst4, &out_buf[meta.l3_header_len..total_len]);
+            out_buf[meta.l3_header_len + 6..meta.l3_header_len + 8]
+                .copy_from_slice(&udp_csum.to_be_bytes());
+        }
+        (IpAddr::V6(src6), IpAddr::V6(dst6)) => {
+            let ipv6_plen = (total_len - 40) as u16;
+            out_buf[4..6].copy_from_slice(&ipv6_plen.to_be_bytes());
+            out_buf[7] = decoy_ttl;
+            let udp_csum = udp_ipv6_checksum(src6, dst6, &out_buf[meta.l3_header_len..total_len]);
+            out_buf[meta.l3_header_len + 6..meta.l3_header_len + 8]
+                .copy_from_slice(&udp_csum.to_be_bytes());
+        }
+        _ => {}
+    }
+
+    total_len
+}
+
+/// Heuristic H24: Zero-FP RFC 9000 §14.1 / §17.2 + RFC 9369 (`QUIC v2`) validator for inbound `UDP :443` packets.
+/// - Passes `1-RTT Short Header` (`(b0 & 0x80) == 0`) untouched (`0%` FP on QUIC Connection Migration / NAT Rebinding).
+/// - Passes `Version Negotiation` (`ver == 0`), `Version-GREASE` (`0x?a?a?a?a`), `Handshake`, `0-RTT`, and `Retry`.
+/// - Flags Long Header packets violating Fixed Bit (`0x40`), `DCID/SCID > 20 B`, or `QUIC v1/v2 Client Initial < 1200 B`.
+#[inline]
+pub fn is_undersized_or_malformed_quic_client_initial(udp_payload: &[u8]) -> bool {
+    if udp_payload.is_empty() || (udp_payload[0] & 0x80) == 0 {
+        // Short Header (`1-RTT`) or empty (handled by outer non-QUIC guard)
+        return false;
+    }
+    if udp_payload.len() < 7 {
+        return true;
+    }
+    let ver = u32::from_be_bytes([
+        udp_payload[1],
+        udp_payload[2],
+        udp_payload[3],
+        udp_payload[4],
+    ]);
+    if ver == 0 {
+        // RFC 9000 §17.2.1 Version Negotiation
+        return false;
+    }
+    if (udp_payload[0] & 0x40) == 0 {
+        // Non-VN Long Header with Fixed Bit cleared violates RFC 9000 §17.2
+        return true;
+    }
+    let dcid_len = udp_payload[5] as usize;
+    if dcid_len > 20 || 6 + dcid_len >= udp_payload.len() {
+        return true;
+    }
+    let scid_len = udp_payload[6 + dcid_len] as usize;
+    if scid_len > 20 || 7 + dcid_len + scid_len > udp_payload.len() {
+        return true;
+    }
+    if (ver & 0x0f0f_0f0f) == 0x0a0a_0a0a {
+        // Browser RFC 9000 Version-GREASE probe -> always allow
+        return false;
+    }
+    let pkt_type = (udp_payload[0] >> 4) & 0x03;
+    let is_client_initial =
+        (ver == 0x0000_0001 && pkt_type == 0b00) || (ver == 0x6b33_43cf && pkt_type == 0b01);
+    is_client_initial && udp_payload.len() < 1_200
+}
+
+/// RFC 9000 §8.1 / §14.1 anti-amplification check for `QuicProfile::FastFallbackTcp`:
+/// Returns `true` ONLY when `udp_payload` is a valid `>= 1200 B` padded QUIC Client Initial
+/// (`v1`, `v2`, or RFC 9000 Version-GREASE), guaranteeing `<= 0.15x` response size when emitting
+/// a `56..176 B` ICMPv4/ICMPv6 Port Unreachable packet (zero UDP->ICMP reflection/amplification).
+#[inline]
+pub fn is_padded_quic_client_initial(udp_payload: &[u8]) -> bool {
+    if udp_payload.len() < 1_200 || (udp_payload[0] & 0xc0) != 0xc0 {
+        return false;
+    }
+    let ver = u32::from_be_bytes([
+        udp_payload[1],
+        udp_payload[2],
+        udp_payload[3],
+        udp_payload[4],
+    ]);
+    if ver == 0 {
+        return false;
+    }
+    let dcid_len = udp_payload[5] as usize;
+    if dcid_len > 20 || 6 + dcid_len >= udp_payload.len() {
+        return false;
+    }
+    let scid_len = udp_payload[6 + dcid_len] as usize;
+    if scid_len > 20 || 7 + dcid_len + scid_len > udp_payload.len() {
+        return false;
+    }
+    if (ver & 0x0f0f_0f0f) == 0x0a0a_0a0a {
+        return true;
+    }
+    let pkt_type = (udp_payload[0] >> 4) & 0x03;
+    (ver == 0x0000_0001 && pkt_type == 0b00) || (ver == 0x6b33_43cf && pkt_type == 0b01)
+}
+
+/// Heuristic H21: Zero-FP detector for inbound cleartext `Fatal TLS Alert` (`ContentType=0x15, Level=0x02`)
+/// triggered immediately after `ServerHello` when an inline transit node corrupts, drops, or injects into
+/// the TLS handshake stream. Ignores `Warning (0x01)`, `close_notify (0)`, and `user_canceled (90)`.
+#[inline]
+pub fn inspect_fatal_tls_tamper_alert(payload: &[u8]) -> Option<u8> {
+    if payload.len() < 7 || payload.len() > 32 {
+        return None;
+    }
+    if payload[0] != 0x15 || payload[1] != 0x03 || !(0x01..=0x04).contains(&payload[2]) {
+        return None;
+    }
+    let rec_len = u16::from_be_bytes([payload[3], payload[4]]);
+    if rec_len != 2 || payload[5] != 0x02 {
+        return None;
+    }
+    let desc = payload[6];
+    if matches!(
+        desc,
+        10 | 20 | 22 | 40 | 42 | 47 | 48 | 50 | 51 | 70 | 71 | 112
+    ) {
+        Some(desc)
+    } else {
+        None
+    }
 }
 
 /// Helper to craft clean synthetic IPv4+UDP packets for QUIC / UDP unit & integration tests.
@@ -982,15 +1152,30 @@ pub struct SynOptionProfile {
     pub os_class: TcpOsClass,
     pub has_tsopt: bool,
     pub has_sack_perm: bool,
+    pub has_wscale: bool,
+    /// H19: Synthetic / scanner TCP SYN options (bare `[MSS]` without WS/SACK/TS, duplicate option kinds,
+    /// malformed TLV lengths, undersized RFC 1122 MSS `< 536`, or empty options with small window `<= 4096`).
+    pub syn_options_anomaly: bool,
+    /// True when `syn_options_anomaly` is a hard protocol violation (duplicate option kind, malformed TLV length,
+    /// or undersized MSS `< 536`) rather than bare/stripped options.
+    pub hard_options_anomaly: bool,
+    /// H23: Single-packet impossible kernel contradiction in `TCP SYN` (e.g. Windows `TTL 65..=128` + `EOL` or
+    /// Linux `[SACK_PERM before TSopt]` order; or `Window == 65535` + `EOL` missing `WSopt`/`TSopt`; or `TTL > 128` + `EOL`).
+    pub impossible_os_stack: bool,
 }
 
-/// Zero-allocation (~15 ns) passive `p0f`-style classifier of incoming `TCP SYN` options & TTL.
+/// Zero-allocation (~15 ns) passive `p0f`-style classifier of incoming `TCP SYN` options, window, & TTL (`H9`, `H19`, `H23`).
 #[inline]
 pub fn inspect_syn_tcp_options(ttl: u8, window: u16, tcp_opts: &[u8]) -> SynOptionProfile {
+    let mut has_mss = false;
+    let mut mss_val = 0u16;
+    let mut has_wscale = false;
     let mut has_tsopt = false;
     let mut has_sack_perm = false;
     let mut has_eol = false;
     let mut sack_before_ts = false;
+    let mut malformed_tlv = false;
+    let mut dup_kind = false;
 
     let mut idx = 0usize;
     while idx < tcp_opts.len() {
@@ -1004,24 +1189,79 @@ pub fn inspect_syn_tcp_options(ttl: u8, window: u16, tcp_opts: &[u8]) -> SynOpti
             continue;
         }
         if idx + 1 >= tcp_opts.len() {
+            malformed_tlv = true;
             break;
         }
         let len = tcp_opts[idx + 1] as usize;
         if len < 2 || idx + len > tcp_opts.len() {
+            malformed_tlv = true;
             break;
         }
-        if kind == 4 && len == 2 {
-            has_sack_perm = true;
-            if !has_tsopt {
-                sack_before_ts = true;
+        match kind {
+            2 => {
+                if len != 4 {
+                    malformed_tlv = true;
+                } else {
+                    if has_mss {
+                        dup_kind = true;
+                    }
+                    has_mss = true;
+                    mss_val = u16::from_be_bytes([tcp_opts[idx + 2], tcp_opts[idx + 3]]);
+                }
             }
-        } else if kind == 8 && len == 10 {
-            has_tsopt = true;
+            3 => {
+                if len != 3 {
+                    malformed_tlv = true;
+                } else {
+                    if has_wscale {
+                        dup_kind = true;
+                    }
+                    has_wscale = true;
+                }
+            }
+            4 => {
+                if len != 2 {
+                    malformed_tlv = true;
+                } else {
+                    if has_sack_perm {
+                        dup_kind = true;
+                    }
+                    has_sack_perm = true;
+                    if !has_tsopt {
+                        sack_before_ts = true;
+                    }
+                }
+            }
+            8 => {
+                if len != 10 {
+                    malformed_tlv = true;
+                } else {
+                    if has_tsopt {
+                        dup_kind = true;
+                    }
+                    has_tsopt = true;
+                }
+            }
+            _ => {}
         }
         idx += len;
     }
 
-    let os_class = if ttl > 128 {
+    let hard_options_anomaly = malformed_tlv || dup_kind || (has_mss && mss_val < 536);
+    // ZMap / Masscan / Nmap `-sS` bare `[MSS]`-only SYN template (Windows 3-option SYN has `has_wscale && has_sack_perm` -> false!)
+    let bare_scanner_opts =
+        !tcp_opts.is_empty() && has_mss && !has_wscale && !has_sack_perm && !has_tsopt;
+    let empty_small_win = tcp_opts.is_empty() && window <= 4_096;
+    let syn_options_anomaly = hard_options_anomaly || bare_scanner_opts || empty_small_win;
+
+    // H23: Single-packet impossible kernel contradictions:
+    // 1. Windows TTL (65..=128) or Solaris/Router TTL (>128) paired with Linux `[SACK_PERM before TSopt]` order;
+    // 2. Apple/BSD `Window = 65535` paired with Linux `[SACK_PERM before TSopt]` order (Linux uses MSS multiples like 64240/65160/29200).
+    // Note: RFC 793 `EOL (0x00)` 32-bit word alignment padding is explicitly allowed (`0%` FP on Windows RFC1323 & BSD).
+    let impossible_os_stack =
+        has_tsopt && sack_before_ts && ((65..=128).contains(&ttl) || ttl > 128 || window == 65_535);
+
+    let os_class = if ttl > 128 || impossible_os_stack {
         TcpOsClass::RawScanner
     } else if tcp_opts.is_empty() {
         if window <= 2048 {
@@ -1030,12 +1270,7 @@ pub fn inspect_syn_tcp_options(ttl: u8, window: u16, tcp_opts: &[u8]) -> SynOpti
             TcpOsClass::Unknown
         }
     } else if (65..=128).contains(&ttl) {
-        // Real Windows 10/11 uses Initial TTL=128 and never emits Linux `[MSS, SACK_PERM, TSopt, WS]` order
-        if has_tsopt && sack_before_ts {
-            TcpOsClass::RawScanner
-        } else {
-            TcpOsClass::Windows
-        }
+        TcpOsClass::Windows
     } else if window == 65_535 && (has_eol || (!sack_before_ts && has_tsopt)) {
         TcpOsClass::Apple
     } else {
@@ -1046,6 +1281,10 @@ pub fn inspect_syn_tcp_options(ttl: u8, window: u16, tcp_opts: &[u8]) -> SynOpti
         os_class,
         has_tsopt,
         has_sack_perm,
+        has_wscale,
+        syn_options_anomaly,
+        hard_options_anomaly,
+        impossible_os_stack,
     }
 }
 
@@ -1112,6 +1351,44 @@ pub fn build_icmpv4_port_unreachable(
     let icmp_csum = internet_checksum(&out_buf[20..total_len]);
     out_buf[22..24].copy_from_slice(&icmp_csum.to_be_bytes());
     Some(total_len)
+}
+
+/// Dual-stack RFC 792 `ICMPv4 Type=3 Code=3` + RFC 4443 `ICMPv6 Type=1 Code=4` (`Port Unreachable`)
+/// builder (`0` heap allocations) for `QuicProfile::FastFallbackTcp` and `H11` QUIC circuit breaker.
+pub fn build_icmp_port_unreachable_ip(
+    orig_udp_pkt: &[u8],
+    meta: &IpUdpMeta,
+    out_buf: &mut [u8],
+) -> Option<usize> {
+    match (meta.src_ip, meta.dst_ip) {
+        (IpAddr::V4(_), IpAddr::V4(_)) => {
+            build_icmpv4_port_unreachable(orig_udp_pkt, meta, out_buf)
+        }
+        (IpAddr::V6(client6), IpAddr::V6(server6)) => {
+            let quote_len = (meta.l3_header_len + 8).min(orig_udp_pkt.len()).min(128);
+            let icmp_len = 8 + quote_len;
+            let total_len = 40 + icmp_len;
+            if out_buf.len() < total_len {
+                return None;
+            }
+            out_buf[..total_len].fill(0);
+            // Outer IPv6 header (server -> client)
+            out_buf[0] = 0x60;
+            out_buf[4..6].copy_from_slice(&(icmp_len as u16).to_be_bytes());
+            out_buf[6] = 58; // IPPROTO_ICMPV6
+            out_buf[7] = 64; // Hop Limit
+            out_buf[8..24].copy_from_slice(&server6.octets());
+            out_buf[24..40].copy_from_slice(&client6.octets());
+            // ICMPv6 Type 1 (Destination Unreachable), Code 4 (Port Unreachable)
+            out_buf[40] = 1;
+            out_buf[41] = 4;
+            out_buf[48..48 + quote_len].copy_from_slice(&orig_udp_pkt[..quote_len]);
+            let csum = icmpv6_checksum(server6, client6, &out_buf[40..total_len]);
+            out_buf[42..44].copy_from_slice(&csum.to_be_bytes());
+            Some(total_len)
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]

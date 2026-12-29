@@ -948,6 +948,52 @@ input:focus, select:focus, textarea:focus {
   transition: width 0.25s ease;
 }
 
+.strat-hybrid-divider {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-top: 6px;
+  padding: 6px 4px 2px;
+  border-top: 1px dashed rgba(200, 164, 104, 0.24);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--gold-bright);
+}
+
+.strat-row-hybrid {
+  border-color: rgba(200, 164, 104, 0.28);
+  background: linear-gradient(180deg, rgba(200, 164, 104, 0.045), var(--oled-bay));
+}
+
+.strat-hybrid-badge {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 5px;
+  border-radius: 3px;
+  font-size: 9.5px;
+  letter-spacing: 0.05em;
+  color: var(--gold-bright);
+  border: 1px solid rgba(200, 164, 104, 0.36);
+  background: rgba(200, 164, 104, 0.1);
+  vertical-align: middle;
+}
+
+.strat-phase-sub {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--muted);
+  margin: -3px 0 6px;
+  letter-spacing: 0.01em;
+}
+
+.tag-hybrid {
+  color: var(--gold-bright);
+  border-color: rgba(200, 164, 104, 0.42);
+  background: rgba(200, 164, 104, 0.11);
+}
+
 .anomalies-grid {
   display: grid;
   grid-template-columns: repeat(2, 1fr);
@@ -2456,4 +2502,83 @@ code.copyable, .data-table code, .xray-card code {
     flex-direction: column;
     align-items: stretch;
   }
+}
+
+/* ==========================================================================
+   RBAC Role Badges, Read-Only Guardrails & No-Access Overlay
+   ========================================================================== */
+.jwt-role-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  border: 1px solid var(--hairline-strong);
+}
+
+.jwt-role-tag.role-admin {
+  color: var(--gold-bright);
+  border-color: var(--gold-border);
+  background: rgba(200, 164, 104, 0.14);
+}
+
+.jwt-role-tag.role-editor {
+  color: #7cc5ff;
+  border-color: rgba(124, 197, 255, 0.36);
+  background: rgba(124, 197, 255, 0.11);
+}
+
+.jwt-role-tag.role-viewer {
+  color: var(--titanium);
+  border-color: var(--hairline-strong);
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.jwt-role-tag.role-none {
+  color: #ff858f;
+  border-color: rgba(227, 93, 106, 0.42);
+  background: rgba(227, 93, 106, 0.12);
+}
+
+.noacc-card {
+  max-width: 460px;
+}
+
+.noacc-user-box {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 16px 0 12px;
+  padding: 10px 12px;
+  background: var(--oled-bay);
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--radius-sm);
+  font-size: 12.5px;
+  color: var(--oled-white);
+}
+
+.noacc-desc {
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--titanium);
+  margin: 6px 0 4px;
+}
+
+body[data-role="viewer"] [data-ban],
+body[data-role="viewer"] [data-unban],
+body[data-role="viewer"] [data-del-pb-cidr],
+body[data-role="viewer"] [data-an-pin-sub] {
+  display: none !important;
+}
+
+button:disabled,
+input:disabled,
+select:disabled,
+textarea:disabled {
+  opacity: 0.45;
+  cursor: not-allowed !important;
 }

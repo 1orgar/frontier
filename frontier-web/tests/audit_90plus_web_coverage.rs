@@ -778,7 +778,7 @@ fn test_zitadel_oidc_pkce_discovery_callback_roles_csrf_refresh_and_rp_logout() 
         .next()
         .unwrap();
 
-    // 7. GET /api/auth/me with HttpOnly cookie -> user="kirill.ops", auth="oidc", role="frontier-admin"
+    // 7. GET /api/auth/me with HttpOnly cookie -> user="kirill.ops", auth="oidc", role="admin"
     let (me_code, _, me_body) = raw_http_bytes(
         web_addr,
         &format!(
@@ -789,7 +789,7 @@ fn test_zitadel_oidc_pkce_discovery_callback_roles_csrf_refresh_and_rp_logout() 
     let me_json: serde_json::Value = serde_json::from_slice(&me_body).unwrap();
     assert_eq!(me_json["user"], "kirill.ops");
     assert_eq!(me_json["auth"], "oidc");
-    assert_eq!(me_json["role"], "frontier-admin");
+    assert_eq!(me_json["role"], "admin");
 
     // 8. POST /api/auth/refresh preserves auth="oidc" and role="frontier-admin"
     let (rf_code, rf_hdr, rf_body) = raw_http_bytes(
@@ -1515,4 +1515,473 @@ fn test_oidc_post_pkce_roles_crypto_jwt_and_callback_error_edges() {
     stop.store(true, Ordering::Relaxed);
     let _ = TcpStream::connect(idp_addr);
     idp_h.join().unwrap();
+}
+
+#[test]
+fn test_v1_2_offline_mmdb_hot_reload_sse_live_stream_and_ml_bff_routes() {
+    use std::fs;
+    use std::sync::Mutex;
+
+    fn mmdb_str(s: &str) -> Vec<u8> {
+        let b = s.as_bytes();
+        let mut out = if b.len() < 29 {
+            vec![(2u8 << 5) | (b.len() as u8)]
+        } else {
+            vec![(2u8 << 5) | 29, (b.len() - 29) as u8]
+        };
+        out.extend_from_slice(b);
+        out
+    }
+    fn mmdb_u16(v: u16) -> Vec<u8> {
+        let bytes = v.to_be_bytes();
+        vec![(5u8 << 5) | 2, bytes[0], bytes[1]]
+    }
+    fn mmdb_u32(v: u32) -> Vec<u8> {
+        let bytes = v.to_be_bytes();
+        vec![(6u8 << 5) | 4, bytes[0], bytes[1], bytes[2], bytes[3]]
+    }
+    fn mmdb_u64(v: u64) -> Vec<u8> {
+        let bytes = v.to_be_bytes();
+        let mut out = vec![8u8, 2u8];
+        out.extend_from_slice(&bytes);
+        out
+    }
+    fn mmdb_map(entries: &[(&str, Vec<u8>)]) -> Vec<u8> {
+        let mut out = vec![(7u8 << 5) | (entries.len() as u8)];
+        for (k, v) in entries {
+            out.extend_from_slice(&mmdb_str(k));
+            out.extend_from_slice(v);
+        }
+        out
+    }
+    fn build_minimal_mmdb(record_data: &[u8]) -> Vec<u8> {
+        let target_rec: u32 = 1 + 16;
+        let node = [
+            ((target_rec >> 16) & 0xFF) as u8,
+            ((target_rec >> 8) & 0xFF) as u8,
+            (target_rec & 0xFF) as u8,
+            ((target_rec >> 16) & 0xFF) as u8,
+            ((target_rec >> 8) & 0xFF) as u8,
+            (target_rec & 0xFF) as u8,
+        ];
+        let mut file = Vec::new();
+        file.extend_from_slice(&node);
+        file.extend_from_slice(&[0u8; 16]);
+        file.extend_from_slice(record_data);
+        file.extend_from_slice(b"\xAB\xCD\xEFMaxMind.com");
+        let meta = mmdb_map(&[
+            ("binary_format_major_version", mmdb_u16(2)),
+            ("binary_format_minor_version", mmdb_u16(0)),
+            ("build_epoch", mmdb_u64(1_700_000_000)),
+            ("database_type", mmdb_str("GeoLite2-Test")),
+            ("description", vec![7u8 << 5]),
+            ("ip_version", mmdb_u16(4)),
+            ("languages", vec![0x00, 4]),
+            ("node_count", mmdb_u32(1)),
+            ("record_size", mmdb_u16(24)),
+        ]);
+        file.extend_from_slice(&meta);
+        file
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "frontier_web_v12_{}_{}",
+        std::process::id(),
+        UpstreamCollector::now_ms()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let asn_path = dir.join("asn.mmdb");
+    let cc_path = dir.join("country.mmdb");
+
+    let asn_rec = mmdb_map(&[
+        ("autonomous_system_number", mmdb_u32(64512)),
+        (
+            "autonomous_system_organization",
+            mmdb_str("Nordic Cloud Hosting"),
+        ),
+    ]);
+    let cc_rec = mmdb_map(&[("country", mmdb_map(&[("iso_code", mmdb_str("fi"))]))]);
+    fs::write(&asn_path, build_minimal_mmdb(&asn_rec)).unwrap();
+    fs::write(&cc_path, build_minimal_mmdb(&cc_rec)).unwrap();
+
+    // 1. Offline `.mmdb` lookup (`0` network calls) + async CGNAT hosting hint callback
+    let geo = GeoIpResolver::with_mmdb(Some(asn_path.clone()), Some(cc_path.clone()));
+    assert_eq!(geo.mmdb_status(), (true, true));
+    let hinted = Arc::new(Mutex::new(Vec::<String>::new()));
+    let hinted_cl = Arc::clone(&hinted);
+    let sd = Arc::new(AtomicBool::new(false));
+    let geo_h = geo.spawn_worker(Arc::clone(&sd), move |hosting, _mobile| {
+        hinted_cl.lock().unwrap().extend(hosting);
+    });
+
+    let resolved = geo.resolve_cached_and_enqueue(["85.140.10.25", "85.140.10.0/24"]);
+    let info = resolved.get("85.140.10.25").expect("offline mmdb hit");
+    assert_eq!(info.country_code, "FI");
+    assert_eq!(info.country, "Finland");
+    assert!(info.provider.contains("AS64512"));
+    assert!(info.hosting);
+    thread::sleep(Duration::from_millis(60));
+    assert!(!hinted.lock().unwrap().is_empty());
+
+    // 2. Mock `frontier` + `frontier-analytics` servers for ML BFF routes & SSE live stream
+    let an_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    an_listener.set_nonblocking(true).unwrap();
+    let an_addr = an_listener.local_addr().unwrap();
+    let sd_an = Arc::clone(&sd);
+    let an_h = thread::spawn(move || {
+        while !sd_an.load(Ordering::Relaxed) {
+            match an_listener.accept() {
+                Ok((mut st, _)) => {
+                    let _ = st.set_nonblocking(false);
+                    let req = read_full_http_req(&mut st);
+                    let body = if req.contains("/api/v1/ml/train-push") {
+                        r#"{"model_version":3,"source":"clickhouse_residual_l2","trained_samples":512,"etc_mimicry_score_pct":96}"#
+                    } else if req.contains("/api/v1/ml/status") {
+                        r#"{"model_version":2,"source":"clickhouse_residual_l2","trained_samples":256,"etc_mimicry_score_pct":95}"#
+                    } else {
+                        r#"{"status":"ok","clickhouse_connected":true}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = st.write_all(resp.as_bytes());
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let auth = Arc::new(AuthManager::new("admin".into(), "secret-pass", None, 3600));
+    let login = auth
+        .login(
+            "127.0.0.1".parse().unwrap(),
+            "admin",
+            "secret-pass",
+            AuthManager::now_unix_secs(),
+        )
+        .unwrap();
+    let collector = UpstreamCollector::with_geoip("http://127.0.0.1:9", None, Arc::clone(&geo));
+    collector.configure_analytics(Some(format!("http://{an_addr}")), None);
+
+    let (web_addr, web_h) = spawn_web_server(
+        "127.0.0.1:0".parse().unwrap(),
+        Arc::clone(&auth),
+        Arc::clone(&collector),
+        Arc::clone(&sd),
+    )
+    .unwrap();
+
+    // `GET /api/events/stream?once=true` returns `text/event-stream` with initial dashboard event
+    let (sse_code, sse_head, sse_body) = raw_http_bytes(
+        web_addr,
+        &format!(
+            "GET /api/events/stream?once=true&points=30 HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+            login.token
+        ),
+    );
+    assert_eq!(sse_code, 200);
+    assert!(sse_head.to_ascii_lowercase().contains("text/event-stream"));
+    assert!(String::from_utf8_lossy(&sse_body).contains("event: dashboard"));
+
+    // Live multi-frame SSE connection receiving pushed broadcast frame from collector!
+    let mut live_sse = TcpStream::connect(web_addr).unwrap();
+    live_sse
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    live_sse
+        .write_all(
+            format!(
+                "GET /api/events/stream HTTP/1.1\r\nHost: localhost\r\nCookie: frontier_jwt={}\r\n\r\n",
+                login.token
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    thread::sleep(Duration::from_millis(40));
+    collector.broadcast_sse_snapshot();
+    let mut chunk = [0u8; 4096];
+    let n = live_sse.read(&mut chunk).unwrap();
+    assert!(n > 32);
+    assert!(String::from_utf8_lossy(&chunk[..n]).contains("event: dashboard"));
+    drop(live_sse);
+
+    // `GET /api/analytics/ml/status` & `POST /api/analytics/ml/train-push`
+    let (ml_st_code, _, ml_st_body) = raw_http_bytes(
+        web_addr,
+        &format!(
+            "GET /api/analytics/ml/status HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+            login.token
+        ),
+    );
+    assert_eq!(ml_st_code, 200);
+    assert!(String::from_utf8_lossy(&ml_st_body).contains("\"model_version\":2"));
+
+    let (ml_push_code, _, ml_push_body) = raw_http_bytes(
+        web_addr,
+        &format!(
+            "POST /api/analytics/ml/train-push HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nX-Frontier-Web: 1\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}",
+            login.token
+        ),
+    );
+    assert_eq!(ml_push_code, 200);
+    assert!(String::from_utf8_lossy(&ml_push_body).contains("\"model_version\":3"));
+
+    sd.store(true, Ordering::Relaxed);
+    let _ = TcpStream::connect(web_addr);
+    let _ = TcpStream::connect(an_addr);
+    web_h.join().unwrap();
+    an_h.join().unwrap();
+    geo_h.join().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_rbac_four_roles_matrix_oidc_hardening_413_and_proxy_trust() {
+    use frontier_web::auth::{RbacRole, map_oidc_roles_to_rbac};
+    use frontier_web::oidc::{OidcClient, OidcConfig, OidcTokenAuthMethod};
+    use frontier_web::server::{TrustedProxyNet, is_trusted_proxy_ip};
+
+    // 1. Canonical RBAC role mapping & hierarchy (`None < Viewer < Editor < Admin`)
+    assert_eq!(map_oidc_roles_to_rbac(&[]), RbacRole::None);
+    assert_eq!(
+        map_oidc_roles_to_rbac(&["some-other-project-role".into()]),
+        RbacRole::None
+    );
+    assert_eq!(
+        map_oidc_roles_to_rbac(&["frontier-viewer".into()]),
+        RbacRole::Viewer
+    );
+    assert_eq!(
+        map_oidc_roles_to_rbac(&["viewer".into(), "frontier-editor".into()]),
+        RbacRole::Editor
+    );
+    assert_eq!(
+        map_oidc_roles_to_rbac(&["editor".into(), "frontier-admin".into()]),
+        RbacRole::Admin
+    );
+    assert!(!RbacRole::None.satisfies(RbacRole::Viewer));
+    assert!(RbacRole::Viewer.satisfies(RbacRole::Viewer));
+    assert!(!RbacRole::Viewer.satisfies(RbacRole::Editor));
+    assert!(RbacRole::Editor.satisfies(RbacRole::Editor));
+    assert!(!RbacRole::Editor.satisfies(RbacRole::Admin));
+    assert!(RbacRole::Admin.satisfies(RbacRole::Admin));
+
+    // 2. Proxy trust hardening: loopback & Docker bridge (`172.16.0.0/12`) are trusted by default,
+    // while WAN & arbitrary `10.0.0.0/8` / `192.168.0.0/16` LAN peers are NOT trusted unless configured.
+    assert!(is_trusted_proxy_ip("127.0.0.1".parse().unwrap()));
+    assert!(is_trusted_proxy_ip("::1".parse().unwrap()));
+    assert!(is_trusted_proxy_ip("::ffff:127.0.0.1".parse().unwrap()));
+    assert!(is_trusted_proxy_ip("172.18.0.1".parse().unwrap()));
+    assert!(is_trusted_proxy_ip("::ffff:172.28.0.10".parse().unwrap()));
+    assert!(!is_trusted_proxy_ip("10.99.88.77".parse().unwrap()));
+    assert!(!is_trusted_proxy_ip("192.168.1.55".parse().unwrap()));
+    assert!(!is_trusted_proxy_ip("198.51.100.25".parse().unwrap()));
+
+    assert!(TrustedProxyNet::parse("  ").is_none());
+    assert!(TrustedProxyNet::parse("10.0.0.1/40").is_none());
+    assert!(TrustedProxyNet::parse("2001:db8::/130").is_none());
+    let net4 = TrustedProxyNet::parse("172.28.0.0/16").unwrap();
+    assert!(net4.contains("172.28.5.10".parse().unwrap()));
+    assert!(net4.contains("::ffff:172.28.5.10".parse().unwrap()));
+    assert!(!net4.contains("172.29.0.1".parse().unwrap()));
+    assert!(!net4.contains("2001:db8::1".parse().unwrap()));
+    let net6 = TrustedProxyNet::parse("2001:db8:abcd::/48").unwrap();
+    assert!(net6.contains("2001:db8:abcd::99".parse().unwrap()));
+    assert!(!net6.contains("2001:db8:ffff::1".parse().unwrap()));
+    assert!(!net6.contains("172.28.5.10".parse().unwrap()));
+
+    // 3. OIDC untrusted peer redirect_uri guard
+    let oidc = OidcClient::new(OidcConfig {
+        issuer_url: "https://idp.example.com".into(),
+        client_id: "frontier-web".into(),
+        client_secret: Some("secret".into()),
+        redirect_uri: None,
+        post_logout_redirect_uri: None,
+        scopes: "openid".into(),
+        provider_name: "OIDC".into(),
+        token_auth_method: OidcTokenAuthMethod::Basic,
+        allowed_roles: vec![],
+        allowed_users: vec![],
+        insecure_skip_verify: false,
+    })
+    .unwrap();
+    let mut hdrs = std::collections::HashMap::new();
+    hdrs.insert("host".into(), "attacker.example.com".into());
+    assert!(oidc.resolve_redirect_uri_for_peer(&hdrs, false).is_err());
+    assert!(oidc.resolve_redirect_uri_for_peer(&hdrs, true).is_ok());
+
+    // 4. Spin up live upstream mock + BFF server and verify full 4-role RBAC enforcement matrix + HTTP 413
+    let stop = Arc::new(AtomicBool::new(false));
+    let fr_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    fr_listener.set_nonblocking(true).unwrap();
+    let fr_addr = fr_listener.local_addr().unwrap();
+    let stop_fr = Arc::clone(&stop);
+    let fr_h = thread::spawn(move || {
+        while !stop_fr.load(Ordering::Relaxed) {
+            if let Ok((mut st, _)) = fr_listener.accept() {
+                let mut b = [0u8; 2048];
+                let _ = st.read(&mut b);
+                let body = br#"{"status":"ok"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    String::from_utf8_lossy(body)
+                );
+                let _ = st.write_all(resp.as_bytes());
+            } else {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+    });
+
+    let auth = Arc::new(AuthManager::new(
+        "admin".into(),
+        "AdminPass!2026",
+        Some("rbac-matrix-jwt-secret-0123456789abcdef".into()),
+        3600,
+    ));
+    // Verify bounded `MAX_TRACKED_LOGIN_IPS = 4096` sweep + LRU eviction (Fix #7b)
+    for idx in 0..4_105u32 {
+        let ip = std::net::IpAddr::V4(std::net::Ipv4Addr::from(0x0b00_0001u32 + idx));
+        auth.record_login_failure(ip, 1_000 + (idx as u64 % 30));
+    }
+    assert_eq!(auth.tracked_login_ips_len(), 4_096);
+    let now = AuthManager::now_unix_secs();
+    let tok_none = auth
+        .issue_token_with_role_and_method("sso.unroled", "none", "oidc", now)
+        .token;
+    let tok_viewer = auth
+        .issue_token_with_role_and_method("sso.viewer", "viewer", "oidc", now)
+        .token;
+    let tok_editor = auth
+        .issue_token_with_role_and_method("sso.editor", "editor", "oidc", now)
+        .token;
+    let tok_admin = auth
+        .issue_token_with_role_and_method("sso.admin", "admin", "oidc", now)
+        .token;
+
+    let col = UpstreamCollector::new(&format!("http://{fr_addr}"), None);
+    let (web_addr, web_h) = spawn_web_server(
+        "127.0.0.1:0".parse().unwrap(),
+        Arc::clone(&auth),
+        Arc::clone(&col),
+        Arc::clone(&stop),
+    )
+    .unwrap();
+
+    // Role `none`: `/api/auth/me` -> 200 (role="none"), `/api/dashboard` -> 403, `/api/bans` -> 403
+    let (c_me, _, b_me) = raw_http_bytes(
+        web_addr,
+        &format!(
+            "GET /api/auth/me HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {tok_none}\r\n\r\n"
+        ),
+    );
+    assert_eq!(c_me, 200);
+    assert!(String::from_utf8_lossy(&b_me).contains("\"role\":\"none\""));
+
+    let (c_none_dash, _, _) = raw_http_bytes(
+        web_addr,
+        &format!(
+            "GET /api/dashboard HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {tok_none}\r\n\r\n"
+        ),
+    );
+    assert_eq!(c_none_dash, 403);
+
+    // Role `viewer`: `/api/dashboard` -> 200, `/api/bans` -> 403, `/api/config` -> 403, `/api/reset` -> 403
+    let (c_view_dash, _, _) = raw_http_bytes(
+        web_addr,
+        &format!(
+            "GET /api/dashboard HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {tok_viewer}\r\n\r\n"
+        ),
+    );
+    assert_eq!(c_view_dash, 200);
+
+    for (m, p, payload) in [
+        ("POST", "/api/bans", r#"{"target":"198.51.100.9"}"#),
+        ("PATCH", "/api/config", r#"{"synack_window":28}"#),
+        ("POST", "/api/reset", "{}"),
+    ] {
+        let (code, _, _) = raw_http_bytes(
+            web_addr,
+            &format!(
+                "{m} {p} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {tok_viewer}\r\nX-Frontier-Web: 1\r\nContent-Length: {}\r\n\r\n{payload}",
+                payload.len()
+            ),
+        );
+        assert_eq!(code, 403, "viewer must be denied on {m} {p}");
+    }
+
+    // Role `editor`: `/api/bans` -> 200, `/api/config` (traffic knob) -> 200,
+    // BUT `/api/config` (webhook_url) -> 403, `/api/bans/purge-auto` -> 403, `/api/alerts/test` -> 403, `/api/reset` -> 403!
+    for (m, p, payload, exp) in [
+        ("POST", "/api/bans", r#"{"target":"198.51.100.9"}"#, 200u16),
+        ("PATCH", "/api/config", r#"{"synack_window":28}"#, 200u16),
+        (
+            "PATCH",
+            "/api/config",
+            r#"{"webhook_url":"https://hooks.example.com/x"}"#,
+            403u16,
+        ),
+        ("POST", "/api/bans/purge-auto", "{}", 403u16),
+        ("POST", "/api/alerts/test", "{}", 403u16),
+        ("POST", "/api/reset", "{}", 403u16),
+    ] {
+        let (code, _, _) = raw_http_bytes(
+            web_addr,
+            &format!(
+                "{m} {p} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {tok_editor}\r\nX-Frontier-Web: 1\r\nContent-Length: {}\r\n\r\n{payload}",
+                payload.len()
+            ),
+        );
+        assert_eq!(code, exp, "editor RBAC mismatch on {m} {p}");
+    }
+
+    // Role `admin`: full access to `/api/config` with `webhook_url`, `/api/bans/purge-auto`, `/api/reset` -> 200!
+    for (m, p, payload) in [
+        (
+            "PATCH",
+            "/api/config",
+            r#"{"webhook_url":"https://hooks.example.com/x"}"#,
+        ),
+        ("POST", "/api/bans/purge-auto", "{}"),
+        ("POST", "/api/reset", "{}"),
+    ] {
+        let (code, _, _) = raw_http_bytes(
+            web_addr,
+            &format!(
+                "{m} {p} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {tok_admin}\r\nX-Frontier-Web: 1\r\nContent-Length: {}\r\n\r\n{payload}",
+                payload.len()
+            ),
+        );
+        assert_eq!(code, 200, "admin must succeed on {m} {p}");
+    }
+
+    // HTTP 413 Payload Too Large when Content-Length > 512 KiB
+    let (c_413, _, _) = raw_http_bytes(
+        web_addr,
+        &format!(
+            "POST /api/bans HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {tok_admin}\r\nX-Frontier-Web: 1\r\nContent-Length: 600000\r\nConnection: close\r\n\r\n"
+        ),
+    );
+    assert_eq!(c_413, 413);
+
+    // Role `none` can still cleanly POST `/api/auth/logout` -> 200
+    let (c_lo, _, _) = raw_http_bytes(
+        web_addr,
+        &format!(
+            "POST /api/auth/logout HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {tok_none}\r\nX-Frontier-Web: 1\r\nContent-Length: 0\r\n\r\n"
+        ),
+    );
+    assert_eq!(c_lo, 200);
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = TcpStream::connect(web_addr);
+    let _ = TcpStream::connect(fr_addr);
+    web_h.join().unwrap();
+    fr_h.join().unwrap();
 }

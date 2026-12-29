@@ -1,16 +1,16 @@
-# Пошаговое руководство: Установка Frontier v1.1.2 в связке с HAProxy 3.2, ClickHouse и Docker Compose
+# Пошаговое руководство: Установка Frontier v1.2.0 в связке с HAProxy 3.2, ClickHouse и Docker Compose
 
 > **Язык:** [English](INSTALL_HAPROXY_DOCKER.md) · **Русский**
 
-Это руководство описывает развёртывание полного стека **Frontier + HAProxy 3.2 + Frontier Analytics + Frontier Web** для активной защиты сетевого периметра, **12-профильной устойчивости к транзитным middlebox-узлам (L3/L4 Middlebox Resilience)** и обеспечения целостности транспортных сессий на едином публичном порту `:443` (`TCP` + `UDP/QUIC`).
+Это руководство описывает развёртывание полного стека **Frontier + HAProxy 3.2 + Frontier Analytics + Frontier Web** для активной защиты сетевого периметра, **18-профильной гибридной устойчивости к транзитным middlebox-узлам (L3/L4 Middlebox Resilience)** и обеспечения целостности транспортных сессий на едином публичном порту `:443` (`TCP` + `UDP/QUIC`).
 
 В этой архитектуре:
 - **`haproxy`** (`172.28.0.10`) принимает внешний трафик `:443/tcp` и `:443/udp`:
   - на уровне **L4 (`mode tcp`)** маршрутизирует по `TLS SNI` сквозные TLS-потоки (`example.com -> tls-service:443`) и внешние веб-шлюзы;
   - на уровне **L7 (`mode http` через внутренний Linux abstract socket `abns@haproxy-h2-ws` + `quic4@*:443`)** терминирует TLS 1.3, мультиплексирует WebSocket внутри **HTTP/2 (`RFC 8441 Extended CONNECT`)** и обслуживает **HTTP/3 (QUIC)**.
-- **`frontier`** запускается в общем сетевом неймспейсе с HAProxy (`network_mode: "service:haproxy"`), управляет изолированной таблицей `nftables` (`table ip frontier`, **не затрагивая глобальный `ruleset` хоста**), отсекает сканеры до `conntrack`, управляет **12 профилями шейпинга трафика L3/L4 (`S1–S12`)** с каузальным графом эскалации и **18 детекторами (`H1–H18`)**, переводит проверенные потоки в прямой ядерный fast-path (`ct mark |= 0x40000`) и пишет сегментированные логи `seg-*.jsonl` / `dec-*.jsonl`.
-- **`frontier-analytics`** (`172.28.0.13:9910`, опционально) регламентно загружает запечатанные сегменты по `HWM` в **ClickHouse Native TCP (`:9000`)**, обогащает IP оффлайн-базами `.mmdb` (`ASN`, страна, родительский `BGP`-префикс) и синтезирует **3-уровневый Cross-ASN Playbook профилей**.
-- **`frontier-web`** (`172.28.0.12`, порт `127.0.0.1:9900`) предоставляет защищённую **OIDC (PKCE S256) / HS256 JWT** веб-консоль (осциллограммы, Packet X-Ray, ретроспективный раздел «Аналитика» + Playbook, управление ядерным щитом и горячую RAM-калибровку) с автовыбором локали **`EN` / `RU`** по региону браузера (`EN` по умолчанию).
+- **`frontier`** запускается в общем сетевом неймспейсе с HAProxy (`network_mode: "service:haproxy"`), управляет изолированной таблицей `nftables` (`table ip frontier`, **не затрагивая глобальный `ruleset` хоста**), отсекает сканеры до `conntrack`, управляет **18 профилями шейпинга трафика L3/L4 (`S1–S12` + 6 4-фазных гибридов)** с каузальным графом эскалации, **4-уровневой стратификацией QUIC**, **Zero-Alloc `Int8 Residual NeuralEngine`** и **24 детекторами (`H1–H24`)**, переводит проверенные потоки в прямой ядерный fast-path (`ct mark |= 0x40000`) и пишет сегментированные логи `seg-*.jsonl` / `dec-*.jsonl`.
+- **`frontier-analytics`** (`172.28.0.13:9910`, опционально) регламентно загружает запечатанные сегменты по `HWM` в **ClickHouse Native TCP (`:9000`)**, обогащает IP оффлайн-базами `.mmdb` (`ASN`, страна, родительский `BGP`-префикс), декодирует транзитные режимы **`HMM + Viterbi`**, синтезирует **3-уровневый ансамблевый Playbook** и автоматически дообучает `Int8`-нейросеть.
+- **`frontier-web`** (`172.28.0.12`, порт `127.0.0.1:9900`) предоставляет защищённую **OIDC (PKCE S256) / HS256 JWT + 4-уровневый RBAC (`admin` / `editor` / `viewer` / `none`)** веб-консоль (осциллограммы через `SSE`, Packet X-Ray, ретроспективный раздел «Аналитика» + Playbook + ML, управление ядерным щитом и горячую RAM-калибровку) со 100% оффлайн `.mmdb` GeoIP и автовыбором локали **`EN` / `RU`** по региону браузера (`EN` по умолчанию).
 
 ---
 
@@ -156,4 +156,4 @@ docker compose up -d --build
   docker exec haproxy haproxy -c -f /usr/local/etc/haproxy/haproxy.cfg && \
   docker kill -s USR2 haproxy
   ```
-- **Prometheus & Grafana**: добавьте scrape-таргет `:9104/metrics` с `Authorization: Bearer <FRONTIER_API_TOKEN>` и импортируйте дашборд [`deploy/grafana/frontier-dashboard.json`](../deploy/grafana/frontier-dashboard.json) (`v1.1.2`, все 12 профилей `S1–S12` и 18 детекторов `H1–H18`).
+- **Prometheus & Grafana**: добавьте scrape-таргет `:9104/metrics` с `Authorization: Bearer <FRONTIER_API_TOKEN>` и импортируйте дашборд [`deploy/grafana/frontier-dashboard.json`](../deploy/grafana/frontier-dashboard.json) (`v1.2.0`, все 18 профилей `S1–S12 + 6 гибридов`, 4 уровня QUIC и 24 детектора `H1–H24`).

@@ -15,7 +15,7 @@ use crate::config::ForensicsConfig;
 use crate::engine::FrontierEngine;
 use crate::heuristics::{HeuristicsEngine, StrategyDecisionRecord, SubnetKey};
 use crate::packet::TcpOsClass;
-use crate::polymorph::{ConcreteStrategy, NUM_STRATEGIES};
+use crate::polymorph::{ALL_PROFILE_NAMES, ConcreteStrategy, HybridProfile, NUM_PROFILES};
 
 const FORENSIC_RING_CAP: usize = 4096;
 const IN_MEM_EXPORT_TAIL_CAP: usize = 512;
@@ -51,6 +51,8 @@ pub enum ForensicKind {
     AckAheadInjection,
     CorrelatedProbe,
     IncompleteChDrip,
+    TransitTlsAlert,
+    UndersizedQuicInitial,
 }
 
 impl ForensicKind {
@@ -74,6 +76,8 @@ impl ForensicKind {
             Self::AckAheadInjection => "ack_ahead_of_snd_nxt",
             Self::CorrelatedProbe => "correlated_followup_probe",
             Self::IncompleteChDrip => "incomplete_ch_drip",
+            Self::TransitTlsAlert => "transit_tls_alert_tamper",
+            Self::UndersizedQuicInitial => "undersized_quic_initial",
         }
     }
 
@@ -92,6 +96,7 @@ impl ForensicKind {
                 | Self::ScannerPayload
                 | Self::CorrelatedProbe
                 | Self::IncompleteChDrip
+                | Self::UndersizedQuicInitial
         )
     }
 
@@ -107,6 +112,7 @@ impl ForensicKind {
                 | Self::DecoyOverreach
                 | Self::RwndThrottle
                 | Self::AckAheadInjection
+                | Self::TransitTlsAlert
         )
     }
 }
@@ -118,7 +124,8 @@ pub struct CompactForensicSlot {
     pub kind: ForensicKind,
     pub client_ip: IpAddr,
     pub os_class: TcpOsClass,
-    pub strategy_idx: u8, // 0..=7 = ConcreteStrategy, 255 = None
+    pub strategy_idx: u8, // 0..18 = ALL_PROFILE_NAMES, 254 = hybrid_custom_repair, 255 = None
+    pub knobs_digest: u32,
     pub syn_ttl: u8,
     pub anomaly_ttl: u8,
     pub syn_rtt_ms: u16,
@@ -141,6 +148,7 @@ impl Default for CompactForensicSlot {
             client_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             os_class: TcpOsClass::Unknown,
             strategy_idx: 255,
+            knobs_digest: 0,
             syn_ttl: 0,
             anomaly_ttl: 0,
             syn_rtt_ms: 0,
@@ -179,6 +187,8 @@ pub struct ForensicRecord {
     pub shaped_bytes: u32,
     pub retransmits: u8,
     pub ja4_bucket: u8,
+    #[serde(default)]
+    pub knobs_digest: u32,
     #[serde(default)]
     pub flags: Vec<String>,
     #[serde(default)]
@@ -300,6 +310,48 @@ impl ForensicRecorder {
         sni: Option<&str>,
         raw_sample: &[u8],
     ) {
+        self.record_hot_hybrid(
+            cfg,
+            kind,
+            client_ip,
+            os_class,
+            strategy.map(HybridProfile::uniform),
+            0,
+            syn_ttl,
+            anomaly_ttl,
+            syn_rtt_ms,
+            synack_win,
+            shaped_bytes,
+            retransmits,
+            ja4_bucket,
+            flags,
+            sni,
+            raw_sample,
+        );
+    }
+
+    /// Hot-path zero-allocation forensic event emitter carrying full 4-phase `HybridProfile` & `knobs_digest`.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn record_hot_hybrid(
+        &self,
+        cfg: &ForensicsConfig,
+        kind: ForensicKind,
+        client_ip: IpAddr,
+        os_class: TcpOsClass,
+        hybrid: Option<HybridProfile>,
+        knobs_digest: u32,
+        syn_ttl: u8,
+        anomaly_ttl: u8,
+        syn_rtt_ms: u16,
+        synack_win: u16,
+        shaped_bytes: u32,
+        retransmits: u8,
+        ja4_bucket: u8,
+        flags: u8,
+        sni: Option<&str>,
+        raw_sample: &[u8],
+    ) {
         if !cfg.enabled || kind == ForensicKind::Empty {
             return;
         }
@@ -316,12 +368,25 @@ impl ForensicRecorder {
             }
         }
 
+        let strategy_idx = match hybrid {
+            Some(hp) => {
+                let pid = hp.preset_id();
+                if (pid as usize) < NUM_PROFILES {
+                    pid
+                } else {
+                    254
+                }
+            }
+            None => 255,
+        };
+
         let mut slot = CompactForensicSlot {
             unix_ms: now_unix_ms(),
             kind,
             client_ip,
             os_class,
-            strategy_idx: strategy.map(|s| s as u8).unwrap_or(255),
+            strategy_idx,
+            knobs_digest,
             syn_ttl,
             anomaly_ttl,
             syn_rtt_ms,
@@ -642,7 +707,10 @@ pub fn spawn_forensics_worker(
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            let _ = engine.heuristics.load_playbook(Path::new(pb_path));
+            let pb = Path::new(pb_path);
+            let _ = engine.heuristics.load_playbook(pb);
+            let neural_path = pb.with_file_name("neural-model.json");
+            let _ = engine.neural.load_from_path(&neural_path);
         }
         if let Some(rf_path) = hcfg
             .persist_path
@@ -719,12 +787,10 @@ fn expand_slot_to_record(id: u64, slot: &CompactForensicSlot) -> ForensicRecord 
     let sni = std::str::from_utf8(&slot.sni_bytes[..slot.sni_len as usize])
         .unwrap_or("")
         .to_string();
-    let strategy = if (slot.strategy_idx as usize) < NUM_STRATEGIES {
-        Some(
-            ConcreteStrategy::from_index(slot.strategy_idx as usize)
-                .as_str()
-                .to_string(),
-        )
+    let strategy = if (slot.strategy_idx as usize) < NUM_PROFILES {
+        Some(ALL_PROFILE_NAMES[slot.strategy_idx as usize].to_string())
+    } else if slot.strategy_idx == 254 {
+        Some("hybrid_custom_repair".to_string())
     } else {
         None
     };
@@ -775,6 +841,7 @@ fn expand_slot_to_record(id: u64, slot: &CompactForensicSlot) -> ForensicRecord 
         shaped_bytes: slot.shaped_bytes,
         retransmits: slot.retransmits,
         ja4_bucket: slot.ja4_bucket,
+        knobs_digest: slot.knobs_digest,
         flags,
         proto_sig,
         sample,

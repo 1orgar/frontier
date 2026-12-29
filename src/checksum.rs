@@ -150,6 +150,22 @@ pub fn udp_ipv6_checksum(src: Ipv6Addr, dst: Ipv6Addr, udp_packet: &[u8]) -> u16
     if csum == 0 { 0xFFFF } else { csum }
 }
 
+/// Computes RFC 4443 ICMPv6 checksum over IPv6 pseudo-header + ICMPv6 message (ignoring `icmp_packet[2..4]`).
+#[inline]
+pub fn icmpv6_checksum(src: Ipv6Addr, dst: Ipv6Addr, icmp_packet: &[u8]) -> u16 {
+    debug_assert!(icmp_packet.len() >= 8);
+    let len = icmp_packet.len() as u32;
+    let mut acc: u64 = 0;
+    acc += sum_slice(&src.octets());
+    acc += sum_slice(&dst.octets());
+    acc += (len >> 16) as u64;
+    acc += (len & 0xFFFF) as u64;
+    acc += 58u64; // Next Header = IPPROTO_ICMPV6 (58)
+    acc += sum_slice(&icmp_packet[..2]);
+    acc += sum_slice(&icmp_packet[4..]);
+    !fold_u32(acc)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

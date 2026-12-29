@@ -3,6 +3,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 pub const NUM_STRATEGIES: usize = 12;
+pub const NUM_HYBRIDS: usize = 6;
+pub const NUM_PROFILES: usize = NUM_STRATEGIES + NUM_HYBRIDS;
 pub const ALL_STRATEGIES_MASK: u16 = 0x0FFF;
 pub const ANTI_FREEZE_MASK: u16 = 0x0FF8;
 
@@ -21,6 +23,34 @@ pub const ALL_STRATEGIES: [&str; NUM_STRATEGIES] = [
     "inorder_record_step",
 ];
 
+pub const ALL_PROFILES: [&str; NUM_PROFILES] = [
+    "single_hole",
+    "disorder_reverse",
+    "dual_hole",
+    "multi_slice",
+    "record_guillotine",
+    "paced_checkerboard",
+    "paws_teardown",
+    "window_cascade",
+    "decoy_free_microslice",
+    "ccs_ack_gate",
+    "jitter_frame_morph",
+    "inorder_record_step",
+    "hybrid_pep_morph",
+    "hybrid_ix_guillotine",
+    "hybrid_cpe_shield",
+    "hybrid_cascade_paws",
+    "hybrid_stealth_h2",
+    "hybrid_inorder_gate",
+];
+
+#[inline]
+pub fn profile_index_from_name(name: &str) -> Option<usize> {
+    ALL_PROFILES
+        .iter()
+        .position(|&p| p.eq_ignore_ascii_case(name.trim()))
+}
+
 #[inline]
 pub fn now_unix_ms() -> u64 {
     SystemTime::now()
@@ -38,6 +68,7 @@ pub fn is_scanner_kind(kind: &str) -> bool {
             | "scanner_payload"
             | "correlated_followup_probe"
             | "incomplete_ch_drip"
+            | "undersized_quic_initial"
     )
 }
 
@@ -54,6 +85,7 @@ pub fn is_failure_kind(kind: &str) -> bool {
             | "decoy_ttl_overreach"
             | "rwnd_zero_clamp"
             | "ack_ahead_of_snd_nxt"
+            | "transit_tls_alert_tamper"
     )
 }
 
@@ -86,9 +118,43 @@ pub fn is_effective_failure_row(kind: &str, syn_ttl: u8, anomaly_ttl: u8) -> boo
     true
 }
 
+/// Evaluates whether a full forensic record represents an actual subscriber session failure
+/// (excluding Carrier Gi-LAN SYN-Proxy splices, unused 0-byte speculative TCP preconnects where
+/// `sni` and `strategy` are both empty, and post-handshake `RstGuardTable` `NF_DROP` shield saves
+/// flagged with `"post_hs"`).
+#[inline]
+pub fn is_effective_failure_event(ev: &ForensicChRow) -> bool {
+    if !is_effective_failure_row(&ev.kind, ev.syn_ttl, ev.anomaly_ttl) {
+        return false;
+    }
+    if ev.kind == "post_ch_blackhole" && ev.sni.is_empty() && ev.strategy.is_empty() {
+        return false;
+    }
+    if matches!(ev.kind.as_str(), "spoofed_rst" | "spoofed_fin")
+        && ev.flags.iter().any(|f| f == "post_hs")
+    {
+        return false;
+    }
+    true
+}
+
 #[inline]
 pub fn is_ok_kind(kind: &str) -> bool {
     matches!(kind, "handshake_ok" | "quic_protected" | "burst_shaped_ok")
+}
+
+/// Identifies pre-3WHS scanner probes (`syn_rtt_ms == 0`, empty `sni`, `shaped_bytes == 0`,
+/// excluding Carrier Gi-LAN SYN-Proxy splices) so unverified cloud-scanner subnets can be
+/// cleanly excluded when `exclude_scanners = true`.
+#[inline]
+pub fn is_pre_3whs_scanner_probe(ev: &ForensicChRow) -> bool {
+    matches!(
+        ev.kind.as_str(),
+        "synack_blackhole" | "spoofed_rst" | "spoofed_fin"
+    ) && ev.syn_rtt_ms == 0
+        && ev.sni.is_empty()
+        && ev.shaped_bytes == 0
+        && !is_carrier_syn_proxy_splice(ev.syn_ttl, ev.anomaly_ttl)
 }
 
 /// Raw JSONL line produced by `frontier` in `forensics/seg-*.jsonl`.
@@ -130,6 +196,8 @@ pub struct RawForensicRecord {
     pub proto_sig: String,
     #[serde(default)]
     pub sample: String,
+    #[serde(default)]
+    pub knobs_digest: u32,
 }
 
 /// Raw JSONL line produced by `frontier` in `decisions/dec-*.jsonl`.
@@ -181,6 +249,7 @@ pub struct ForensicChRow {
     pub proto_sig: String,
     pub sample: String,
     pub segment_name: String,
+    pub knobs_digest: u32,
 }
 
 impl ForensicChRow {
@@ -216,6 +285,7 @@ impl ForensicChRow {
             proto_sig: raw.proto_sig,
             sample: raw.sample,
             segment_name,
+            knobs_digest: raw.knobs_digest,
         }
     }
 }
@@ -478,6 +548,53 @@ pub fn choose_timeline_step_ms(from_ms: Option<u64>, to_ms: Option<u64>) -> u64 
     }
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EnsembleSlot {
+    pub profile: String,
+    pub weight_pct: u8,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MicroKnobsConfig {
+    pub synack_win_min: u8,
+    pub synack_win_max: u8,
+    pub pace_scale_pct: u8,
+    pub shaping_budget_kib: u8,
+    pub decoy_ttl_margin: u8,
+    pub sni_cut_offset: i8,
+    pub frame_profile: u8,
+    pub jitter_pct: u8,
+}
+
+impl Default for MicroKnobsConfig {
+    fn default() -> Self {
+        Self {
+            synack_win_min: 16,
+            synack_win_max: 24,
+            pace_scale_pct: 100,
+            shaping_budget_kib: 64,
+            decoy_ttl_margin: 1,
+            sni_cut_offset: 2,
+            frame_profile: 1,
+            jitter_pct: 20,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CarrierRegimeReport {
+    pub asn: u32,
+    pub as_org: String,
+    pub country: String,
+    pub carrier_key: String,
+    pub current_regime: String,
+    pub confidence_pct: u8,
+    pub last_change_point_ms: u64,
+    pub transitions_count: u32,
+    pub sample_count: u64,
+    pub recommended_ensemble: Vec<EnsembleSlot>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct QueryResponse {
     pub summary: QuerySummary,
@@ -495,6 +612,8 @@ pub struct QueryResponse {
     pub timeline: Vec<TimelineBucket>,
     #[serde(default)]
     pub kind_breakdown: Vec<KindCountRow>,
+    #[serde(default)]
+    pub viterbi_regimes: Vec<CarrierRegimeReport>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -514,6 +633,16 @@ pub struct PlaybookRule {
     pub allowed_strategies_mask: u16,
     #[serde(default)]
     pub preferred_strategy: Option<String>,
+    #[serde(default)]
+    pub ensemble: Vec<EnsembleSlot>,
+    #[serde(default)]
+    pub canary_pct: u8,
+    #[serde(default)]
+    pub viterbi_regime: Option<String>,
+    #[serde(default)]
+    pub quic_profile: Option<String>,
+    #[serde(default)]
+    pub knobs_hint: Option<MicroKnobsConfig>,
     #[serde(default)]
     pub force_128k_boost: bool,
     #[serde(default)]
@@ -573,6 +702,8 @@ pub fn classify_ttl_delta(delta: i16) -> &'static str {
         "Stateless Windows Raw-SYN (255 -> 128, H13)"
     } else if (130..=137).contains(&delta) {
         "Операторский Gi-LAN SYN-Proxy / PEP (255 -> 128)"
+    } else if (-67..=-61).contains(&delta) {
+        "Stateless Windows Raw-SYN (64 -> 128, H13) / Ближний инжектор (128)"
     } else if delta < -3 {
         "Ближний транзитный инжектор RST/FIN (TTL выше клиента)"
     } else if delta > 3 {

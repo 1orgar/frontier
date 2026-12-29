@@ -1,9 +1,11 @@
 pub mod backend;
 pub mod ch_backend;
 pub mod ingestor;
+pub mod ml;
 pub mod mmdb;
 pub mod models;
 pub mod server;
+pub mod viterbi;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;

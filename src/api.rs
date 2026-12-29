@@ -16,7 +16,7 @@ use crate::engine::FrontierEngine;
 use crate::metrics::TrafficLogKind;
 use crate::nft::parse_nft_counter_packets;
 
-const MAX_HTTP_BODY_BYTES: usize = 65_536;
+const MAX_HTTP_BODY_BYTES: usize = 524_288;
 const MAX_CONCURRENT_API_CONNS: usize = 64;
 const NFT_CACHE_TTL: Duration = Duration::from_millis(1500);
 
@@ -192,6 +192,7 @@ struct ParsedHttpRequest {
     path: String,
     headers: HashMap<String, String>,
     body: Vec<u8>,
+    too_large: bool,
 }
 
 struct ConnSlotGuard {
@@ -293,6 +294,16 @@ fn handle_http_connection(
 
     if req.method == "OPTIONS" {
         return write_http_response(&mut stream, 204, "text/plain", &cors_origin, b"");
+    }
+
+    if req.too_large {
+        return write_http_response(
+            &mut stream,
+            413,
+            "application/json",
+            &cors_origin,
+            br#"{"error":"payload too large (max 512 KiB)"}"#,
+        );
     }
 
     let clean_path = req.path.split('?').next().unwrap_or("/");
@@ -409,9 +420,66 @@ fn handle_http_connection(
             write_http_response(&mut stream, 200, "application/json", &cors_origin, &body)
         }
         ("GET", "/api/v1/heuristics") => {
-            let snap = engine.heuristics.snapshot();
+            let mut val = serde_json::to_value(engine.heuristics.snapshot()).unwrap_or_default();
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert(
+                    "neural".to_string(),
+                    serde_json::to_value(engine.neural.telemetry_snapshot()).unwrap_or_default(),
+                );
+            }
+            let body = serde_json::to_vec(&val).unwrap_or_default();
+            write_http_response(&mut stream, 200, "application/json", &cors_origin, &body)
+        }
+        ("GET", "/api/v1/neural-model") => {
+            let snap = engine.neural.bundle_snapshot();
             let body = serde_json::to_vec(&snap).unwrap_or_default();
             write_http_response(&mut stream, 200, "application/json", &cors_origin, &body)
+        }
+        ("PUT" | "POST", "/api/v1/neural-model") => {
+            let bundle: crate::neural::QuantizedModelBundle = match serde_json::from_slice(
+                &req.body,
+            ) {
+                Ok(b) => b,
+                Err(e) => {
+                    let err =
+                        serde_json::json!({ "error": format!("invalid neural model JSON: {e}") });
+                    return write_http_response(
+                        &mut stream,
+                        400,
+                        "application/json",
+                        &cors_origin,
+                        &serde_json::to_vec(&err).unwrap_or_default(),
+                    );
+                }
+            };
+            let pb_path = engine
+                .config
+                .read()
+                .unwrap()
+                .heuristics
+                .playbook_path
+                .clone();
+            let neural_path = pb_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|p| std::path::Path::new(p).with_file_name("neural-model.json"));
+            match engine.neural.apply_bundle(bundle, neural_path.as_deref()) {
+                Ok(applied) => {
+                    let body = serde_json::to_vec(&applied).unwrap_or_default();
+                    write_http_response(&mut stream, 200, "application/json", &cors_origin, &body)
+                }
+                Err(msg) => {
+                    let err = serde_json::json!({ "error": msg });
+                    write_http_response(
+                        &mut stream,
+                        400,
+                        "application/json",
+                        &cors_origin,
+                        &serde_json::to_vec(&err).unwrap_or_default(),
+                    )
+                }
+            }
         }
         ("GET", "/api/v1/logs") => {
             let entries = engine.metrics.recent_logs(200);
@@ -935,14 +1003,22 @@ fn read_http_request(stream: &mut TcpStream) -> io::Result<Option<ParsedHttpRequ
         }
     }
 
-    let content_len = headers
+    let raw_content_len = headers
         .get("content-length")
         .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(0)
-        .min(MAX_HTTP_BODY_BYTES);
+        .unwrap_or(0);
+    if raw_content_len > MAX_HTTP_BODY_BYTES {
+        return Ok(Some(ParsedHttpRequest {
+            method,
+            path,
+            headers,
+            body: Vec::new(),
+            too_large: true,
+        }));
+    }
 
-    let mut body = vec![0u8; content_len];
-    if content_len > 0 {
+    let mut body = vec![0u8; raw_content_len];
+    if raw_content_len > 0 {
         reader.read_exact(&mut body)?;
     }
 
@@ -951,6 +1027,7 @@ fn read_http_request(stream: &mut TcpStream) -> io::Result<Option<ParsedHttpRequ
         path,
         headers,
         body,
+        too_large: false,
     }))
 }
 
@@ -966,7 +1043,9 @@ fn write_http_response(
         204 => "No Content",
         400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
+        413 => "Payload Too Large",
         503 => "Service Unavailable",
         _ => "OK",
     };

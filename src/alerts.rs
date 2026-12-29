@@ -63,12 +63,34 @@ pub fn dispatch_alert_message_with_base(
     Ok(())
 }
 
+fn escape_curl_config_value(val: &str) -> String {
+    let mut out = String::with_capacity(val.len() + 8);
+    for ch in val.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 fn invoke_curl_json_post(url: &str, json_payload: &str) -> Result<(), String> {
-    let escaped_url = url.replace('\\', "\\\\").replace('"', "\\\"");
+    crate::config::validate_alert_target_url(url)?;
+    let escaped_url = escape_curl_config_value(url);
     let curl_cfg = format!("url = \"{escaped_url}\"\n");
     let mut child = Command::new("curl")
         .args([
             "-fsSL",
+            "--proto",
+            "=http,https",
+            "--proto-redir",
+            "=https",
+            "--max-redirs",
+            "3",
             "--max-time",
             "6",
             "-H",

@@ -1,10 +1,10 @@
-# Frontier Analytics v1.1.2 (`frontier-analytics`)
+# Frontier Analytics v1.2.0 (`frontier-analytics`)
 
 > **Язык:** [English](README.md) · **Русский**
 
-Автономный headless-сервис ретроспективной аналитики на **Rust**: загружает запечатанные сегменты форензики (`seg-*.jsonl`) и решений оперативного рефлекса (`dec-*.jsonl`) по `High-Water Mark (HWM)` в **ClickHouse по бинарному протоколу Native TCP (`:9000`)**, обогащает IP-адреса оффлайн-базами MaxMind `.mmdb` (`ASN`, организация, страна и реальный родительский `BGP`-префикс), предоставляет Query-Driven API для веб-консоли и синтезирует **3-уровневый Cross-ASN `StrategyPlaybook`**.
+Автономный headless-сервис ретроспективной аналитики, **декодер транзитных режимов `HMM + Viterbi`** и **онлайн-тренер `Int8 Residual NeuralEngine`** на **Rust**: загружает запечатанные сегменты форензики (`seg-*.jsonl`) и решений оперативного рефлекса (`dec-*.jsonl`) по `High-Water Mark (HWM)` в **ClickHouse по бинарному протоколу Native TCP (`:9000`)**, обогащает IP-адреса оффлайн-базами MaxMind `.mmdb` (`ASN`, организация, страна и реальный родительский `BGP`-префикс), предоставляет Query-Driven API (`hourly_strategy_rollup` `< 5 мс`) для веб-консоли и синтезирует **3-уровневый ансамблевый `StrategyPlaybook`**.
 
-| Срез и дашборд ClickHouse (AS с флагами, BGP-префиксы, паттерны `H14–H18`) | 3-уровневый Cross-ASN Warm-Start Playbook (`Global` + `BGP Umbrella` + `/24`) |
+| Срез ClickHouse, режимы `HMM + Viterbi` и паттерны `H1–H24` | 3-уровневый ансамблевый Playbook и онлайн-тренер `Int8 NeuralEngine` |
 | :---: | :---: |
 | ![ClickHouse Analytics](../docs/assets/ui-analytics.png) | ![Cross-ASN Playbook](../docs/assets/ui-playbook.png) |
 
@@ -12,19 +12,19 @@
 
 ## Ключевые архитектурные принципы
 
-1. **Zero-Impact HWM загрузка по бинарному Native TCP (`:9000`, `klickhouse`)**:
+1. **Zero-Impact HWM загрузка по бинарному Native TCP (`:9000`, `klickhouse`) + `hourly_strategy_rollup`**:
    - Читает только атомарно закрытые сегменты `seg-*.jsonl` и `dec-*.jsonl` из общего тома `/var/lib/frontier` (никогда не конкурируя с ядром `frontier` за `active.jsonl`).
-   - При старте автоматически выполняет идемпотентные DDL-миграции таблиц `forensic_events` и `strategy_decisions` (`MergeTree`, партиционирование `toYYYYMM(ts)`, TTL хранения и онлайн-расширение `local_veto_mask UInt16` под 12 профилей).
+   - При старте автоматически выполняет идемпотентные DDL-миграции таблиц `forensic_events`, `strategy_decisions`, `hourly_strategy_rollup` (`SummingMergeTree`) и `hourly_strategy_mv` (`MergeTree`, партиционирование `toYYYYMM(ts)`, TTL хранения, `knobs_digest UInt32` и все 18 профилей).
    - Персистентный курсор `analytics-hwm.json` гарантирует отсутствие дублей при рестартах и автоочистку старых локальных сегментов после подтверждённой записи блока в ClickHouse.
 2. **Оффлайн `.mmdb` обогащение с извлечением реального BGP-префикса (`src/mmdb.rs`)**:
    - Использует локальные базы `GeoLite2-ASN.mmdb` / `dbip-asn-lite.mmdb` и `GeoLite2-Country.mmdb` (`0` внешних сетевых запросов).
    - Извлекает длину маски дерева MaxMind (`LookupResult::network()`), восстанавливая реальный операторский маршрут (`BGP /12..23`), что позволяет объединять разрозненные мобильные `/24` подсети CGNAT одного оператора.
-3. **Query-Driven аналитика без фоновой нагрузки на БД**:
+3. **Query-Driven аналитика без фоновой нагрузки на БД и декодер `HMM + Viterbi` (`src/viterbi.rs`)**:
    - Эндпоинт `GET /healthz` проверяет состояние без `SELECT`-запросов к ClickHouse; тяжёлые агрегации выполняются строго по запросу оператора (`POST /api/v1/query`, `POST /api/v1/export`).
-4. **Синтез 3-уровневого Cross-ASN Playbook (`src/backend.rs`)**:
-   - Экспоненциальное затухание `exp(-age_hours / 6.0)` отдаёт приоритет свежей телеметрии.
-   - Генерирует правила трёх уровней: **`subnet_24`** (точные `/24` и `/48`), **`bgp_umbrella`** (родительский BGP-супернет оператора для мгновенного прогрева новых `/24`) и **`global_preferred_strategy` + `global_allowed_mask`** (Cross-ASN консенсус для ранее не встречавшихся `AS`).
-   - Поддерживает как ручной режим **Advisory** (просмотр диффа и применение по кнопке в UI), так и автопилот **Auto-Sync** с сохранением ручных пинов оператора (`preserve_pins=true`) и остаточного TTL неизменившихся правил.
+   - Лог-Витерби декодирует 6 скрытых транзитных режимов провайдеров (`transparent`, `tls_record_parser`, `active_injector`, `post_hs_etc_shaper`, `split_tcp_pep`, `short_ix_no_decoy`), поглощая одиночные радиопотери LTE и находя точные точки смены политики (`change_point_ms`).
+4. **Синтез 3-уровневого ансамблевого Playbook и автопереобучение `Int8 ML` (`src/backend.rs`, `src/ml.rs`)**:
+   - Генерирует правила трёх уровней (`subnet_24`, `bgp_umbrella`, `global_preferred_strategy`) со взвешенными ансамблями `Top-3 + Canary` (включая 4-фазные гибриды), 4 уровнями стратификации QUIC (`passthrough`, `standard_decoy`, `multi_decoy`) и динамическими `MicroKnobs`.
+   - При регламентном `Auto-Sync` (или по кнопке `POST /api/v1/ml/train-push`) отсекает устаревшую историю до `change_point_ms`, обучает `L2`-регуляризованную `Int8 Residual MLP` под контролем Adversarial `ETC` Mimicry Discriminator (индекс дисперсии `HHI`) и атомарно заливает веса в ядро `frontier` (`PUT /api/v1/neural-model`).
 
 ---
 

@@ -511,8 +511,11 @@ async fn test_mmdb_hwm_ingestor_query_explorer_exports_and_playbook_e2e() {
 
 #[tokio::test]
 async fn test_clickhouse_sql_builder_ddl_and_connection_error_paths() {
-    assert_eq!(DDL_MIGRATIONS.len(), 6);
+    assert_eq!(DDL_MIGRATIONS.len(), 7);
     assert_eq!(escape_ch_literal("a'b\\c\n\0"), "a\\'b\\\\c\\n");
+    let sum_sql_check = frontier_analytics::ch_backend::build_summary_sql("1 = 1");
+    assert!(sum_sql_check.contains("has(flags, 'post_hs')"));
+    assert!(sum_sql_check.contains("sni = '' AND strategy = ''"));
 
     let req = QueryRequest {
         from_ms: Some(1_000),
@@ -1258,5 +1261,372 @@ async fn test_analytics_server_error_branches_filters_and_binary_cli() {
 
     sd.store(true, Ordering::Relaxed);
     srv_h.await.unwrap();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_v1_2_viterbi_ensembles_ml_train_push_and_pre_3whs_bot_filter() {
+    let dir = make_temp_dir("v1_2_ml_viterbi");
+    let mem = Arc::new(MemoryBackend::new());
+    let now = now_unix_ms();
+
+    // Seed:
+    // 1. Real subscriber subnet `198.51.100.0/24` (`AS64512`) experiencing `byte_budget_freeze` on `single_hole`
+    //    and succeeding on `record_guillotine` & `hybrid_cpe_shield`.
+    // 2. Cloud-bot unverified `/24` (`192.0.2.0/24`, `AS64599`) with ONLY pre-3WHS `synack_blackhole` & `spoofed_rst`
+    //    (`syn_rtt_ms == 0`, `sni == ""`, `shaped_bytes == 0`, `0` verified TLS handshakes).
+    let mut rows = Vec::new();
+    for i in 0..4u64 {
+        rows.push(ForensicChRow {
+            ts_ms: now - 600_000 + i * 2_000,
+            id: 100 + i,
+            kind: "byte_budget_freeze".into(),
+            is_anomaly: 1,
+            client_ip: "198.51.100.15".into(),
+            subnet: "198.51.100.0/24".into(),
+            asn: 64512,
+            as_org: "Nordic Fiber".into(),
+            country: "FI".into(),
+            os: "iOS/macOS".into(),
+            sni: "app.example.com".into(),
+            strategy: "single_hole".into(),
+            syn_ttl: 54,
+            syn_rtt_ms: 22,
+            shaped_bytes: 18_432,
+            ..Default::default()
+        });
+    }
+    for i in 0..8u64 {
+        rows.push(ForensicChRow {
+            ts_ms: now - 580_000 + i * 2_000,
+            id: 200 + i,
+            kind: "handshake_ok".into(),
+            client_ip: "198.51.100.14".into(),
+            subnet: "198.51.100.0/24".into(),
+            asn: 64512,
+            as_org: "Nordic Fiber".into(),
+            country: "FI".into(),
+            os: "iOS/macOS".into(),
+            sni: "app.example.com".into(),
+            strategy: if i == 0 {
+                "record_guillotine".into()
+            } else {
+                "hybrid_cpe_shield".into()
+            },
+            syn_ttl: 54,
+            syn_rtt_ms: 21,
+            shaped_bytes: 65_536,
+            knobs_digest: 0x1234_5678,
+            ..Default::default()
+        });
+    }
+    for i in 0..6u64 {
+        rows.push(ForensicChRow {
+            ts_ms: now - 100_000 + i * 1_000,
+            id: 300 + i,
+            kind: if i % 2 == 0 {
+                "synack_blackhole".into()
+            } else {
+                "spoofed_rst".into()
+            },
+            is_anomaly: 1,
+            client_ip: "192.0.2.88".into(),
+            subnet: "192.0.2.0/24".into(),
+            asn: 64599,
+            as_org: "Scanner Cloud".into(),
+            country: "NL".into(),
+            strategy: "record_guillotine".into(),
+            syn_ttl: 50,
+            anomaly_ttl: 58,
+            syn_rtt_ms: 0,
+            sni: String::new(),
+            shaped_bytes: 0,
+            ..Default::default()
+        });
+    }
+    mem.insert_forensics(rows).await.unwrap();
+
+    // Verify `exclude_scanners = true` eliminates the 6 pre-3WHS cloud-bot events on `192.0.2.0/24`!
+    let q_clean = mem
+        .execute_query(QueryRequest {
+            from_ms: Some(0),
+            to_ms: Some(now + 60_000),
+            exclude_scanners: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(q_clean.summary.total_events, 12);
+    assert!(
+        q_clean
+            .viterbi_regimes
+            .iter()
+            .any(|r| r.asn == 64512 && r.current_regime == "post_hs_etc_shaper")
+    );
+
+    // Mock `frontier` server echoing `PUT /api/v1/neural-model`
+    let mock_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    mock_listener.set_nonblocking(true).unwrap();
+    let frontier_addr = mock_listener.local_addr().unwrap();
+    let ml_pushes = Arc::new(AtomicUsize::new(0));
+    let ml_pushes_cl = Arc::clone(&ml_pushes);
+    let stop_mock = Arc::new(AtomicBool::new(false));
+    let stop_mock_cl = Arc::clone(&stop_mock);
+    let mock_h = thread::spawn(move || {
+        while !stop_mock_cl.load(Ordering::Relaxed) {
+            match mock_listener.accept() {
+                Ok((mut st, _)) => {
+                    let _ = st.set_nonblocking(false);
+                    let _ = st.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut req_buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    loop {
+                        match st.read(&mut tmp) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                req_buf.extend_from_slice(&tmp[..n]);
+                                if let Some(sep) = req_buf.windows(4).position(|w| w == b"\r\n\r\n")
+                                {
+                                    let head = String::from_utf8_lossy(&req_buf[..sep]);
+                                    let clen = head
+                                        .lines()
+                                        .find_map(|l| {
+                                            let (k, v) = l.split_once(':')?;
+                                            k.trim()
+                                                .eq_ignore_ascii_case("content-length")
+                                                .then(|| v.trim().parse::<usize>().ok())
+                                                .flatten()
+                                        })
+                                        .unwrap_or(0);
+                                    if req_buf.len() >= sep + 4 + clen {
+                                        let body = &req_buf[sep + 4..sep + 4 + clen];
+                                        if head.contains("/api/v1/neural-model") {
+                                            ml_pushes_cl.fetch_add(1, Ordering::Relaxed);
+                                        }
+                                        let resp = format!(
+                                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                            body.len()
+                                        );
+                                        let _ = st.write_all(resp.as_bytes());
+                                        let _ = st.write_all(body);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let backend: Arc<dyn AnalyticsBackend> = mem;
+    let engine = AnalyticsEngine::new(
+        backend,
+        Arc::new(MmdbEnricher::new(None, None)),
+        dir.clone(),
+        1,
+        1,
+        Some(format!("http://{frontier_addr}")),
+        Some("ml-tok".into()),
+    );
+
+    let pb = engine.recommend_playbook(Some(4)).await.unwrap();
+    assert_eq!(
+        pb.rules.len(),
+        1,
+        "cloud-bot /24 must be excluded from Playbook synthesis!"
+    );
+    let rule = &pb.rules[0];
+    assert_eq!(rule.cidr, "198.51.100.0/24");
+    assert_eq!(rule.viterbi_regime.as_deref(), Some("post_hs_etc_shaper"));
+    assert!(rule.ensemble.len() >= 2);
+    assert_eq!(
+        rule.ensemble
+            .iter()
+            .map(|s| s.weight_pct as u32)
+            .sum::<u32>(),
+        100
+    );
+    assert_eq!(rule.canary_pct, 2);
+    assert_eq!(rule.knobs_hint.unwrap().shaping_budget_kib, 128);
+    assert_eq!(rule.knobs_hint.unwrap().decoy_ttl_margin, 3);
+    assert_eq!(
+        rule.preferred_strategy.as_deref(),
+        Some("hybrid_cpe_shield")
+    );
+    assert_eq!(rule.quic_profile.as_deref(), Some("multi_decoy"));
+    assert!(frontier_analytics::models::is_failure_kind(
+        "transit_tls_alert_tamper"
+    ));
+    assert!(frontier_analytics::models::is_scanner_kind(
+        "undersized_quic_initial"
+    ));
+
+    let sd = Arc::new(AtomicBool::new(false));
+    let (srv_addr, srv_h) = spawn_analytics_server(
+        "127.0.0.1:0".parse().unwrap(),
+        Arc::clone(&engine),
+        None,
+        Arc::clone(&sd),
+    )
+    .await
+    .unwrap();
+
+    // Verify 18-profile `strategy_matrix` & `GroupedRow.best_strategy == "hybrid_cpe_shield"`
+    let (st_q, _, body_q) = raw_http(
+        srv_addr,
+        "POST /api/v1/query HTTP/1.1\r\nHost: localhost\r\nContent-Length: 25\r\nConnection: close\r\n\r\n{\"exclude_scanners\":true}",
+    );
+    assert_eq!(st_q, 200);
+    let q_val: serde_json::Value = serde_json::from_slice(&body_q).unwrap();
+    assert_eq!(q_val["strategy_matrix"].as_array().unwrap().len(), 18);
+    assert_eq!(
+        q_val["grouped_rows"][0]["best_strategy"].as_str(),
+        Some("hybrid_cpe_shield")
+    );
+
+    let (st_ml, _, body_ml) = raw_http(
+        srv_addr,
+        "GET /api/v1/ml/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(st_ml, 200);
+    let ml_val: serde_json::Value = serde_json::from_slice(&body_ml).unwrap();
+    assert!(ml_val["etc_mimicry_score_pct"].as_u64().unwrap() >= 80);
+
+    let (st_push, _, body_push) = raw_http(
+        srv_addr,
+        "POST /api/v1/ml/train-push HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+    );
+    assert_eq!(st_push, 200);
+    assert_eq!(ml_pushes.load(Ordering::Relaxed), 1);
+    let push_val: serde_json::Value = serde_json::from_slice(&body_push).unwrap();
+    assert_eq!(push_val["model_version"].as_u64(), Some(2));
+    assert_eq!(push_val["trained_samples"].as_u64(), Some(12));
+
+    // Verify HTTP 413 Payload Too Large when Content-Length > 512 KiB (Fix #10b)
+    let (st_413, _, _) = raw_http(
+        srv_addr,
+        "POST /api/v1/query HTTP/1.1\r\nHost: localhost\r\nContent-Length: 600000\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(st_413, 413);
+
+    // Verify concurrent `ensure_ready()` startup race protection (Fix #13)
+    let fresh_dir = make_temp_dir("init_race");
+    let fresh_mem = Arc::new(MemoryBackend::new());
+    let fresh_eng = AnalyticsEngine::new(
+        fresh_mem,
+        Arc::new(MmdbEnricher::new(None, None)),
+        fresh_dir.clone(),
+        24,
+        72,
+        None,
+        None,
+    );
+    let (r1, r2, r3, r4) = tokio::join!(
+        fresh_eng.ensure_ready(),
+        fresh_eng.ensure_ready(),
+        fresh_eng.ensure_ready(),
+        fresh_eng.ensure_ready(),
+    );
+    assert!(r1.is_ok() && r2.is_ok() && r3.is_ok() && r4.is_ok());
+    let _ = fs::remove_dir_all(&fresh_dir);
+
+    // Verify live-traffic refinements in `frontier-analytics`:
+    // 1) `classify_ttl_delta(-63)` recognizes Windows 64 -> 128 H13 raw-SYN delta
+    // 2) `is_effective_failure_event` & `SQL_IS_FAIL` exclude unused 0-byte speculative TCP preconnects
+    //    (`post_ch_blackhole` with empty `sni` & `strategy`) and post-handshake `RstGuard` shield saves (`post_hs`),
+    //    while keeping `post_hs` `spoofed_rst` visible to Viterbi `active_injector` regime & `anomaly_events`!
+    assert!(
+        frontier_analytics::models::classify_ttl_delta(-63).contains("H13"),
+        "expected H13 Windows 64->128 classification for delta=-63"
+    );
+    let live_mem = MemoryBackend::new();
+    let now_live = frontier_analytics::models::now_unix_ms();
+    live_mem
+        .insert_forensics(vec![
+            frontier_analytics::models::ForensicChRow {
+                ts_ms: now_live - 30_000,
+                id: 1,
+                kind: "handshake_ok".into(),
+                is_anomaly: 0,
+                client_ip: "198.51.100.75".into(),
+                subnet: "198.51.100.0/24".into(),
+                asn: 64501,
+                as_org: "Example Carrier".into(),
+                country: "DE".into(),
+                os: "Windows".into(),
+                sni: "example.com".into(),
+                strategy: "decoy_free_microslice".into(),
+                syn_ttl: 121,
+                syn_rtt_ms: 33,
+                ..Default::default()
+            },
+            frontier_analytics::models::ForensicChRow {
+                ts_ms: now_live - 20_000,
+                id: 2,
+                kind: "spoofed_rst".into(),
+                is_anomaly: 1,
+                client_ip: "198.51.100.75".into(),
+                subnet: "198.51.100.0/24".into(),
+                asn: 64501,
+                as_org: "Example Carrier".into(),
+                country: "DE".into(),
+                os: "Windows".into(),
+                sni: "example.com".into(),
+                strategy: "decoy_free_microslice".into(),
+                syn_ttl: 121,
+                anomaly_ttl: 53,
+                delta_ttl: 68,
+                flags: vec!["sack".into(), "ech".into(), "h2".into(), "post_hs".into()],
+                ..Default::default()
+            },
+            frontier_analytics::models::ForensicChRow {
+                ts_ms: now_live - 10_000,
+                id: 3,
+                kind: "post_ch_blackhole".into(),
+                is_anomaly: 1,
+                client_ip: "203.0.113.253".into(),
+                subnet: "203.0.113.0/24".into(),
+                asn: 64502,
+                as_org: "Example Mobile".into(),
+                country: "FI".into(),
+                os: "iOS / macOS".into(),
+                sni: String::new(),
+                strategy: String::new(),
+                syn_ttl: 55,
+                syn_rtt_ms: 229,
+                synack_win: 29,
+                ..Default::default()
+            },
+        ])
+        .await
+        .unwrap();
+    let live_qr = live_mem
+        .execute_query(QueryRequest {
+            exclude_scanners: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(live_qr.summary.ok_events, 1);
+    assert_eq!(
+        live_qr.summary.fail_events, 0,
+        "post_hs RstGuard saves and 0-byte preconnect expirations must not inflate fail_events!"
+    );
+    assert_eq!(
+        live_qr.summary.anomaly_events, 2,
+        "post_hs RstGuard saves remain visible in anomaly passports!"
+    );
+    assert_eq!(live_qr.summary.win_rate_pct, 100.0);
+
+    sd.store(true, Ordering::Relaxed);
+    stop_mock.store(true, Ordering::Relaxed);
+    srv_h.await.unwrap();
+    mock_h.join().unwrap();
     let _ = fs::remove_dir_all(&dir);
 }

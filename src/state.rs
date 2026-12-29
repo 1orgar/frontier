@@ -2,12 +2,20 @@ use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Mutex;
 
+use crate::config::QuicProfile;
 use crate::packet::TcpOsClass;
-use crate::polymorph::ConcreteStrategy;
+use crate::polymorph::{ConcreteStrategy, HybridProfile, MicroKnobs};
 
 pub const NUM_SHARDS: usize = 16;
 pub const PREFIX_BUF_CAP: usize = 256;
 pub const SNI_BUF_CAP: usize = 48;
+
+// Pre-3WHS `TCP SYN` zero-FP scanner anomaly flags (`H19`, `H20`, `H22`, `H23`)
+pub const SYN_ANOM_OPTIONS: u8 = 1 << 0;
+pub const SYN_ANOM_HARD_OPTIONS: u8 = 1 << 1;
+pub const SYN_ANOM_WINDOW: u8 = 1 << 2;
+pub const SYN_ANOM_IMPOSSIBLE_STACK: u8 = 1 << 3;
+pub const SYN_ANOM_METRONOME: u8 = 1 << 4;
 
 /// Fixed 38-byte dual-stack (IPv4 & IPv6) 4-tuple session key (`0` heap allocations on hot path).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -131,6 +139,8 @@ pub struct FlowState {
     pub client_ttl: u8,
     /// Passive L3/L4 OS fingerprint extracted from `TCP SYN` (H9).
     pub client_os: TcpOsClass,
+    /// Bitmask of pre-3WHS `SYN` scanner signals (`SYN_ANOM_*`, `H19/H20/H22/H23`) evaluated at `ClientHello`.
+    pub syn_anomaly_flags: u8,
     /// Compact 5-bit TLS JA4 / protocol bucket (`1..=16` TLS, `17` QUIC) for multi-subscriber CGNAT verification.
     pub ja4_bucket: u8,
     /// True if client's `TCP SYN` carried RFC 7323 Timestamps `TSopt` (H6).
@@ -147,6 +157,10 @@ pub struct FlowState {
     pub release_offset: u32,
     /// Selected polymorphic slicing strategy for this handshake.
     pub strategy: ConcreteStrategy,
+    /// Active 4-phase composable hybrid profile (`Inbound`, `ServerHello`, `Decoy`, `Post-HS`).
+    pub hybrid: HybridProfile,
+    /// Active dynamic micro-parameters (`SYN+ACK win`, RTT pace scale, shaping budget, decoy margin, frame profile).
+    pub knobs: MicroKnobs,
     /// Start offset of excised hole (for stall detection).
     pub hole_start_offset: u16,
     /// True once the initial `ClientHello` matched a target SNI and entered desync.
@@ -249,10 +263,13 @@ pub struct RstGuardEntry {
     pub sni_len: u8,
     pub sni_buf: [u8; SNI_BUF_CAP],
     pub strategy: ConcreteStrategy,
+    pub hybrid: HybridProfile,
+    pub knobs_digest: u32,
     pub real_client_ip: IpAddr,
     pub syn_rtt_ms: u16,
     pub last_decoy_sent_ms: u64,
     pub decoy_ttl_sent: u8,
+    pub hs_completed_ms: u64,
     pub updated_ms: u64,
 }
 
@@ -499,7 +516,9 @@ pub struct UdpFlowState {
     pub active: bool,
     pub key: FlowKey,
     pub client_ttl: u8,
+    pub quic_profile: QuicProfile,
     pub decoy_sent: bool,
+    pub vn_decoy_sent: bool,
     pub in_initials: u8,
     pub saw_short_hdr: bool,
     pub out_pkts: u8,
@@ -534,6 +553,26 @@ impl ShardedUdpFlowTable {
         is_short_hdr: bool,
         now_ms: u64,
     ) -> bool {
+        self.upsert_inbound_stratified(
+            key,
+            client_ttl,
+            QuicProfile::StandardDecoy,
+            is_long_hdr,
+            is_short_hdr,
+            now_ms,
+        )
+        .0
+    }
+
+    pub fn upsert_inbound_stratified(
+        &self,
+        key: FlowKey,
+        client_ttl: u8,
+        quic_profile: QuicProfile,
+        is_long_hdr: bool,
+        is_short_hdr: bool,
+        now_ms: u64,
+    ) -> (bool, QuicProfile) {
         let mut shard = self.shards[key.shard_index()].lock().unwrap();
         let mut free_idx: Option<usize> = None;
         let mut oldest_idx = 0usize;
@@ -548,12 +587,18 @@ impl ShardedUdpFlowTable {
                     if is_long_hdr {
                         slot.in_initials = slot.in_initials.saturating_add(1);
                     }
-                    let newly_short = is_short_hdr && !slot.saw_short_hdr;
-                    if is_short_hdr {
+                    // Require an authenticated bidirectional handshake (`in_initials >= 1 && out_pkts >= 1`)
+                    // before treating a `1-RTT Short Header` packet as a verified QUIC completion.
+                    // Prevents unauthenticated single-packet Short Header spoofing from resetting H11 breaker
+                    // or poisoning subnet QUIC stratification to `Passthrough`.
+                    let verified_short =
+                        is_short_hdr && slot.in_initials >= 1 && slot.out_pkts >= 1;
+                    let newly_short = verified_short && !slot.saw_short_hdr;
+                    if verified_short {
                         slot.saw_short_hdr = true;
                     }
                     slot.updated_ms = now_ms;
-                    return newly_short;
+                    return (newly_short, slot.quic_profile);
                 }
                 if slot.updated_ms < oldest_ts {
                     oldest_ts = slot.updated_ms;
@@ -564,18 +609,25 @@ impl ShardedUdpFlowTable {
             }
         }
 
+        // Do not allocate/evict UDP flow state slots for uninitiated mid-stream or spoofed Short Header packets.
+        if !is_long_hdr {
+            return (false, quic_profile);
+        }
+
         let target = free_idx.unwrap_or(oldest_idx);
         shard[target] = UdpFlowState {
             active: true,
             key,
             client_ttl,
+            quic_profile,
             decoy_sent: false,
-            in_initials: u8::from(is_long_hdr),
-            saw_short_hdr: is_short_hdr,
+            vn_decoy_sent: false,
+            in_initials: 1,
+            saw_short_hdr: false,
             out_pkts: 0,
             updated_ms: now_ms,
         };
-        false
+        (false, quic_profile)
     }
 
     pub fn update_outbound<F, R>(&self, key: &FlowKey, f: F) -> Option<R>
@@ -629,6 +681,7 @@ mod tests {
             client_syn_wscale: 7,
             client_ttl: 56,
             client_os: TcpOsClass::LinuxAndroid,
+            syn_anomaly_flags: 0,
             ja4_bucket: 3,
             client_has_tsopt: true,
             client_has_sack_perm: true,
@@ -637,6 +690,8 @@ mod tests {
             synack_win: 24,
             release_offset: 1200,
             strategy: ConcreteStrategy::SingleHole,
+            hybrid: HybridProfile::uniform(ConcreteStrategy::SingleHole),
+            knobs: MicroKnobs::default(),
             hole_start_offset: 100,
             desynced: false,
             client_ack_seen: false,
@@ -716,10 +771,13 @@ mod tests {
                 sni_len: 0,
                 sni_buf: [0u8; SNI_BUF_CAP],
                 strategy: ConcreteStrategy::MultiSlice,
+                hybrid: HybridProfile::uniform(ConcreteStrategy::MultiSlice),
+                knobs_digest: 0,
                 real_client_ip: k6.client_ip_addr(),
                 syn_rtt_ms: 12,
                 last_decoy_sent_ms: 0,
                 decoy_ttl_sent: 0,
+                hs_completed_ms: 500,
                 updated_ms: 500,
             },
         );

@@ -1,13 +1,13 @@
-# Technical Report: Perimeter Defense, 12-Profile Middlebox Resilience & Retrospective Analytics Architecture — Frontier v1.1.2
+# Technical Report: Perimeter Defense, 18-Profile Hybrid Ensemble Middlebox Resilience, Zero-Alloc Int8 ML & Retrospective Analytics Architecture — Frontier v1.2.0
 
 > **Language:** **English** · [Русский](FRONTIER_REPORT.ru.md)
 
 **Frontier** is a high-performance server-side **L3/L4 Network Perimeter Defense, Middlebox Resilience & Transport Session Integrity Engine** written in Rust (Dual-Stack IPv4/IPv6). It operates transparently in front of **HAProxy** with zero client-side agents required on end-user devices.
 
 The engine addresses three interconnected challenges in enterprise edge networking and adaptive transport delivery:
-1. **Perimeter Defense & 12-Profile Adaptive L3/L4 Traffic Shaping (`S1–S12`)** (TLS 1.2/1.3, post-quantum `X25519MLKEM768`, `TLS ECH 0xfe0d`, raw TLS passthrough, and QUIC/HTTP/3) driven by a directed **Causal Escalation DAG** to maintain session continuity across heterogeneous transit middleboxes, Split-TCP PEPs, and asymmetric ECMP routes.
-2. **Active Transport Hijack & Spoofing Mitigation (`H1–H18`)**, neutralizing forged control segments (`TCP RST`, `TCP FIN`), silent transit rogue redirects / MITM payload injections (`ACK > SND.NXT`), artificial `TCP Window` throttling, bounded-TTL decoy overreach on short IX/ECMP hops, coordinated follow-up probing, and drip/slowloris TLS scanners.
-3. **Conflict-Free Dual-Loop Self-Learning**: sub-millisecond autonomous kernel reflex (`reflex-state.json`) across `/24` & `/48` subnets paired with retrospective **ClickHouse Native TCP (`:9000`)** analytics and a **3-Level Cross-ASN Warm-Start Playbook** (`subnet_24` -> `bgp_umbrella` -> `global_preferred_strategy`).
+1. **Perimeter Defense, 18-Profile 4-Phase Hybrid Shaping (`S1–S12` + 6 Hybrids) & 4-Tier QUIC Stratification** (TLS 1.2/1.3, post-quantum `X25519MLKEM768`, `TLS ECH 0xfe0d`, raw TLS passthrough, and QUIC/HTTP/3) driven by a directed **Causal Escalation DAG**, Phase-Targeted Causal Repair, Weighted `Top-3 + Canary` Ensembles, dynamic `MicroKnobs(u64)`, and a **Zero-Alloc `Int8 Residual NeuralEngine` (`< 120 ns`)** to maintain session continuity across heterogeneous transit middleboxes, Split-TCP PEPs, and asymmetric ECMP routes.
+2. **Active Transport Hijack & Zero-FP Scanner Mitigation (`H1–H24`)**, neutralizing forged control segments (`TCP RST`, `TCP FIN`), cleartext transit `Fatal TLS Alert` tampering (`H21`), silent transit rogue redirects (`ACK > SND.NXT`, `H16`), artificial `TCP Window` throttling (`H15`), bounded-TTL decoy overreach (`H14`), stateless raw-SYN scanners (`masscan`/`zmap` & `64->128` cloud bots, `H13`), synthetic SYN option/window/OS-contradiction probes (`H19`, `H20`, `H22`, `H23`), and undersized QUIC Initial floods (`H24`).
+3. **Conflict-Free Dual-Loop Self-Learning & Online `Int8` Retraining**: sub-millisecond autonomous kernel reflex (`reflex-state.json`) across `/24` & `/48` subnets paired with **ClickHouse Native TCP (`:9000`)** analytics (`hourly_strategy_rollup`), **`HMM + Viterbi`** 6-state carrier transit regime & `change-point` decoding, a **3-Level Cross-ASN Weighted Ensemble Playbook**, and scheduled 15-minute online `Int8` model retraining audited by an Adversarial `ETC` Mimicry Discriminator.
 
 > [!IMPORTANT]
 > **Core Engineering Metrics (`src/engine.rs` — `FrontierEngine`):**
@@ -21,8 +21,8 @@ The engine addresses three interconnected challenges in enterprise edge networki
 
 The stack runs as three isolated least-privilege containers (`read_only: true`, `no-new-privileges:true`, `cap_drop: ALL`):
 - **`frontier`** shares HAProxy's network namespace (`network_mode: "service:haproxy"`, holding only `CAP_NET_ADMIN` and `CAP_NET_RAW`), manages its isolated `table ip/ip6 frontier` (never invoking `flush ruleset`), and writes atomically rotated forensic segments `seg-*.jsonl` / `dec-*.jsonl`.
-- **`frontier-analytics`** (`0` Linux capabilities) consumes only sealed segments via a persistent `High-Water Mark`, enriches client IPs offline against MaxMind `.mmdb` databases (`ASN`, `Country`, parent `BGP` supernet), streams native binary blocks into **ClickHouse (`:9000` Native TCP)**, and synthesizes the 3-level `playbook.json`.
-- **`frontier-web`** (`0` Linux capabilities) serves as an **OIDC (PKCE S256) / HS256 JWT** BFF control console with automatic browser-region `EN`/`RU` localization (`EN` default).
+- **`frontier-analytics`** (`0` Linux capabilities) consumes only sealed segments via a persistent `High-Water Mark`, enriches client IPs offline against MaxMind `.mmdb` databases (`ASN`, `Country`, parent `BGP` supernet), streams native binary blocks into **ClickHouse (`:9000` Native TCP)**, decodes carrier `HMM + Viterbi` regimes, synthesizes the 3-level weighted ensemble `playbook.json`, and retrains/pushes `Int8` neural weights (`neural-model.json`).
+- **`frontier-web`** (`0` Linux capabilities) serves as an **OIDC (PKCE S256) / HS256 JWT + 4-Tier RBAC (`admin` / `editor` / `viewer` / `none`)** BFF control console with 100% offline `.mmdb` GeoIP (`mtime` hot-reload), live `SSE` telemetry, and automatic browser-region `EN`/`RU` localization (`EN` default).
 
 ```mermaid
 flowchart LR
@@ -30,12 +30,12 @@ flowchart LR
     Transit["Public Transit Path (Middleboxes / PEPs / Scanners)"]
     Nft["nftables: table ip/ip6 frontier"]
     FastPath["Kernel Fast-Path (ct mark 0x40000)"]
-    NFQ["Frontier Engine (NFQUEUE 200 + SOCK_RAW · 12 Profiles)"]
+    NFQ["Frontier Engine (NFQUEUE 200 + SOCK_RAW · 18 Profiles + Int8 ML)"]
     HAP["HAProxy 3.2 (L4 SNI + L7 SSL H2 / RFC 8441 + QUIC)"]
     Spool["Sealed Spool seg-*.jsonl & dec-*.jsonl"]
-    Analytics["frontier-analytics (:9910 · HWM + .MMDB)"]
-    CH["ClickHouse (:9000 Native TCP)"]
-    Web["frontier-web (:9900 · OIDC PKCE & JWT BFF · EN/RU)"]
+    Analytics["frontier-analytics (:9910 · HWM + Viterbi + Int8 Trainer)"]
+    CH["ClickHouse (:9000 Native TCP + Hourly Rollup)"]
+    Web["frontier-web (:9900 · OIDC PKCE + 4-Tier RBAC + SSE · EN/RU)"]
 
     Client <-->|"TLS 1.3 / H2 / QUIC"| Transit
     Transit <--> Nft
@@ -46,7 +46,7 @@ flowchart LR
     NFQ -->|"Zero-Alloc Spool"| Spool
     Spool -->|"Sealed Segments Only"| Analytics
     Analytics <-->|"Native Block TCP"| CH
-    Analytics -->|"PUT /api/v1/playbook (3-Level Warm-Start)"| NFQ
+    Analytics -->|"PUT /playbook & /neural-model (Ensembles + Int8 Seqlock)"| NFQ
     Web <-->|":9104"| NFQ
     Web <-->|":9910 (Query-Driven)"| Analytics
 ```
@@ -62,9 +62,9 @@ flowchart LR
 
 ---
 
-## 2. 12 L3/L4 Traffic Shaping Profiles (`S1–S12`) & Causal Escalation DAG
+## 2. 18 L3/L4 Traffic Shaping Profiles (`S1–S12` + 6 4-Phase Hybrids), `Int8 ML` & Causal Escalation DAG
 
-`src/polymorph.rs` implements 12 orthogonal segmentation and pacing profiles across `ClientHello`, `ServerHello`, and the initial post-handshake stream (`64 -> 128 KiB`):
+`src/polymorph.rs` implements 12 orthogonal base profiles (`S1–S12`) and decomposes transport shaping into 4 independent protocol phases (`HybridProfile(u32)`: `Phase I Inbound SYN+ACK/ClientHello`, `Phase II ServerHello + CCS`, `Phase III Decoy/Control`, `Phase IV Post-Handshake 24..128 KiB Burst`) yielding 6 canonical 4-phase hybrids (`hybrid_pep_morph`, `hybrid_ix_guillotine`, `hybrid_cpe_shield`, `hybrid_cascade_paws`, `hybrid_stealth_h2`, `hybrid_inorder_gate`) plus `InorderJitterMorph` (100% strictly ascending `TCP SEQ` prime-length morphing for `Split-TCP PEP` paths) and per-socket `MicroKnobs(u64)` scored in `< 120 ns` by `src/neural.rs` (`Int8 Residual MLP`, 4-bank lock-free atomic `seqlock`, `0` `unsafe`, `0` heap allocations):
 - **Foundational Out-of-Order & SACK Profiles (`S1–S4`)**: `single_hole`, `disorder_reverse`, `dual_hole`, `multi_slice`.
 - **Structural TLS Record & Timing Profiles (`S5–S8`)**:
   - `S5: record_guillotine` — splits coalesced `ServerHello + CCS + EncryptedExtensions + Certificate` flights strictly along every `5 B` TLS Record header in an interleaved order;
@@ -103,24 +103,25 @@ Frontier cleanly separates fast local subnet reflex from long-horizon cross-carr
 
 ---
 
-## 4. 18 Transport Anomaly, Spoofing & Scanner Detectors (`H1–H18`) + `nftables` Shield
+## 4. 24 Transport Anomaly, Spoofing & Scanner Detectors (`H1–H24`), 4-Tier QUIC & `nftables` Shield
 
-- **Handshake & Active Session Integrity (`H2`, `H3`, `H4`, `H6`, `H7`, `H10`, `H11`, `H12`, `H14`, `H15`, `H16`)**:
-  - `ShardedRstGuardTable` (`1h`) drops forged transit `RST` and `FIN/TSopt` segments across the entire lifetime of fast-path tunnels while isolating post-handshake transit drops from penalizing healthy handshake profiles.
-  - `H14` correlates authentic client `RST` packets arriving within `(3 * RTT).clamp(45, 550) ms` of a bounded-TTL decoy emission and automatically disables decoys on short routes.
+- **Handshake & Active Session Integrity (`H2`, `H3`, `H4`, `H6`, `H7`, `H10`, `H11`, `H12`, `H14`, `H15`, `H16`, `H21`)**:
+  - `ShardedRstGuardTable` (`1h`) drops forged transit `RST` and `FIN/TSopt` segments across the entire lifetime of fast-path tunnels while separating early (`<= 10 s`) handshake rejections from late periodic middlebox `RstGuard` shield saves (`> 10 s`) and ignoring unused 0-byte browser speculative TCP preconnects.
+  - `H14` correlates authentic client `RST` packets arriving within `(3 * RTT).clamp(45, 550) ms` of a bounded-TTL decoy emission and automatically disables decoys on short routes; **`H21`** catches post-`ServerHello` cleartext `Fatal TLS Alert` transit tampering (`0x15, Level=2`) while ignoring normal `close_notify` / `user_canceled`.
   - `H15` detects silent middlebox receive-window clamping (`eff_rwnd <= 256 B` across consecutive `ACK`s despite negotiated `SYN wscale >= 6`).
   - `H16` detects handshake `client ACK` numbers strictly ahead of monotonic `server_max_snd_nxt` (`1..=32768 B`), catching silent transit rogue redirects and MITM payload injections (`HTTP 302` / `TLS Alert`) even when no `RST` is sent.
-- **Anti-Scanner Radar & Active Probe Cloaking (`H1`, `H5`, `H8`, `H9`, `H13`, `H17`, `H18`)**:
-  - `H8` (16-shard `ClientHello.Random` replay trap), `H9` (passive `SYN OS != TLS JA4` cross-validation), and **`H17`** (cross-subnet follow-up probe correlator within `<= 15 s` of an `SNI` disruption) silently divert active probers to a `Stealth Cloak` cover backend.
-  - `H13` blocks stateless raw-SYN scanners (`masscan` / `zmap` via `ΔTTL = 191 / 127`) on the very first packet, while **`H18`** isolates drip/slowloris incomplete-`ClientHello` scanners while protecting real mobile subscribers through two-factor **CGNAT Human Immunity**.
+  - **4-Tier `QUIC / UDP :443` Stratification**: routes `QUIC` per ASN/BGP/`/24` across `passthrough` (`0` decoys on clean IX/fiber & `H14` routes), `standard_decoy`, `multi_decoy` (`Version Negotiation` + `GREASE Initial`), and `fast_fallback_tcp` (`0 ms` `ICMP Port Unreachable` guarded by RFC 9000 §8.1 `>= 1200 B` anti-amplification & lock-free token bucket).
+- **Anti-Scanner Radar & Zero-FP Active Probe Cloaking (`H1`, `H5`, `H8`, `H9`, `H13`, `H17`, `H18`, `H19`, `H20`, `H22`, `H23`, `H24`)**:
+  - `H8` (16-shard `ClientHello.Random` replay trap), `H9` (passive `SYN OS != TLS JA4` cross-validation), **`H17`** (cross-subnet follow-up probe correlator within `<= 15 s`), **`H19`** (synthetic/malformed `SYN` TLV options with browser `JA4` rescue), **`H20`** (`SYN Win == 0` / unscaled tiny window), **`H22`** (32-shard lock-striped split-stack `SYN -> ClientHello` TTL handoff & metronomic `SYN` cadence), and **`H23`** (single-packet impossible OS stack contradiction) silently isolate or drop synthetic probers with `0%` false positives on real subscribers.
+  - `H13` blocks stateless raw-SYN scanners (`masscan` / `zmap` & Windows cloud bots via `ΔTTL = +191 / +127 / -63`) on packet #1, **`H18`** isolates drip/slowloris incomplete-`ClientHello` scanners while protecting real mobile subscribers through two-factor **CGNAT Human Immunity**, and **`H24`** drops undersized/malformed `QUIC Client Initial` probes (`< 1200 B` / `CID > 20`) without tripping `H11`.
 
 ---
 
-## 5. Quality, Security & Test Coverage Audit (`v1.1.2`)
+## 5. Quality, Security & Test Coverage Audit (`v1.2.0`)
 
-- **Formatting & Strict Clippy (`-D warnings`)**: **`0` warnings** across all three Rust crates (`frontier`, `frontier-analytics`, `frontier-web`), validated `node --check static/app.js`, 100% `EN`/`RU` i18n key parity (`370/370` DOM keys), and valid Grafana dashboard JSON schema.
+- **Formatting & Strict Clippy (`-D warnings`)**: **`0` warnings** across all three Rust crates (`frontier`, `frontier-analytics`, `frontier-web`), validated `node --check static/app.js`, 100% `EN`/`RU` i18n key parity, 4-tier RBAC (`admin` / `editor` / `viewer` / `none`) + SSRF/PROXY/OIDC hardening, and valid Grafana dashboard JSON schema.
 - **Hot-Path Zero-Alloc Benchmark (`tests/zero_alloc_and_perf.rs`, `--release`)**: strictly **`0` heap allocations** on the packet processing path.
 - **Automated Line Coverage (`cargo llvm-cov --summary-only --fail-under-lines 90`)**:
-  - **`frontier`**: **`>= 92.4%` Lines**
-  - **`frontier-analytics`**: **`>= 91.0%` Lines**
-  - **`frontier-web`**: **`>= 90.5%` Lines**
+  - **`frontier`**: **`>= 91.6%` Lines**
+  - **`frontier-analytics`**: **`>= 90.8%` Lines**
+  - **`frontier-web`**: **`>= 90.6%` Lines**

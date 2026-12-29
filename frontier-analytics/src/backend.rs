@@ -5,12 +5,14 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 use crate::models::{
-    ALL_STRATEGIES, ALL_STRATEGIES_MASK, ANTI_FREEZE_MASK, AsnFacet, DecisionChRow,
-    DiscoveredPattern, FREEZE_BUCKET_LABELS, FacetsResponse, ForensicChRow, FreezeBucketRow,
-    GroupByDim, GroupedRow, HwmChRow, HwmState, KindCountRow, NUM_STRATEGIES, PlaybookConfig,
-    PlaybookRule, QueryRequest, QueryResponse, QuerySummary, StrategyPerfRow, StrategyPlaybook,
-    TimelineBucket, TtlClusterRow, choose_timeline_step_ms, classify_ttl_delta,
-    freeze_bucket_index, is_effective_failure_row, is_ok_kind, is_scanner_kind, now_unix_ms,
+    ALL_PROFILES, ALL_STRATEGIES, ALL_STRATEGIES_MASK, ANTI_FREEZE_MASK, AsnFacet,
+    CarrierRegimeReport, DecisionChRow, DiscoveredPattern, EnsembleSlot, FREEZE_BUCKET_LABELS,
+    FacetsResponse, ForensicChRow, FreezeBucketRow, GroupByDim, GroupedRow, HwmChRow, HwmState,
+    KindCountRow, MicroKnobsConfig, NUM_PROFILES, NUM_STRATEGIES, PlaybookConfig, PlaybookRule,
+    QueryRequest, QueryResponse, QuerySummary, StrategyPerfRow, StrategyPlaybook, TimelineBucket,
+    TtlClusterRow, choose_timeline_step_ms, classify_ttl_delta, freeze_bucket_index,
+    is_effective_failure_event, is_ok_kind, is_pre_3whs_scanner_probe, is_scanner_kind,
+    now_unix_ms, profile_index_from_name,
 };
 
 const PLAYBOOK_RULE_TTL_MS: u64 = 48 * 3_600_000;
@@ -29,10 +31,19 @@ pub trait AnalyticsBackend: Send + Sync + 'static {
     fn insert_decisions(&self, rows: Vec<DecisionChRow>) -> BoxFut<'_, Result<(), String>>;
     fn query_facets(&self) -> BoxFut<'_, Result<FacetsResponse, String>>;
     fn execute_query(&self, req: QueryRequest) -> BoxFut<'_, Result<QueryResponse, String>>;
+    fn fetch_recent_events(
+        &self,
+        lookback_hours: u64,
+        limit: usize,
+    ) -> BoxFut<'_, Result<Vec<ForensicChRow>, String>>;
     fn fetch_playbook_inputs(
         &self,
         lookback_hours: u64,
     ) -> BoxFut<'_, Result<Vec<PlaybookStatInput>, String>>;
+    fn fetch_viterbi_regimes(
+        &self,
+        lookback_hours: u64,
+    ) -> BoxFut<'_, Result<Vec<CarrierRegimeReport>, String>>;
     fn compute_playbook(
         &self,
         cfg: PlaybookConfig,
@@ -55,7 +66,6 @@ pub struct PlaybookStatInput {
     pub freezes: u64,
 }
 
-#[derive(Default)]
 struct ScopeAcc {
     asn: u32,
     as_org: String,
@@ -65,9 +75,64 @@ struct ScopeAcc {
     raw_fail: u64,
     freezes: u64,
     last_active_ms: u64,
-    w_ok: [f64; NUM_STRATEGIES],
-    w_fail: [f64; NUM_STRATEGIES],
-    raw_tries: [u64; NUM_STRATEGIES],
+    w_ok: [f64; NUM_PROFILES],
+    w_fail: [f64; NUM_PROFILES],
+    raw_tries: [u64; NUM_PROFILES],
+}
+
+impl Default for ScopeAcc {
+    fn default() -> Self {
+        Self {
+            asn: 0,
+            as_org: String::new(),
+            country: String::new(),
+            bgp_prefix: String::new(),
+            raw_ok: 0,
+            raw_fail: 0,
+            freezes: 0,
+            last_active_ms: 0,
+            w_ok: [0.0; NUM_PROFILES],
+            w_fail: [0.0; NUM_PROFILES],
+            raw_tries: [0; NUM_PROFILES],
+        }
+    }
+}
+
+fn map_hybrid_to_base_strategy_idx(p_idx: usize) -> usize {
+    match p_idx {
+        0..=11 => p_idx,
+        12 => 11, // hybrid_pep_morph -> inorder_record_step
+        13 => 8,  // hybrid_ix_guillotine -> decoy_free_microslice
+        14 => 4,  // hybrid_cpe_shield -> record_guillotine
+        15 => 6,  // hybrid_cascade_paws -> paws_teardown
+        16 => 4,  // hybrid_stealth_h2 -> record_guillotine
+        _ => 11,  // hybrid_inorder_gate -> inorder_record_step
+    }
+}
+
+fn normalize_ensemble_weights(mut slots: Vec<(String, f64)>) -> Vec<EnsembleSlot> {
+    slots.truncate(3);
+    if slots.is_empty() {
+        return Vec::new();
+    }
+    let sum: f64 = slots.iter().map(|(_, s)| *s).sum();
+    if sum <= 0.0001 {
+        return vec![EnsembleSlot {
+            profile: slots[0].0.clone(),
+            weight_pct: 100,
+        }];
+    }
+    let mut out: Vec<EnsembleSlot> = slots
+        .iter()
+        .map(|(p, s)| EnsembleSlot {
+            profile: p.clone(),
+            weight_pct: (((*s / sum) * 100.0).round() as u8).max(5),
+        })
+        .collect();
+    let total_pct: i32 = out.iter().map(|e| e.weight_pct as i32).sum();
+    let diff = 100 - total_pct;
+    out[0].weight_pct = (out[0].weight_pct as i32 + diff).clamp(10, 100) as u8;
+    out
 }
 
 impl ScopeAcc {
@@ -92,18 +157,19 @@ impl ScopeAcc {
             return None;
         }
 
-        // Disable arms with >= 3 tries and > 40% weighted failure rate; keep untried/healthy arms open
+        // Disable base arms with >= 3 tries and > 40% weighted failure rate; keep untried/healthy arms open
         let mut allowed_mask = ALL_STRATEGIES_MASK;
         let mut best_idx: Option<usize> = None;
         let mut best_score = -1.0f64;
+        let mut ranked_candidates: Vec<(usize, f64)> = Vec::new();
 
         #[allow(clippy::needless_range_loop)]
-        for idx in 0..NUM_STRATEGIES {
+        for idx in 0..NUM_PROFILES {
             let tries = self.raw_tries[idx];
             let wok = self.w_ok[idx];
             let wfail = self.w_fail[idx];
             let wtot = wok + wfail;
-            if tries >= 3 && wtot > 0.01 && (wfail / wtot) > 0.40 {
+            if idx < NUM_STRATEGIES && tries >= 3 && wtot > 0.01 && (wfail / wtot) > 0.40 {
                 allowed_mask &= !(1u16 << idx);
             }
             if tries > 0 {
@@ -111,6 +177,9 @@ impl ScopeAcc {
                 if score > best_score {
                     best_score = score;
                     best_idx = Some(idx);
+                }
+                if score >= 0.45 {
+                    ranked_candidates.push((idx, score));
                 }
             }
         }
@@ -122,14 +191,95 @@ impl ScopeAcc {
             allowed_mask &= ANTI_FREEZE_MASK;
         }
 
+        // Filter candidates through allowed_mask and synthesize a weighted Top-3 ensemble
+        ranked_candidates.retain(|&(p_idx, _)| {
+            let base = map_hybrid_to_base_strategy_idx(p_idx);
+            (allowed_mask & (1u16 << base)) != 0
+        });
+        ranked_candidates.sort_by(|a, b| b.1.total_cmp(&a.1));
+
         let preferred_strategy = best_idx
-            .filter(|&i| (allowed_mask & (1u16 << i)) != 0)
-            .map(|i| ALL_STRATEGIES[i].to_string());
+            .filter(|&p_idx| {
+                let base = map_hybrid_to_base_strategy_idx(p_idx);
+                (allowed_mask & (1u16 << base)) != 0
+            })
+            .map(|p_idx| ALL_PROFILES[p_idx].to_string())
+            .or_else(|| {
+                ranked_candidates
+                    .first()
+                    .map(|&(p_idx, _)| ALL_PROFILES[p_idx].to_string())
+            });
+
+        // Build diverse Top-3 Ensemble (injecting complementary 4-phase hybrid counterpart when monoculture detected)
+        let mut ensemble_raw: Vec<(String, f64)> = ranked_candidates
+            .iter()
+            .take(3)
+            .map(|&(p_idx, sc)| (ALL_PROFILES[p_idx].to_string(), sc * sc))
+            .collect();
+
+        let inferred_regime = if self.freezes > 0 {
+            "post_hs_etc_shaper"
+        } else if preferred_strategy.as_deref() == Some("inorder_record_step") {
+            "split_tcp_pep"
+        } else if preferred_strategy.as_deref() == Some("decoy_free_microslice") {
+            "short_ix_no_decoy"
+        } else {
+            "transparent"
+        };
+
+        let has_hybrid_in_raw = ensemble_raw.iter().any(|(n, _)| n.starts_with("hybrid_"));
+        if !has_hybrid_in_raw && (ensemble_raw.len() == 1 || inferred_regime != "transparent") {
+            let companion = match inferred_regime {
+                "post_hs_etc_shaper" => "hybrid_cpe_shield",
+                "split_tcp_pep" => "hybrid_pep_morph",
+                "short_ix_no_decoy" => "hybrid_ix_guillotine",
+                _ => "hybrid_stealth_h2",
+            };
+            if !ensemble_raw.is_empty() && ensemble_raw[0].0 != companion {
+                if ensemble_raw.len() >= 3 {
+                    ensemble_raw.pop();
+                }
+                let c_score = ensemble_raw[0].1 * 0.48;
+                ensemble_raw.push((companion.to_string(), c_score));
+            }
+        }
+        let ensemble = normalize_ensemble_weights(ensemble_raw);
+
+        let knobs_hint = Some(MicroKnobsConfig {
+            synack_win_min: if inferred_regime == "split_tcp_pep" {
+                24
+            } else {
+                16
+            },
+            synack_win_max: if inferred_regime == "split_tcp_pep" {
+                36
+            } else {
+                24
+            },
+            pace_scale_pct: if self.freezes > 0 { 115 } else { 100 },
+            shaping_budget_kib: if self.freezes > 0 { 128 } else { 64 },
+            decoy_ttl_margin: if inferred_regime == "short_ix_no_decoy" {
+                4
+            } else {
+                3
+            },
+            sni_cut_offset: 2,
+            frame_profile: 1,
+            jitter_pct: 22,
+        });
 
         let win_rate_pct = if total_samples > 0 {
             ((self.raw_ok as f64 / total_samples as f64) * 1000.0).round() / 10.0
         } else {
             100.0
+        };
+        let quic_profile = match inferred_regime {
+            "short_ix_no_decoy" => "passthrough",
+            "post_hs_etc_shaper" | "tls_record_parser" | "active_injector" => "multi_decoy",
+            "transparent" if total_samples >= 20 && self.raw_fail == 0 && self.freezes == 0 => {
+                "passthrough"
+            }
+            _ => "standard_decoy",
         };
 
         Some(PlaybookRule {
@@ -141,12 +291,91 @@ impl ScopeAcc {
             rule_scope: rule_scope.to_string(),
             allowed_strategies_mask: allowed_mask,
             preferred_strategy,
+            ensemble,
+            canary_pct: 2,
+            viterbi_regime: Some(inferred_regime.to_string()),
+            quic_profile: Some(quic_profile.to_string()),
+            knobs_hint,
             force_128k_boost: self.freezes > 0,
             operator_pinned: false,
             expires_unix_ms: expires,
             sample_count: total_samples,
             win_rate_pct,
         })
+    }
+}
+
+/// Overlays decoded `HMM + Viterbi` carrier transit regimes & regime-tailored hybrid ensembles onto a synthesized Playbook.
+pub fn enrich_playbook_with_viterbi_regimes(
+    pb: &mut StrategyPlaybook,
+    regimes: &[CarrierRegimeReport],
+) {
+    let mut by_asn: HashMap<u32, &CarrierRegimeReport> = HashMap::new();
+    let mut by_key: HashMap<&str, &CarrierRegimeReport> = HashMap::new();
+    for r in regimes {
+        if r.asn > 0 {
+            by_asn.insert(r.asn, r);
+        }
+        by_key.insert(r.carrier_key.as_str(), r);
+    }
+
+    for rule in &mut pb.rules {
+        if rule.operator_pinned {
+            continue;
+        }
+        let matched = if rule.asn > 0 {
+            by_asn.get(&rule.asn).copied()
+        } else {
+            by_key.get(rule.cidr.as_str()).copied()
+        };
+        if let Some(reg) = matched {
+            rule.viterbi_regime = Some(reg.current_regime.clone());
+            if reg.current_regime != "transparent" && reg.confidence_pct >= 70 {
+                rule.quic_profile = Some(
+                    match reg.current_regime.as_str() {
+                        "short_ix_no_decoy" => "passthrough",
+                        "tls_record_parser" | "active_injector" | "post_hs_etc_shaper" => {
+                            "multi_decoy"
+                        }
+                        _ => "standard_decoy",
+                    }
+                    .to_string(),
+                );
+                if rule.ensemble.is_empty() {
+                    rule.ensemble = reg.recommended_ensemble.clone();
+                } else if let Some(top_rec) = reg.recommended_ensemble.first()
+                    && !rule.ensemble.iter().any(|e| e.profile == top_rec.profile)
+                    && (rule.ensemble.len() < 3
+                        || !rule
+                            .ensemble
+                            .iter()
+                            .any(|e| e.profile.starts_with("hybrid_")))
+                {
+                    if rule.ensemble.len() >= 3 {
+                        rule.ensemble.pop();
+                    }
+                    // Inject Viterbi regime's primary 4-phase hybrid as a ~25% co-optimal member
+                    for slot in &mut rule.ensemble {
+                        slot.weight_pct = ((slot.weight_pct as u16 * 75) / 100).max(5) as u8;
+                    }
+                    let used: u8 = rule.ensemble.iter().map(|s| s.weight_pct).sum();
+                    rule.ensemble.push(EnsembleSlot {
+                        profile: top_rec.profile.clone(),
+                        weight_pct: 100u8.saturating_sub(used).max(15),
+                    });
+                }
+                if reg.current_regime == "post_hs_etc_shaper" {
+                    rule.force_128k_boost = true;
+                    if let Some(ref mut kh) = rule.knobs_hint {
+                        kh.shaping_budget_kib = 128;
+                    }
+                } else if reg.current_regime == "short_ix_no_decoy"
+                    && let Some(ref mut kh) = rule.knobs_hint
+                {
+                    kh.decoy_ttl_margin = 4;
+                }
+            }
+        }
     }
 }
 
@@ -173,7 +402,7 @@ pub fn build_playbook_from_stats(
         }
         let age_hours = (now_ms.saturating_sub(item.hour_ms) as f64) / 3_600_000.0;
         let weight = (-age_hours / 6.0).exp().clamp(0.02, 1.0);
-        let s_idx = ALL_STRATEGIES.iter().position(|&s| s == item.strategy);
+        let s_idx = profile_index_from_name(&item.strategy);
 
         let accumulate = |acc: &mut ScopeAcc| {
             if acc.asn == 0 && item.asn > 0 {
@@ -389,6 +618,40 @@ pub fn synthesize_slice_patterns(
                 "H17 уводит активные зонды в Stealth Cloak на веб-прикрытие, а H18 изолирует капельных ботов с учётом CGNAT-иммунитета."
                     .into(),
             events_count: corr_probes,
+            affected_targets: 1,
+        });
+    }
+
+    let tls_alert_tamper = kind_cnt("transit_tls_alert_tamper");
+    if tls_alert_tamper > 0 {
+        out.push(DiscoveredPattern {
+            code: "TRANSIT_TLS_ALERT_TAMPER_H21".into(),
+            severity: "high".into(),
+            title: "Транзитное повреждение / MITM-вмешательство в ServerHello (Fatal TLS Alert, H21)".into(),
+            evidence: format!(
+                "Зафиксировано {tls_alert_tamper} входящих открытых Fatal TLS Alert сразу после отправки ServerHello."
+            ),
+            recommendation:
+                "Каузальный граф эскалирует Phase II на S5: record_guillotine / S10: ccs_ack_gate и переводит QUIC на multi_decoy."
+                    .into(),
+            events_count: tls_alert_tamper,
+            affected_targets: 1,
+        });
+    }
+
+    let quic_scans = kind_cnt("undersized_quic_initial");
+    if quic_scans > 0 {
+        out.push(DiscoveredPattern {
+            code: "UNDERSIZED_QUIC_SCAN_H24".into(),
+            severity: "low".into(),
+            title: "Нестандартные / укороченные QUIC Initial UDP-сканеры (< 1200 Б RFC 9000, H24)".into(),
+            evidence: format!(
+                "Отброшено {quic_scans} пакетов QUIC Initial с нарушением RFC 9000 §14.1 / §17.2 без срабатывания H11 circuit breaker."
+            ),
+            recommendation:
+                "Пакеты отфильтрованы на контуре сканеров (NF_DROP) без влияния на QUIC-стратификацию реальных абонентов."
+                    .into(),
+            events_count: quic_scans,
             affected_targets: 1,
         });
     }
@@ -666,7 +929,7 @@ pub fn evaluate_query_on_slice(
         rtt_cnt: u64,
         samples: u64,
     }
-    let mut strat_acc: [StratAcc; NUM_STRATEGIES] = std::array::from_fn(|_| StratAcc::default());
+    let mut strat_acc: [StratAcc; NUM_PROFILES] = std::array::from_fn(|_| StratAcc::default());
     let mut freeze_raw: [(u64, u32, u32); 6] = [(0, 0, 0); 6];
     let mut ttl_map: HashMap<i16, (u64, String)> = HashMap::new();
 
@@ -683,7 +946,7 @@ pub fn evaluate_query_on_slice(
         rtt_sum: u64,
         rtt_cnt: u64,
         retrans_sum: u64,
-        strat_ok: [u64; NUM_STRATEGIES],
+        strat_ok: [u64; NUM_PROFILES],
         subnets_set: HashSet<String>,
     }
     let mut grp_map: HashMap<String, GrpAcc> = HashMap::new();
@@ -693,7 +956,7 @@ pub fn evaluate_query_on_slice(
 
     for ev in matched {
         let is_scan = is_scanner_kind(&ev.kind);
-        let is_fail = !is_scan && is_effective_failure_row(&ev.kind, ev.syn_ttl, ev.anomaly_ttl);
+        let is_fail = !is_scan && is_effective_failure_event(ev);
         let is_ok = !is_scan && is_ok_kind(&ev.kind);
 
         if is_ok {
@@ -715,7 +978,7 @@ pub fn evaluate_query_on_slice(
             asns.insert(ev.asn);
         }
 
-        let strat_idx = ALL_STRATEGIES.iter().position(|&s| s == ev.strategy);
+        let strat_idx = profile_index_from_name(&ev.strategy);
         if !is_scan && let Some(si) = strat_idx {
             let st = &mut strat_acc[si];
             if is_ok {
@@ -881,7 +1144,7 @@ pub fn evaluate_query_on_slice(
         query_elapsed_ms: elapsed_ms,
     };
 
-    let strategy_matrix: Vec<StrategyPerfRow> = ALL_STRATEGIES
+    let strategy_matrix: Vec<StrategyPerfRow> = ALL_PROFILES
         .iter()
         .enumerate()
         .map(|(idx, &name)| {
@@ -942,14 +1205,12 @@ pub fn evaluate_query_on_slice(
                 100.0
             };
             let best_strategy = if g.ok > 0 {
-                let bi = g
-                    .strat_ok
+                g.strat_ok
                     .iter()
                     .enumerate()
-                    .max_by_key(|&(_, &v)| v)
-                    .map(|(i, _)| i)
-                    .unwrap_or(3);
-                ALL_STRATEGIES[bi].to_string()
+                    .filter(|&(_, &v)| v > 0)
+                    .max_by_key(|&(i, &v)| (v, std::cmp::Reverse(i)))
+                    .map_or_else(|| "—".to_string(), |(i, _)| ALL_PROFILES[i].to_string())
             } else {
                 "—".to_string()
             };
@@ -1049,6 +1310,8 @@ pub fn evaluate_query_on_slice(
     timeline.sort_by_key(|b| b.ts_ms);
     timeline.truncate(240);
 
+    let viterbi_regimes = crate::viterbi::decode_carrier_regimes(matched);
+
     QueryResponse {
         summary,
         group_by: req.group_by,
@@ -1062,6 +1325,7 @@ pub fn evaluate_query_on_slice(
         timeline_step_ms: step_ms,
         timeline,
         kind_breakdown,
+        viterbi_regimes,
     }
 }
 
@@ -1190,7 +1454,7 @@ impl AnalyticsBackend for MemoryBackend {
                 kinds: sort_vec(kinds),
                 os_list: sort_vec(os_list),
                 proto_sigs: sort_vec(proto_sigs),
-                strategies: ALL_STRATEGIES.iter().map(|s| (*s).to_string()).collect(),
+                strategies: ALL_PROFILES.iter().map(|s| (*s).to_string()).collect(),
             })
         })
     }
@@ -1200,10 +1464,30 @@ impl AnalyticsBackend for MemoryBackend {
             let started = Instant::now();
             let (matched, decisions) = {
                 let g = self.inner.lock().unwrap();
+                let verified_subnets: HashSet<&str> = if req.exclude_scanners {
+                    g.events
+                        .iter()
+                        .filter(|e| is_ok_kind(&e.kind) || !e.sni.is_empty() || e.syn_rtt_ms > 0)
+                        .map(|e| e.subnet.as_str())
+                        .collect()
+                } else {
+                    HashSet::new()
+                };
                 let m: Vec<ForensicChRow> = g
                     .events
                     .iter()
-                    .filter(|ev| row_matches_filter(ev, &req))
+                    .filter(|ev| {
+                        if !row_matches_filter(ev, &req) {
+                            return false;
+                        }
+                        if req.exclude_scanners
+                            && is_pre_3whs_scanner_probe(ev)
+                            && !verified_subnets.contains(ev.subnet.as_str())
+                        {
+                            return false;
+                        }
+                        true
+                    })
                     .cloned()
                     .collect();
                 (m, g.decisions.clone())
@@ -1215,6 +1499,37 @@ impl AnalyticsBackend for MemoryBackend {
         })
     }
 
+    fn fetch_recent_events(
+        &self,
+        lookback_hours: u64,
+        limit: usize,
+    ) -> BoxFut<'_, Result<Vec<ForensicChRow>, String>> {
+        Box::pin(async move {
+            let cutoff = now_unix_ms().saturating_sub(lookback_hours.max(1) * 3_600_000);
+            let g = self.inner.lock().unwrap();
+            let verified_subnets: HashSet<&str> = g
+                .events
+                .iter()
+                .filter(|e| is_ok_kind(&e.kind) || !e.sni.is_empty() || e.syn_rtt_ms > 0)
+                .map(|e| e.subnet.as_str())
+                .collect();
+            let mut out: Vec<ForensicChRow> = g
+                .events
+                .iter()
+                .filter(|ev| {
+                    ev.ts_ms >= cutoff
+                        && !is_scanner_kind(&ev.kind)
+                        && !(is_pre_3whs_scanner_probe(ev)
+                            && !verified_subnets.contains(ev.subnet.as_str()))
+                })
+                .cloned()
+                .collect();
+            out.sort_by_key(|e| std::cmp::Reverse((e.ts_ms, e.id)));
+            out.truncate(limit.clamp(1, 50_000));
+            Ok(out)
+        })
+    }
+
     fn fetch_playbook_inputs(
         &self,
         lookback_hours: u64,
@@ -1223,10 +1538,19 @@ impl AnalyticsBackend for MemoryBackend {
             let now = now_unix_ms();
             let cutoff = now.saturating_sub(lookback_hours.max(1) * 3_600_000);
             let g = self.inner.lock().unwrap();
+            let verified_subnets: HashSet<&str> = g
+                .events
+                .iter()
+                .filter(|e| is_ok_kind(&e.kind) || !e.sni.is_empty() || e.syn_rtt_ms > 0)
+                .map(|e| e.subnet.as_str())
+                .collect();
             let mut map: HashMap<(u64, String, String), PlaybookStatInput> = HashMap::new();
             let mut seen_fail_bursts: HashSet<(String, String, String, u64)> = HashSet::new();
             for ev in g.events.iter().filter(|e| e.ts_ms >= cutoff) {
                 if is_scanner_kind(&ev.kind) || ev.strategy.is_empty() {
+                    continue;
+                }
+                if is_pre_3whs_scanner_probe(ev) && !verified_subnets.contains(ev.subnet.as_str()) {
                     continue;
                 }
                 let hour_ms = (ev.ts_ms / 3_600_000) * 3_600_000;
@@ -1245,7 +1569,7 @@ impl AnalyticsBackend for MemoryBackend {
                 });
                 if is_ok_kind(&ev.kind) {
                     entry.ok += 1;
-                } else if is_effective_failure_row(&ev.kind, ev.syn_ttl, ev.anomaly_ttl) {
+                } else if is_effective_failure_event(ev) {
                     let burst_key = (
                         ev.client_ip.clone(),
                         ev.strategy.clone(),
@@ -1261,6 +1585,35 @@ impl AnalyticsBackend for MemoryBackend {
                 }
             }
             Ok(map.into_values().collect())
+        })
+    }
+
+    fn fetch_viterbi_regimes(
+        &self,
+        lookback_hours: u64,
+    ) -> BoxFut<'_, Result<Vec<CarrierRegimeReport>, String>> {
+        Box::pin(async move {
+            let cutoff = now_unix_ms().saturating_sub(lookback_hours.max(1) * 3_600_000);
+            let slice: Vec<ForensicChRow> = {
+                let g = self.inner.lock().unwrap();
+                let verified_subnets: HashSet<&str> = g
+                    .events
+                    .iter()
+                    .filter(|e| is_ok_kind(&e.kind) || !e.sni.is_empty() || e.syn_rtt_ms > 0)
+                    .map(|e| e.subnet.as_str())
+                    .collect();
+                g.events
+                    .iter()
+                    .filter(|ev| {
+                        ev.ts_ms >= cutoff
+                            && !is_scanner_kind(&ev.kind)
+                            && !(is_pre_3whs_scanner_probe(ev)
+                                && !verified_subnets.contains(ev.subnet.as_str()))
+                    })
+                    .cloned()
+                    .collect()
+            };
+            Ok(crate::viterbi::decode_carrier_regimes(&slice))
         })
     }
 

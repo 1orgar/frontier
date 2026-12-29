@@ -8,6 +8,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::auth::map_oidc_roles_to_rbac;
 use crate::crypto::{
     base64_std_encode, base64url_decode, base64url_encode, ct_eq, os_random_bytes, sha256,
 };
@@ -250,6 +251,29 @@ impl OidcClient {
             )));
         }
 
+        // Enforce HTTPS on discovered endpoints whenever the configured issuer uses `https://`
+        // (crucial because ID token verification relies on OIDC Core §3.1.3.7 TLS transport authentication).
+        if self.cfg.normalized_issuer().starts_with("https://") {
+            for (name, ep) in [
+                ("authorization_endpoint", doc.authorization_endpoint.trim()),
+                ("token_endpoint", doc.token_endpoint.trim()),
+            ] {
+                if !ep.starts_with("https://") {
+                    return Err(OidcError::DiscoveryFailed(format!(
+                        "OIDC discovery `{name}` обязан использовать https:// (получено '{ep}')"
+                    )));
+                }
+            }
+            if let Some(ref ui) = doc.userinfo_endpoint
+                && !ui.trim().is_empty()
+                && !ui.trim().starts_with("https://")
+            {
+                return Err(OidcError::DiscoveryFailed(format!(
+                    "OIDC discovery `userinfo_endpoint` обязан использовать https:// (получено '{ui}')"
+                )));
+            }
+        }
+
         *self.discovery_cache.lock().unwrap() = Some((doc.clone(), now_secs));
         Ok(doc)
     }
@@ -258,9 +282,24 @@ impl OidcClient {
         &self,
         req_headers: &HashMap<String, String>,
     ) -> Result<(String, bool), OidcError> {
+        self.resolve_redirect_uri_for_peer(req_headers, true)
+    }
+
+    pub fn resolve_redirect_uri_for_peer(
+        &self,
+        req_headers: &HashMap<String, String>,
+        peer_is_trusted_proxy: bool,
+    ) -> Result<(String, bool), OidcError> {
         if let Some(ref explicit) = self.cfg.redirect_uri {
             let is_https = explicit.starts_with("https://");
             return Ok((explicit.clone(), is_https));
+        }
+
+        if !peer_is_trusted_proxy {
+            return Err(OidcError::InvalidState(
+                "Прямой вход без доверенного reverse-proxy требует явного FRONTIER_WEB_OIDC_REDIRECT_URI"
+                    .into(),
+            ));
         }
 
         let proto_raw = req_headers
@@ -303,8 +342,18 @@ impl OidcClient {
         req_headers: &HashMap<String, String>,
         now_secs: u64,
     ) -> Result<OidcStartRedirect, OidcError> {
+        self.start_authorization_for_peer(req_headers, true, now_secs)
+    }
+
+    pub fn start_authorization_for_peer(
+        &self,
+        req_headers: &HashMap<String, String>,
+        peer_is_trusted_proxy: bool,
+        now_secs: u64,
+    ) -> Result<OidcStartRedirect, OidcError> {
         let doc = self.discover(now_secs)?;
-        let (redirect_uri, is_https) = self.resolve_redirect_uri(req_headers)?;
+        let (redirect_uri, is_https) =
+            self.resolve_redirect_uri_for_peer(req_headers, peer_is_trusted_proxy)?;
 
         let state = base64url_encode(&os_random_bytes::<24>());
         let nonce = base64url_encode(&os_random_bytes::<24>());
@@ -728,11 +777,7 @@ impl OidcClient {
             display = display.chars().take(64).collect();
         }
 
-        let mapped_role = roles
-            .iter()
-            .find(|r| r.eq_ignore_ascii_case("admin") || r.eq_ignore_ascii_case("frontier-admin"))
-            .cloned()
-            .unwrap_or_else(|| "admin".to_string());
+        let mapped_role = map_oidc_roles_to_rbac(&roles).as_str().to_string();
 
         Ok(OidcVerifiedIdentity {
             username: display,
@@ -1007,6 +1052,11 @@ fn http_plain_exchange(
         Some((hp, p)) => (hp, format!("/{p}")),
         None => (without_scheme, "/".to_string()),
     };
+    if host_port.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        || path.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return Err("invalid control characters in OIDC HTTP URL".into());
+    }
     let connect_target = if host_port.contains(':') {
         host_port.to_string()
     } else {
@@ -1045,10 +1095,15 @@ fn http_plain_exchange(
         .and_then(|_| stream.flush())
         .map_err(|e| format!("write failed: {e}"))?;
 
+    const MAX_OIDC_HTTP_RESP_BYTES: u64 = 262_144;
     let mut resp = Vec::with_capacity(4096);
     stream
+        .take(MAX_OIDC_HTTP_RESP_BYTES + 1)
         .read_to_end(&mut resp)
         .map_err(|e| format!("read failed: {e}"))?;
+    if resp.len() as u64 > MAX_OIDC_HTTP_RESP_BYTES {
+        return Err("OIDC HTTP response exceeded 256 KiB safety cap".into());
+    }
 
     let sep = resp
         .windows(4)
@@ -1302,7 +1357,7 @@ mod tests {
             .authorize_and_build_identity("sub-1", &ok_claims, Some(&verified_ui))
             .unwrap();
         assert_eq!(id.username, "verified@example.com");
-        assert_eq!(id.role, "frontier-admin");
+        assert_eq!(id.role, "admin");
 
         // Mock curl binary verifying stdin config piping (`--config -`)
         let dir = std::env::temp_dir().join(format!("frontier-oidc-curl-{}", std::process::id()));

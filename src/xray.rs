@@ -89,7 +89,7 @@ struct XRaySlot {
     ja4_len: u8,
     ja4_bytes: [u8; 24],
     strat_len: u8,
-    strat_bytes: [u8; 20],
+    strat_bytes: [u8; 32],
     client_ttl: u8,
     estimated_hops: u8,
     decoy_ttl: u8,
@@ -121,7 +121,7 @@ impl Default for XRaySlot {
             ja4_len: 0,
             ja4_bytes: [0u8; 24],
             strat_len: 0,
-            strat_bytes: [0u8; 20],
+            strat_bytes: [0u8; 32],
             client_ttl: 0,
             estimated_hops: 0,
             decoy_ttl: 0,
@@ -221,8 +221,8 @@ impl PacketXRayRegistry {
         let jl = inp.ja4_tag.len().min(24);
         ja4_bytes[..jl].copy_from_slice(&inp.ja4_tag[..jl]);
 
-        let mut strat_bytes = [0u8; 20];
-        let sl = inp.strategy_name.len().min(20);
+        let mut strat_bytes = [0u8; 32];
+        let sl = inp.strategy_name.len().min(32);
         strat_bytes[..sl].copy_from_slice(&inp.strategy_name[..sl]);
 
         let (has_sni_span, sni_start, sni_end) = match inp.sni_span {
