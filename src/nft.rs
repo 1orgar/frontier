@@ -570,6 +570,7 @@ mod tests {
         );
         std::fs::write(&mock_nft, script).unwrap();
         std::fs::set_permissions(&mock_nft, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(30));
 
         let cfg = AppConfig::default();
         {
@@ -594,6 +595,7 @@ mod tests {
         )
         .unwrap();
         std::fs::set_permissions(&fail_nft, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(30));
         let err = NftTableGuard::apply_with_bin(&cfg, fail_nft.to_str().unwrap())
             .err()
             .expect("must fail on exit 1");

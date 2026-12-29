@@ -319,6 +319,7 @@ fn test_ban_manager_ipv6_persistence_nft_worker_and_cgnat_geo_retro_ban() {
     )
     .unwrap();
     fs::set_permissions(&nft_script, fs::Permissions::from_mode(0o755)).unwrap();
+    thread::sleep(Duration::from_millis(30));
 
     let persist_file = dir.join("bans.json");
     let mut cfg = AppConfig::default();
@@ -521,6 +522,7 @@ fn test_api_server_auth_error_branches_cgnat_hint_and_live_nft_telemetry() {
     let bad_nft = dir.join("bad_nft.sh");
     fs::write(&bad_nft, "#!/bin/sh\nexit 1\n").unwrap();
     fs::set_permissions(&bad_nft, fs::Permissions::from_mode(0o755)).unwrap();
+    thread::sleep(Duration::from_millis(30));
 
     let tel = Arc::new(LiveNftTelemetry::with_bin(
         "frontier_live_cov",

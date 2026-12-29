@@ -70,6 +70,23 @@ impl LiveNftTelemetry {
         }
     }
 
+    fn run_nft_output(&self, args: &[&str]) -> io::Result<std::process::Output> {
+        let mut last = std::process::Command::new(&self.nft_bin)
+            .args(args)
+            .output();
+        for _ in 0..8 {
+            if last.as_ref().is_err_and(|e| e.raw_os_error() == Some(26)) {
+                thread::sleep(Duration::from_millis(15));
+                last = std::process::Command::new(&self.nft_bin)
+                    .args(args)
+                    .output();
+            } else {
+                break;
+            }
+        }
+        last
+    }
+
     fn refresh_or_cached(&self) -> (bool, u64, u64) {
         if !self.expect_table {
             return (true, 0, 0);
@@ -84,36 +101,28 @@ impl LiveNftTelemetry {
             }
         }
 
-        let healthy = std::process::Command::new(&self.nft_bin)
-            .args(["list", "table", "ip", &self.table_name])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map(|s| s.success())
+        let healthy = self
+            .run_nft_output(&["list", "table", "ip", &self.table_name])
+            .map(|o| o.status.success())
             .unwrap_or(false)
-            || std::process::Command::new(&self.nft_bin)
-                .args(["list", "table", "ip6", &self.table_name])
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-                .map(|s| s.success())
+            || self
+                .run_nft_output(&["list", "table", "ip6", &self.table_name])
+                .map(|o| o.status.success())
                 .unwrap_or(false);
 
         let mut syn_drops = 0u64;
         let mut ban_drops = 0u64;
         for fam in ["ip", "ip6"] {
-            if let Ok(out) = std::process::Command::new(&self.nft_bin)
-                .args(["list", "counter", fam, &self.table_name, "syn_drops"])
-                .output()
+            if let Ok(out) =
+                self.run_nft_output(&["list", "counter", fam, &self.table_name, "syn_drops"])
                 && out.status.success()
             {
                 syn_drops = syn_drops.saturating_add(parse_nft_counter_packets(
                     &String::from_utf8_lossy(&out.stdout),
                 ));
             }
-            if let Ok(out) = std::process::Command::new(&self.nft_bin)
-                .args(["list", "counter", fam, &self.table_name, "ban_drops"])
-                .output()
+            if let Ok(out) =
+                self.run_nft_output(&["list", "counter", fam, &self.table_name, "ban_drops"])
                 && out.status.success()
             {
                 ban_drops = ban_drops.saturating_add(parse_nft_counter_packets(

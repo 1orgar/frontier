@@ -1369,6 +1369,7 @@ mod tests {
         )
         .unwrap();
         fs::set_permissions(&ok_script, fs::Permissions::from_mode(0o755)).unwrap();
+        std::thread::sleep(Duration::from_millis(30));
 
         let (code, payload) = https_curl_exchange_with_bin(
             ok_script.to_str().unwrap(),
@@ -1389,6 +1390,7 @@ mod tests {
         )
         .unwrap();
         fs::set_permissions(&err_script, fs::Permissions::from_mode(0o755)).unwrap();
+        std::thread::sleep(Duration::from_millis(30));
         assert!(
             https_curl_exchange_with_bin(
                 err_script.to_str().unwrap(),
