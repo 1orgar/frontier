@@ -1985,3 +1985,119 @@ fn test_rbac_four_roles_matrix_oidc_hardening_413_and_proxy_trust() {
     web_h.join().unwrap();
     fr_h.join().unwrap();
 }
+
+#[test]
+fn test_offline_geoip_iso_catalog_asn_classifier_and_oidc_discovery_guards() {
+    use frontier_web::geoip::{
+        GeoIpResolver, classify_asn_org_hosting_mobile, iso_country_name_en,
+    };
+    use frontier_web::oidc::{OidcClient, OidcConfig, OidcTokenAuthMethod};
+
+    // 1. Offline ISO-3166 country catalog & fallback passthrough
+    let known_codes = [
+        "AE", "AM", "AT", "AU", "AZ", "BE", "BG", "BR", "BY", "CA", "CH", "CN", "CY", "CZ", "DE",
+        "DK", "EE", "ES", "FI", "FR", "GB", "GE", "GR", "HK", "HU", "ID", "IE", "IL", "IN", "IR",
+        "IS", "IT", "JP", "KG", "KR", "KZ", "LT", "LU", "LV", "MD", "NL", "NO", "PL", "PT", "RO",
+        "RS", "RU", "SE", "SG", "SK", "TJ", "TM", "TR", "UA", "US", "UZ", "VN", "ZA",
+    ];
+    for code in known_codes {
+        let full = iso_country_name_en(code);
+        assert!(
+            full.len() > 2 && full != code,
+            "ISO code {code} should map to full country name"
+        );
+    }
+    assert_eq!(iso_country_name_en("ZZ"), "ZZ");
+
+    // 2. Offline ASN organization classifier (empty, hosting, mobile, neutral ISP)
+    assert_eq!(classify_asn_org_hosting_mobile(""), (false, false));
+    assert_eq!(
+        classify_asn_org_hosting_mobile("Hetzner Cloud GmbH"),
+        (true, false)
+    );
+    assert_eq!(
+        classify_asn_org_hosting_mobile("Vodafone LTE Mobile"),
+        (false, true)
+    );
+    assert_eq!(
+        classify_asn_org_hosting_mobile("Example Regional Telecom PJSC"),
+        (false, false)
+    );
+
+    // Invalid / corrupted `.mmdb` file fails open cleanly without panicking
+    let bad_mmdb =
+        std::env::temp_dir().join(format!("frontier-bad-mmdb-{}.mmdb", std::process::id()));
+    std::fs::write(&bad_mmdb, b"not-a-valid-maxmind-db").unwrap();
+    let resolver = GeoIpResolver::with_mmdb(Some(bad_mmdb.clone()), Some(bad_mmdb.clone()));
+    assert!(
+        resolver
+            .resolve_cached_and_enqueue(["1.1.1.1", "", "not-an-ip", "0.0.0.0"])
+            .is_empty()
+    );
+    let _ = std::fs::remove_file(&bad_mmdb);
+
+    // 3. OIDC discovery error branches (HTTP 503, invalid JSON, issuer mismatch)
+    let disc_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let disc_addr = disc_listener.local_addr().unwrap();
+    let mode = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mode_bg = Arc::clone(&mode);
+    let disc_stop = Arc::new(AtomicBool::new(false));
+    let disc_stop_bg = Arc::clone(&disc_stop);
+    disc_listener.set_nonblocking(true).unwrap();
+    let disc_h = thread::spawn(move || {
+        while !disc_stop_bg.load(Ordering::Relaxed) {
+            match disc_listener.accept() {
+                Ok((mut st, _)) => {
+                    let _ = st.set_read_timeout(Some(Duration::from_millis(200)));
+                    let mut buf = [0u8; 1024];
+                    let _ = st.read(&mut buf);
+                    let cur = mode_bg.load(Ordering::Relaxed);
+                    let (code, body) = match cur {
+                        0 => (503u16, "unavailable".to_string()),
+                        1 => (200u16, "{broken-json".to_string()),
+                        _ => (
+                            200u16,
+                            r#"{"issuer":"http://wrong-issuer.example","authorization_endpoint":"http://x/auth","token_endpoint":"http://x/token"}"#
+                                .to_string(),
+                        ),
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {code} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = st.write_all(resp.as_bytes());
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let oidc = OidcClient::new(OidcConfig {
+        issuer_url: format!("http://{disc_addr}"),
+        client_id: "web-client".into(),
+        client_secret: None,
+        redirect_uri: None,
+        post_logout_redirect_uri: None,
+        scopes: "openid profile".into(),
+        provider_name: "OIDC".into(),
+        token_auth_method: OidcTokenAuthMethod::None,
+        allowed_roles: Vec::new(),
+        allowed_users: Vec::new(),
+        insecure_skip_verify: true,
+    })
+    .unwrap();
+    for step in 0..3usize {
+        mode.store(step, Ordering::Relaxed);
+        assert!(
+            oidc.discover(1_700_000_000 + step as u64 * 10_000).is_err(),
+            "discovery step {step} must fail cleanly"
+        );
+    }
+
+    disc_stop.store(true, Ordering::Relaxed);
+    let _ = TcpStream::connect(disc_addr);
+    disc_h.join().unwrap();
+}

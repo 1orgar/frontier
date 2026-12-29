@@ -4283,8 +4283,11 @@ impl HeuristicsEngine {
                         item.active_hybrid = Some(hp.as_str());
                         continue;
                     }
-                    for i in 0..(rule.ensemble_len as usize).min(3) {
-                        let hp = rule.ensemble_profiles[i];
+                    for &hp in rule
+                        .ensemble_profiles
+                        .iter()
+                        .take((rule.ensemble_len as usize).min(3))
+                    {
                         if hp.is_hybrid() {
                             item.active_hybrid = Some(hp.as_str());
                             break;

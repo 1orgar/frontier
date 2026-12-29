@@ -30,8 +30,8 @@ jobs:
         with:
           workspaces: |
             . -> target
-            frontier-web -> frontier-web/target
-            frontier-analytics -> frontier-analytics/target
+            frontier-web -> target
+            frontier-analytics -> target
 
       - name: Check Rust formatting (frontier)
         run: cargo fmt --all -- --check
@@ -80,8 +80,8 @@ jobs:
         with:
           workspaces: |
             . -> target
-            frontier-web -> frontier-web/target
-            frontier-analytics -> frontier-analytics/target
+            frontier-web -> target
+            frontier-analytics -> target
 
       - name: Run release tests & 0-heap-alloc hot-path benchmark (frontier)
         run: cargo test --release

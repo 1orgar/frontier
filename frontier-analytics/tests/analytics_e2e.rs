@@ -1630,3 +1630,185 @@ async fn test_v1_2_viterbi_ensembles_ml_train_push_and_pre_3whs_bot_filter() {
     mock_h.join().unwrap();
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_ch_backend_trait_error_paths_ml_feature_branches_and_upstream_http_errors() {
+    use frontier_analytics::ch_backend::ClickHouseBackend;
+    use frontier_analytics::ml::{
+        QuantizedModelBundle, audit_etc_mimicry, train_quantized_neural_model,
+    };
+    use frontier_analytics::models::{CarrierRegimeReport, ForensicChRow, PlaybookConfig};
+
+    // 1. ClickHouseBackend trait method paths when TCP `:9` refuses connection
+    let ch = ClickHouseBackend::new("127.0.0.1:9", "frontier", "default", "");
+    assert_eq!(ch.backend_kind(), "clickhouse_native_tcp");
+    assert!(ch.query_facets().await.is_err());
+    assert!(
+        ch.execute_query(QueryRequest {
+            from_ms: Some(1_700_000_000_000),
+            to_ms: Some(1_700_000_000_000 + 14 * 86_400_000),
+            exclude_scanners: true,
+            ..Default::default()
+        })
+        .await
+        .is_err()
+    );
+    assert!(
+        ch.execute_query(QueryRequest {
+            subnet_or_ip: Some("198.51.100.1".into()),
+            ..Default::default()
+        })
+        .await
+        .is_err()
+    );
+    assert!(ch.fetch_recent_events(24, 100).await.is_err());
+    assert!(ch.fetch_playbook_inputs(72).await.is_err());
+    assert!(ch.fetch_viterbi_regimes(24).await.is_err());
+    assert!(ch.fetch_viterbi_regimes(240).await.is_err());
+    assert!(
+        ch.compute_playbook(PlaybookConfig::default(), 10)
+            .await
+            .is_err()
+    );
+
+    // 2. ML bundle defaults, empty ETC mimicry, and full feature-extraction branches (`syn_ttl` 0/64/128/240, flags, regimes 0..5)
+    let def_bundle = QuantizedModelBundle::default();
+    assert_eq!(def_bundle.etc_mimicry_score_pct, 92);
+    let min_json = format!(
+        r#"{{"version":2,"generated_unix_ms":1,"trained_samples":1,"w_lin":{:?},"w_hid":{:?},"b_hid":{:?},"w_out":{:?},"b_out":{:?}}}"#,
+        def_bundle.w_lin, def_bundle.w_hid, def_bundle.b_hid, def_bundle.w_out, def_bundle.b_out
+    );
+    let parsed_min: QuantizedModelBundle = serde_json::from_str(&min_json).unwrap();
+    assert_eq!(parsed_min.etc_mimicry_score_pct, 92);
+    assert_eq!(parsed_min.temperature_q6, 24);
+    assert_eq!(parsed_min.source, "physics_prior");
+
+    let (empty_etc, empty_hhi, _, _) = audit_etc_mimicry(&[]);
+    assert_eq!(empty_etc, 92);
+    assert_eq!(empty_hhi, 0);
+
+    let now = now_unix_ms();
+    let mut ml_events = Vec::new();
+    let regimes: Vec<CarrierRegimeReport> = [
+        (64510u32, "transparent"),
+        (64511, "stateless_sni"),
+        (64512, "stateful_reassembly"),
+        (64513, "byte_budget_freeze"),
+        (64514, "split_tcp_pep"),
+        (64515, "active_injector"),
+    ]
+    .into_iter()
+    .map(|(asn, reg)| CarrierRegimeReport {
+        asn,
+        as_org: format!("Carrier {asn}"),
+        country: "DE".into(),
+        carrier_key: format!("AS{asn}"),
+        current_regime: reg.into(),
+        confidence_pct: 90,
+        last_change_point_ms: 0,
+        transitions_count: 0,
+        sample_count: 10,
+        recommended_ensemble: Vec::new(),
+    })
+    .collect();
+
+    for idx in 0..24usize {
+        let asn = 64510 + (idx % 6) as u32;
+        let ttl = match idx % 4 {
+            0 => 0u8,
+            1 => 58,
+            2 => 118,
+            _ => 244,
+        };
+        let os = match idx % 4 {
+            0 => "macOS",
+            1 => "Windows",
+            2 => "Android",
+            _ => "FreeBSD",
+        };
+        let flags = if idx % 3 == 0 {
+            vec![
+                "no_tsopt".into(),
+                "no_sack".into(),
+                "h1".into(),
+                "pep".into(),
+                "boost128k".into(),
+                "no_decoy".into(),
+                "ech".into(),
+            ]
+        } else if idx % 3 == 1 {
+            Vec::new()
+        } else {
+            vec!["tsopt".into(), "sack".into(), "h2".into()]
+        };
+        ml_events.push(ForensicChRow {
+            ts_ms: now - (idx as u64) * 1000,
+            id: idx as u64 + 1,
+            kind: if idx % 5 == 0 {
+                "post_ch_blackhole".into()
+            } else {
+                "handshake_ok".into()
+            },
+            client_ip: "198.51.100.10".into(),
+            subnet: "198.51.100.0/24".into(),
+            asn,
+            os: os.into(),
+            strategy: frontier_analytics::models::ALL_PROFILES[idx % 18].into(),
+            syn_ttl: ttl,
+            syn_rtt_ms: 25,
+            retransmits: (idx % 3) as u8,
+            shaped_bytes: 40_000,
+            flags,
+            ..Default::default()
+        });
+    }
+    let (trained, rep) = train_quantized_neural_model(&ml_events, &regimes, 9, now);
+    assert!(trained.version >= 10 && trained.trained_samples >= 16 && rep.model_version >= 10);
+
+    // 3. Upstream HTTP rejection (HTTP 500) on Playbook & NeuralModel push in `AnalyticsEngine`
+    let reject_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let reject_addr = reject_listener.local_addr().unwrap();
+    reject_listener.set_nonblocking(true).unwrap();
+    let rej_stop = Arc::new(AtomicBool::new(false));
+    let rej_stop_bg = Arc::clone(&rej_stop);
+    let rej_h = std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        while !rej_stop_bg.load(Ordering::Relaxed) {
+            match reject_listener.accept() {
+                Ok((mut st, _)) => {
+                    let _ = st.set_read_timeout(Some(Duration::from_millis(200)));
+                    let mut b = [0u8; 4096];
+                    let _ = st.read(&mut b);
+                    let resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nboom";
+                    let _ = st.write_all(resp.as_bytes());
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let tmp_dir =
+        std::env::temp_dir().join(format!("frontier-an-rej-{}-{}", std::process::id(), now));
+    fs::create_dir_all(&tmp_dir).unwrap();
+    let mem = Arc::new(MemoryBackend::default());
+    mem.insert_forensics(ml_events).await.unwrap();
+    let eng = AnalyticsEngine::new(
+        mem,
+        Arc::new(MmdbEnricher::new(None, None)),
+        tmp_dir.clone(),
+        24,
+        72,
+        Some(format!("http://{reject_addr}")),
+        Some("tok".into()),
+    );
+    assert!(eng.push_playbook_to_frontier(None, true).await.is_err());
+    assert!(eng.train_and_push_neural_model().await.is_err());
+
+    rej_stop.store(true, Ordering::Relaxed);
+    let _ = std::net::TcpStream::connect(reject_addr);
+    rej_h.join().unwrap();
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
