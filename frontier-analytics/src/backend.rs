@@ -4,7 +4,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use crate::correlation::detect_cross_asn_correlations;
+use crate::correlation::{detect_cross_asn_correlations, resolve_live_wave_profile};
 use crate::mmdb::MmdbEnricher;
 use crate::models::{
     ALL_PROFILES, ALL_STRATEGIES, ALL_STRATEGIES_MASK, ANTI_FREEZE_MASK, AsnFacet,
@@ -14,7 +14,8 @@ use crate::models::{
     QueryRequest, QueryResponse, QuerySummary, StrategyPerfRow, StrategyPlaybook, TimelineBucket,
     TtlClusterRow, choose_timeline_step_ms, classify_ttl_delta, freeze_bucket_index,
     is_effective_failure_event, is_hybrid_profile_name, is_ok_kind, is_pre_3whs_scanner_probe,
-    is_pre_sni_failure_event, is_scanner_kind, now_unix_ms, profile_index_from_name,
+    is_pre_sni_failure_event, is_scanner_kind, now_unix_ms, parse_hybrid_4phase,
+    profile_index_from_name,
 };
 
 const PLAYBOOK_RULE_TTL_MS: u64 = 48 * 3_600_000;
@@ -80,6 +81,8 @@ struct ScopeAcc {
     w_ok: [f64; NUM_PROFILES],
     w_fail: [f64; NUM_PROFILES],
     raw_tries: [u64; NUM_PROFILES],
+    /// Exact stats for dynamically evolved `gen_<p1>_<p2>_<d>_<p4>` formulas outside the 4 seed `ALL_PROFILES[14..18]` slots.
+    custom_gen: HashMap<String, (f64, f64, u64)>,
 }
 
 impl Default for ScopeAcc {
@@ -96,6 +99,7 @@ impl Default for ScopeAcc {
             w_ok: [0.0; NUM_PROFILES],
             w_fail: [0.0; NUM_PROFILES],
             raw_tries: [0; NUM_PROFILES],
+            custom_gen: HashMap::new(),
         }
     }
 }
@@ -161,9 +165,9 @@ impl ScopeAcc {
 
         // Disable base arms with >= 3 tries and > 40% weighted failure rate; keep untried/healthy arms open
         let mut allowed_mask = ALL_STRATEGIES_MASK;
-        let mut best_idx: Option<usize> = None;
+        let mut best_name_and_base: Option<(String, usize)> = None;
         let mut best_score = -1.0f64;
-        let mut ranked_candidates: Vec<(usize, f64)> = Vec::new();
+        let mut ranked_candidates: Vec<(String, usize, f64)> = Vec::new();
 
         #[allow(clippy::needless_range_loop)]
         for idx in 0..NUM_PROFILES {
@@ -176,13 +180,35 @@ impl ScopeAcc {
             }
             if tries > 0 {
                 let score = (wok + 0.75) / (wok + wfail * 2.0 + 1.25);
+                let base = map_hybrid_to_base_strategy_idx(idx);
+                let prof_name = ALL_PROFILES[idx].to_string();
                 if score > best_score {
                     best_score = score;
-                    best_idx = Some(idx);
+                    best_name_and_base = Some((prof_name.clone(), base));
                 }
                 if score >= 0.45 {
-                    ranked_candidates.push((idx, score));
+                    ranked_candidates.push((prof_name, base, score));
                 }
+            }
+        }
+
+        let mut custom_keys: Vec<&String> = self.custom_gen.keys().collect();
+        custom_keys.sort();
+        for slug in custom_keys {
+            let &(wok, wfail, tries) = &self.custom_gen[slug];
+            if tries == 0 {
+                continue;
+            }
+            let base = parse_hybrid_4phase(slug)
+                .map(|p| p.server_hello.min(NUM_STRATEGIES - 1))
+                .unwrap_or(4);
+            let score = (wok + 0.75) / (wok + wfail * 2.0 + 1.25);
+            if score > best_score {
+                best_score = score;
+                best_name_and_base = Some((slug.clone(), base));
+            }
+            if score >= 0.45 {
+                ranked_candidates.push((slug.clone(), base, score));
             }
         }
 
@@ -194,29 +220,19 @@ impl ScopeAcc {
         }
 
         // Filter candidates through allowed_mask and synthesize a weighted Top-3 ensemble
-        ranked_candidates.retain(|&(p_idx, _)| {
-            let base = map_hybrid_to_base_strategy_idx(p_idx);
-            (allowed_mask & (1u16 << base)) != 0
-        });
-        ranked_candidates.sort_by(|a, b| b.1.total_cmp(&a.1));
+        ranked_candidates.retain(|&(_, base, _)| (allowed_mask & (1u16 << base)) != 0);
+        ranked_candidates.sort_by(|a, b| b.2.total_cmp(&a.2));
 
-        let preferred_strategy = best_idx
-            .filter(|&p_idx| {
-                let base = map_hybrid_to_base_strategy_idx(p_idx);
-                (allowed_mask & (1u16 << base)) != 0
-            })
-            .map(|p_idx| ALL_PROFILES[p_idx].to_string())
-            .or_else(|| {
-                ranked_candidates
-                    .first()
-                    .map(|&(p_idx, _)| ALL_PROFILES[p_idx].to_string())
-            });
+        let preferred_strategy = best_name_and_base
+            .filter(|&(_, base)| (allowed_mask & (1u16 << base)) != 0)
+            .map(|(name, _)| name)
+            .or_else(|| ranked_candidates.first().map(|(name, _, _)| name.clone()));
 
         // Build diverse Top-3 Ensemble (injecting complementary 4-phase hybrid counterpart when monoculture detected)
         let mut ensemble_raw: Vec<(String, f64)> = ranked_candidates
             .iter()
             .take(3)
-            .map(|&(p_idx, sc)| (ALL_PROFILES[p_idx].to_string(), sc * sc))
+            .map(|(name, _, sc)| (name.clone(), sc * sc))
             .collect();
 
         let inferred_regime = if self.freezes > 0 {
@@ -343,6 +359,19 @@ pub fn enrich_playbook_with_viterbi_regimes(
     pb: &mut StrategyPlaybook,
     regimes: &[CarrierRegimeReport],
 ) {
+    enrich_playbook_with_viterbi_regimes_and_slots(pb, regimes, &[]);
+}
+
+/// Same as [`enrich_playbook_with_viterbi_regimes`], additionally resolving static seed `gen_*` profiles
+/// onto the active live `NeuralEngine` `generative_hybrids` slots and enforcing a balanced `76% / 24%` split.
+pub fn enrich_playbook_with_viterbi_regimes_and_slots(
+    pb: &mut StrategyPlaybook,
+    regimes: &[CarrierRegimeReport],
+    active_gen_hybrids: &[String],
+) {
+    const VITERBI_WEIGHT_PCT: u8 = 24;
+    const KEEP_BUDGET_PCT: u16 = 76;
+
     let mut by_asn: HashMap<u32, &CarrierRegimeReport> = HashMap::new();
     let mut by_key: HashMap<&str, &CarrierRegimeReport> = HashMap::new();
     for r in regimes {
@@ -408,31 +437,46 @@ pub fn enrich_playbook_with_viterbi_regimes(
                     .to_string(),
                 );
                 if rule.ensemble.is_empty() {
-                    rule.ensemble = reg.recommended_ensemble.clone();
-                } else if let Some(top_rec) = reg.recommended_ensemble.first()
-                    && !rule.ensemble.iter().any(|e| e.profile == top_rec.profile)
-                {
-                    // Always inject the decoded Viterbi regime's specialist 4-phase hybrid
-                    // (even if a different generic hybrid entered via Canary exploration!)
-                    if let Some(pos) = rule
-                        .ensemble
+                    rule.ensemble = reg
+                        .recommended_ensemble
                         .iter()
-                        .rposition(|e| is_hybrid_profile_name(&e.profile))
-                        && rule.ensemble.len() >= 3
-                        && pos > 0
-                    {
-                        rule.ensemble.remove(pos);
-                    } else if rule.ensemble.len() >= 3 {
-                        rule.ensemble.pop();
+                        .map(|s| EnsembleSlot {
+                            profile: resolve_live_wave_profile(&s.profile, active_gen_hybrids),
+                            weight_pct: s.weight_pct,
+                        })
+                        .collect();
+                } else if let Some(top_rec) = reg.recommended_ensemble.first() {
+                    let rec_profile =
+                        resolve_live_wave_profile(&top_rec.profile, active_gen_hybrids);
+                    if !rule.ensemble.iter().any(|e| e.profile == rec_profile) {
+                        // Inject the decoded Viterbi regime's specialist 4-phase hybrid at a balanced 24% share
+                        if let Some(pos) = rule
+                            .ensemble
+                            .iter()
+                            .rposition(|e| is_hybrid_profile_name(&e.profile))
+                            && rule.ensemble.len() >= 3
+                            && pos > 0
+                        {
+                            rule.ensemble.remove(pos);
+                        } else if rule.ensemble.len() >= 3 {
+                            rule.ensemble.pop();
+                        }
+                        if rule.ensemble.len() == 1 {
+                            rule.ensemble[0].weight_pct = KEEP_BUDGET_PCT as u8;
+                        } else if rule.ensemble.len() == 2 {
+                            let raw0 = rule.ensemble[0].weight_pct.max(1) as u16;
+                            let raw1 = rule.ensemble[1].weight_pct.max(1) as u16;
+                            let raw_sum = raw0 + raw1;
+                            let w0 = ((raw0 * KEEP_BUDGET_PCT + (raw_sum / 2)) / raw_sum)
+                                .clamp(15, 61) as u8;
+                            rule.ensemble[0].weight_pct = w0;
+                            rule.ensemble[1].weight_pct = (KEEP_BUDGET_PCT as u8) - w0;
+                        }
+                        rule.ensemble.push(EnsembleSlot {
+                            profile: rec_profile,
+                            weight_pct: VITERBI_WEIGHT_PCT,
+                        });
                     }
-                    for slot in &mut rule.ensemble {
-                        slot.weight_pct = ((slot.weight_pct as u16 * 75) / 100).max(5) as u8;
-                    }
-                    let used: u8 = rule.ensemble.iter().map(|s| s.weight_pct).sum();
-                    rule.ensemble.push(EnsembleSlot {
-                        profile: top_rec.profile.clone(),
-                        weight_pct: 100u8.saturating_sub(used).max(15),
-                    });
                 }
                 if reg.current_regime == "post_hs_etc_shaper" {
                     rule.force_128k_boost = true;
@@ -472,7 +516,18 @@ pub fn build_playbook_from_stats(
         }
         let age_hours = (now_ms.saturating_sub(item.hour_ms) as f64) / 3_600_000.0;
         let weight = (-age_hours / 6.0).exp().clamp(0.02, 1.0);
-        let s_idx = profile_index_from_name(&item.strategy);
+        let strat_trimmed = item.strategy.trim();
+        let exact_fixed_idx = ALL_PROFILES
+            .iter()
+            .position(|&p| p.eq_ignore_ascii_case(strat_trimmed));
+        let is_custom_gen = exact_fixed_idx.is_none()
+            && strat_trimmed.starts_with("gen_")
+            && parse_hybrid_4phase(strat_trimmed).is_some();
+        let s_idx = if is_custom_gen {
+            None
+        } else {
+            exact_fixed_idx.or_else(|| profile_index_from_name(strat_trimmed))
+        };
 
         let accumulate = |acc: &mut ScopeAcc| {
             if acc.asn == 0 && item.asn > 0 {
@@ -493,7 +548,15 @@ pub fn build_playbook_from_stats(
             if item.ok.saturating_add(item.fail) > 0 {
                 acc.last_active_ms = acc.last_active_ms.max(item.hour_ms);
             }
-            if let Some(si) = s_idx {
+            if is_custom_gen {
+                let entry = acc
+                    .custom_gen
+                    .entry(strat_trimmed.to_string())
+                    .or_insert((0.0, 0.0, 0));
+                entry.0 += (item.ok as f64) * weight;
+                entry.1 += (item.fail as f64) * weight;
+                entry.2 = entry.2.saturating_add(item.ok + item.fail);
+            } else if let Some(si) = s_idx {
                 acc.w_ok[si] += (item.ok as f64) * weight;
                 acc.w_fail[si] += (item.fail as f64) * weight;
                 acc.raw_tries[si] = acc.raw_tries[si].saturating_add(item.ok + item.fail);
@@ -1043,6 +1106,7 @@ pub fn evaluate_query_on_slice(
         rtt_cnt: u64,
         retrans_sum: u64,
         strat_ok: [u64; NUM_PROFILES],
+        custom_gen_ok: HashMap<String, u64>,
         subnets_set: HashSet<String>,
     }
     let mut grp_map: HashMap<String, GrpAcc> = HashMap::new();
@@ -1200,7 +1264,15 @@ pub fn evaluate_query_on_slice(
         g.total += 1;
         if is_ok {
             g.ok += 1;
-            if let Some(si) = strat_idx {
+            let trimmed = ev.strategy.trim();
+            if trimmed.starts_with("gen_")
+                && !ALL_PROFILES
+                    .iter()
+                    .any(|&p| p.eq_ignore_ascii_case(trimmed))
+                && parse_hybrid_4phase(trimmed).is_some()
+            {
+                *g.custom_gen_ok.entry(trimmed.to_string()).or_insert(0) += 1;
+            } else if let Some(si) = strat_idx {
                 g.strat_ok[si] += 1;
             }
         }
@@ -1365,12 +1437,22 @@ pub fn evaluate_query_on_slice(
                 100.0
             };
             let best_strategy = if g.ok > 0 {
-                g.strat_ok
+                let best_fixed = g
+                    .strat_ok
                     .iter()
                     .enumerate()
                     .filter(|&(_, &v)| v > 0)
-                    .max_by_key(|&(i, &v)| (v, std::cmp::Reverse(i)))
-                    .map_or_else(|| "—".to_string(), |(i, _)| ALL_PROFILES[i].to_string())
+                    .max_by_key(|&(i, &v)| (v, std::cmp::Reverse(i)));
+                let best_custom = g
+                    .custom_gen_ok
+                    .iter()
+                    .max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0)));
+                match (best_fixed, best_custom) {
+                    (Some((_, &fv)), Some((ck, &cv))) if cv > fv => ck.clone(),
+                    (None, Some((ck, &cv))) if cv > 0 => ck.clone(),
+                    (Some((i, _)), _) => ALL_PROFILES[i].to_string(),
+                    _ => "—".to_string(),
+                }
             } else {
                 "—".to_string()
             };

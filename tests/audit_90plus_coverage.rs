@@ -5612,4 +5612,111 @@ fn test_v1_3_1_synack_retransmit_idempotency_pq_ch_drip_guard_and_cooldown() {
             "180s Failed-Phase Cooldown must suppress recently failed `record_guillotine` slot in Playbook ensemble"
         );
     }
+
+    // 4. Karn's Algorithm on unacknowledged SYN+ACK retransmit + generative slot counter reset on formula mutation
+    let mut syn2 = craft_ipv4_tcp_packet(
+        client,
+        54102,
+        server,
+        443,
+        3_000,
+        0,
+        TCP_SYN,
+        65535,
+        51,
+        &ts_opts,
+        &[],
+    );
+    let _ = engine.process_packet(&mut syn2, &mut scratch, 300_000, |_, _| true);
+    let mut sa2 = craft_ipv4_tcp_packet(
+        server,
+        443,
+        client,
+        54102,
+        7_000,
+        3_001,
+        TCP_SYN | TCP_ACK,
+        65535,
+        64,
+        &ts_opts,
+        &[],
+    );
+    // Initial SYN+ACK sent at t=300_000ms (dropped in transit), retransmitted at t=301_000ms, ACK arrives at t=301_025ms
+    let _ = engine.process_packet(&mut sa2, &mut scratch, 300_000, |_, _| true);
+    let mut sa2_retx = craft_ipv4_tcp_packet(
+        server,
+        443,
+        client,
+        54102,
+        7_000,
+        3_001,
+        TCP_SYN | TCP_ACK,
+        65535,
+        64,
+        &ts_opts,
+        &[],
+    );
+    let _ = engine.process_packet(&mut sa2_retx, &mut scratch, 301_000, |_, _| true);
+    let mut ack2 = craft_ipv4_tcp_packet(
+        client,
+        54102,
+        server,
+        443,
+        3_001,
+        7_001,
+        TCP_ACK,
+        65535,
+        51,
+        &ts_opts,
+        &[],
+    );
+    let _ = engine.process_packet(&mut ack2, &mut scratch, 301_025, |_, _| true);
+    let mut pq_s1_2 = [0u8; 20];
+    pq_s1_2[..11].copy_from_slice(&[
+        0x16, 0x03, 0x01, 0x06, 0xfa, 0x01, 0x00, 0x06, 0xf6, 0x03, 0x03,
+    ]);
+    let mut ch2 = craft_ipv4_tcp_packet(
+        client,
+        54102,
+        server,
+        443,
+        3_001,
+        7_001,
+        TCP_ACK | TCP_PSH,
+        65535,
+        51,
+        &ts_opts,
+        &pq_s1_2,
+    );
+    let _ = engine.process_packet(&mut ch2, &mut scratch, 301_030, |_, _| true);
+    let _ = engine.sweep_expired_flows(500_000);
+    let _ = engine.forensics.flush_pending(&cfg.forensics);
+    let jsonl2 =
+        String::from_utf8(engine.forensics.export_jsonl(&cfg.forensics, 50, false)).unwrap();
+    assert!(
+        jsonl2.contains("\"syn_rtt_ms\":25"),
+        "Karn's Algorithm on unacked SYN+ACK retransmit must record 25ms RTT instead of 1025ms RTO: {jsonl2}"
+    );
+
+    let g_a = frontier::polymorph::HybridProfile::from_name("gen_rg_pc_fp_psd").unwrap();
+    let g_b = frontier::polymorph::HybridProfile::from_name("gen_rg_rg_fp_psd").unwrap();
+    engine.metrics.sync_generative_slots(&[g_a.0, 0, 0, 0]);
+    engine.metrics.inc_profile_selected(g_a);
+    engine.metrics.inc_profile_completed(g_a);
+    assert_eq!(
+        engine.metrics.strategy_completed[14].load(Ordering::Relaxed),
+        1
+    );
+    // Same formula -> counter preserved
+    engine.metrics.sync_generative_slots(&[g_a.0, 0, 0, 0]);
+    assert_eq!(
+        engine.metrics.strategy_completed[14].load(Ordering::Relaxed),
+        1
+    );
+    // Formula mutates -> counter resets cleanly to 0 for the new formula
+    engine.metrics.sync_generative_slots(&[g_b.0, 0, 0, 0]);
+    assert_eq!(
+        engine.metrics.strategy_completed[14].load(Ordering::Relaxed),
+        0
+    );
 }

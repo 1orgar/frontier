@@ -1988,5 +1988,91 @@ async fn test_ch_backend_trait_error_paths_ml_feature_branches_and_upstream_http
             reg_model.b_out[14],
             reg_model.b_out[16]
         );
+
+        // Evolved custom `gen_rg_rg_fp_psd` (outside the 4 static seed names) must be preserved verbatim
+        // in both `build_playbook_from_stats` (`PlaybookRule.preferred_strategy`) and `GroupedRow.best_strategy`,
+        // and `enrich_playbook_with_viterbi_regimes_and_slots` must enforce an exact `76% / 24%` (`sum = 100%`) split!
+        let custom_pb = frontier_analytics::backend::build_playbook_from_stats(
+            &[
+                frontier_analytics::backend::PlaybookStatInput {
+                    hour_ms: now,
+                    subnet: "198.51.199.0/24".into(),
+                    asn: 12389,
+                    as_org: "Rostelecom".into(),
+                    country: "RU".into(),
+                    bgp_prefix: "198.51.128.0/17".into(),
+                    strategy: "gen_rg_rg_fp_psd".into(),
+                    ok: 45,
+                    fail: 0,
+                    freezes: 0,
+                },
+                frontier_analytics::backend::PlaybookStatInput {
+                    hour_ms: now,
+                    subnet: "198.51.199.0/24".into(),
+                    asn: 12389,
+                    as_org: "Rostelecom".into(),
+                    country: "RU".into(),
+                    bgp_prefix: "198.51.128.0/17".into(),
+                    strategy: "multi_slice".into(),
+                    ok: 12,
+                    fail: 0,
+                    freezes: 0,
+                },
+            ],
+            10,
+            1,
+            now,
+        );
+        let c_rule = custom_pb
+            .rules
+            .iter()
+            .find(|r| r.cidr == "198.51.199.0/24")
+            .unwrap();
+        assert_eq!(
+            c_rule.preferred_strategy.as_deref(),
+            Some("gen_rg_rg_fp_psd"),
+            "Custom evolved `gen_rg_rg_fp_psd` must be preserved verbatim in PlaybookRule"
+        );
+        let mut vit_pb = custom_pb.clone();
+        frontier_analytics::backend::enrich_playbook_with_viterbi_regimes_and_slots(
+            &mut vit_pb,
+            &[frontier_analytics::models::CarrierRegimeReport {
+                asn: 12389,
+                as_org: "Rostelecom".into(),
+                country: "RU".into(),
+                bgp_prefix: "198.51.128.0/17".into(),
+                carrier_key: "AS12389:198.51.128.0/17".into(),
+                current_regime: "active_injector".into(),
+                confidence_pct: 95,
+                last_change_point_ms: 0,
+                transitions_count: 1,
+                sample_count: 60,
+                recommended_ensemble: vec![frontier_analytics::models::EnsembleSlot {
+                    profile: "gen_wc_cg_fp_jm".into(),
+                    weight_pct: 45,
+                }],
+            }],
+            &[
+                "gen_rg_rg_fp_psd".to_string(),
+                "gen_cg_ms_bt_psd".to_string(),
+                "gen_ms_pc_fp_jm".to_string(),
+                "gen_wc_ir_fp_ijm".to_string(),
+            ],
+        );
+        let v_rule = vit_pb
+            .rules
+            .iter()
+            .find(|r| r.cidr == "198.51.199.0/24")
+            .unwrap();
+        let v_sum: u16 = v_rule.ensemble.iter().map(|s| s.weight_pct as u16).sum();
+        assert_eq!(v_sum, 100);
+        assert!(
+            v_rule
+                .ensemble
+                .iter()
+                .any(|s| s.profile == "gen_ms_pc_fp_jm" && s.weight_pct == 24),
+            "Viterbi enrichment must map seed onto live slot `gen_ms_pc_fp_jm` at 24%, got {:?}",
+            v_rule.ensemble
+        );
     }
 }

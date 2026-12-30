@@ -322,7 +322,7 @@ pub fn detect_cross_asn_correlations(
     }
 }
 
-fn resolve_live_wave_profile(seed_profile: &str, active_gen_hybrids: &[String]) -> String {
+pub fn resolve_live_wave_profile(seed_profile: &str, active_gen_hybrids: &[String]) -> String {
     let valid_gen: Vec<&str> = active_gen_hybrids
         .iter()
         .map(String::as_str)
@@ -333,12 +333,27 @@ fn resolve_live_wave_profile(seed_profile: &str, active_gen_hybrids: &[String]) 
     }
     match seed_profile {
         "gen_cg_rg_fp_psd" => valid_gen[0].to_string(),
+        "gen_ms_rg_bt_psd" => valid_gen
+            .iter()
+            .copied()
+            .find(|s| s.contains("_bt_"))
+            .or_else(|| valid_gen.get(1).copied())
+            .unwrap_or(valid_gen[0])
+            .to_string(),
         "gen_wc_cg_fp_jm" => valid_gen
             .iter()
             .copied()
-            .find(|s| s.contains("_jm") || s.contains("_ijm"))
+            .find(|s| s.contains("_jm") && !s.contains("_ijm"))
+            .or_else(|| valid_gen.get(2).copied())
             .or_else(|| valid_gen.get(1).copied())
             .unwrap_or(valid_gen[0])
+            .to_string(),
+        "gen_wc_ir_fp_ijm" => valid_gen
+            .iter()
+            .copied()
+            .find(|s| s.contains("_ijm"))
+            .or_else(|| valid_gen.get(3).copied())
+            .unwrap_or("gen_wc_ir_fp_ijm")
             .to_string(),
         other => other.to_string(),
     }

@@ -447,15 +447,19 @@ impl AnalyticsEngine {
             now_unix_ms(),
         );
         self.mmdb.enrich_playbook(&mut pb);
+        let active_gen = self.ml_status.lock().unwrap().generative_hybrids.clone();
         if let Ok(regimes) = self.backend.fetch_viterbi_regimes(cfg.lookback_hours).await
             && !regimes.is_empty()
         {
-            crate::backend::enrich_playbook_with_viterbi_regimes(&mut pb, &regimes);
+            crate::backend::enrich_playbook_with_viterbi_regimes_and_slots(
+                &mut pb,
+                &regimes,
+                &active_gen,
+            );
         }
         if let Ok(corr_rep) = self.cross_asn_correlations(Some(cfg.lookback_hours)).await
             && !corr_rep.waves.is_empty()
         {
-            let active_gen = self.ml_status.lock().unwrap().generative_hybrids.clone();
             immunize_playbook_with_correlations_and_slots(&mut pb, &corr_rep, &active_gen);
         }
         Ok(pb)

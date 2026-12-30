@@ -299,7 +299,12 @@ impl MetricsRegistry {
     #[inline]
     pub fn sync_generative_slots(&self, slots: &[u32; 4]) {
         for (k, &raw) in slots.iter().enumerate() {
-            self.generative_slots[k].store(raw, Ordering::Relaxed);
+            let prev = self.generative_slots[k].swap(raw, Ordering::Relaxed);
+            if prev != 0 && raw != 0 && prev != raw {
+                let idx = 14 + k;
+                self.strategy_selected[idx].store(0, Ordering::Relaxed);
+                self.strategy_completed[idx].store(0, Ordering::Relaxed);
+            }
         }
     }
 

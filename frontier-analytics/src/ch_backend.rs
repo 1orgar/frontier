@@ -521,6 +521,8 @@ struct GroupedAggChRow {
     s15: u64,
     s16: u64,
     s17: u64,
+    s_custom_gen: u64,
+    sample_custom_gen: String,
     subnets_cnt: u64,
     top_subnets: Vec<String>,
 }
@@ -654,6 +656,8 @@ pub fn build_grouped_sql(where_ev: &str, group_by: GroupByDim) -> String {
          countIf({SQL_IS_OK} AND strategy IN ('gen_ms_rg_bt_psd', 'hybrid_stealth_h2')) AS s15, \
          countIf({SQL_IS_OK} AND strategy IN ('gen_wc_cg_fp_jm', 'hybrid_cascade_paws')) AS s16, \
          countIf({SQL_IS_OK} AND strategy IN ('gen_wc_ir_fp_ijm', 'hybrid_inorder_gate')) AS s17, \
+         countIf({SQL_IS_OK} AND startsWith(toString(strategy), 'gen_') AND NOT (strategy IN ('gen_cg_rg_fp_psd', 'gen_ms_rg_bt_psd', 'gen_wc_cg_fp_jm', 'gen_wc_ir_fp_ijm'))) AS s_custom_gen, \
+         maxIf(toString(strategy), {SQL_IS_OK} AND startsWith(toString(strategy), 'gen_') AND NOT (strategy IN ('gen_cg_rg_fp_psd', 'gen_ms_rg_bt_psd', 'gen_wc_cg_fp_jm', 'gen_wc_ir_fp_ijm'))) AS sample_custom_gen, \
          uniqExactIf(subnet, subnet != '') AS subnets_cnt, \
          arraySlice(groupUniqArray(subnet), 1, 16) AS top_subnets \
          FROM forensic_events \
@@ -711,6 +715,8 @@ pub fn build_rollup_grouped_sql(where_ru: &str, group_by: GroupByDim) -> Option<
          sumIf(events, {SQL_IS_OK} AND strategy IN ('gen_ms_rg_bt_psd', 'hybrid_stealth_h2')) AS s15, \
          sumIf(events, {SQL_IS_OK} AND strategy IN ('gen_wc_cg_fp_jm', 'hybrid_cascade_paws')) AS s16, \
          sumIf(events, {SQL_IS_OK} AND strategy IN ('gen_wc_ir_fp_ijm', 'hybrid_inorder_gate')) AS s17, \
+         sumIf(events, {SQL_IS_OK} AND startsWith(toString(strategy), 'gen_') AND NOT (strategy IN ('gen_cg_rg_fp_psd', 'gen_ms_rg_bt_psd', 'gen_wc_cg_fp_jm', 'gen_wc_ir_fp_ijm'))) AS s_custom_gen, \
+         maxIf(toString(strategy), {SQL_IS_OK} AND startsWith(toString(strategy), 'gen_') AND NOT (strategy IN ('gen_cg_rg_fp_psd', 'gen_ms_rg_bt_psd', 'gen_wc_cg_fp_jm', 'gen_wc_ir_fp_ijm'))) AS sample_custom_gen, \
          uniqExactIf(subnet, subnet != '') AS subnets_cnt, \
          arraySlice(groupUniqArray(subnet), 1, 16) AS top_subnets \
          FROM hourly_strategy_rollup \
@@ -1354,12 +1360,19 @@ fn map_grouped_rows(rows: Vec<GroupedAggChRow>, group_by: GroupByDim) -> Vec<Gro
                 r.s13, r.s14, r.s15, r.s16, r.s17,
             ];
             let best_strategy = if r.ok > 0 {
-                strat_counts
+                let best_fixed = strat_counts
                     .iter()
                     .enumerate()
                     .filter(|&(_, &v)| v > 0)
-                    .max_by_key(|&(i, &v)| (v, std::cmp::Reverse(i)))
-                    .map_or_else(|| "—".into(), |(i, _)| ALL_PROFILES[i].to_string())
+                    .max_by_key(|&(i, &v)| (v, std::cmp::Reverse(i)));
+                if r.s_custom_gen > 0
+                    && !r.sample_custom_gen.is_empty()
+                    && best_fixed.is_none_or(|(_, &v)| r.s_custom_gen > v)
+                {
+                    r.sample_custom_gen.clone()
+                } else {
+                    best_fixed.map_or_else(|| "—".into(), |(i, _)| ALL_PROFILES[i].to_string())
+                }
             } else {
                 "—".into()
             };
@@ -2092,6 +2105,8 @@ mod tests {
                 s15: 0,
                 s16: 0,
                 s17: 0,
+                s_custom_gen: 0,
+                sample_custom_gen: String::new(),
                 subnets_cnt: 2,
                 top_subnets: vec!["198.51.100.0/24".into(), "198.51.101.0/24".into()],
             },
@@ -2127,6 +2142,8 @@ mod tests {
                 ("s15", Type::UInt64),
                 ("s16", Type::UInt64),
                 ("s17", Type::UInt64),
+                ("s_custom_gen", Type::UInt64),
+                ("sample_custom_gen", Type::String),
                 ("subnets_cnt", Type::UInt64),
                 ("top_subnets", Type::Array(Box::new(Type::String))),
             ],
@@ -2138,11 +2155,21 @@ mod tests {
                     raw_key: "0".into(),
                     ..Default::default()
                 },
+                GroupedAggChRow {
+                    raw_key: "12389".into(),
+                    sample_asn: 12389,
+                    ok: 30,
+                    s4: 5,
+                    s_custom_gen: 25,
+                    sample_custom_gen: "gen_rg_rg_fp_psd".into(),
+                    ..Default::default()
+                },
             ],
             GroupByDim::Asn,
         );
         assert_eq!(mapped_asn[0].key, "AS64512");
         assert_eq!(mapped_asn[0].best_strategy, "record_guillotine");
+        assert_eq!(mapped_asn[2].best_strategy, "gen_rg_rg_fp_psd");
         assert_eq!(mapped_asn[0].subnets_count, 2);
         assert_eq!(mapped_asn[0].subnets.len(), 2);
         assert_eq!(mapped_asn[1].key, "AS0");

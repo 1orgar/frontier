@@ -214,13 +214,11 @@ impl FrontierEngine {
                         // Handshake already succeeded; preserve post-handshake RST guard without blackhole penalty
                         self.promote_to_rst_guard(key, &st, now_ms);
                     } else if !self.bans.is_banned_readonly(st.real_client_ip, unix_ms) {
-                        let verified_ip =
-                            self.heuristics.is_verified_subscriber_ip(st.real_client_ip);
-                        let browser_stage_stall = Self::is_stalled_browser_client_hello_stage(
-                            &st.prefix_buf,
-                            st.prefix_len,
-                            verified_ip,
-                        );
+                        let browser_stage_stall = !st.desynced
+                            && st.client_ack_seen
+                            && st.prefix_len >= 4
+                            && st.tls_next_ext_offset == 0
+                            && self.is_stalled_browser_client_hello_stage(&st);
                         // Heuristic H18: incomplete TLS ClientHello drip scanner (sent partial bytes < synack_win or stalled after Stage-2)
                         let is_drip_scanner = !st.desynced
                             && st.client_ack_seen
@@ -359,25 +357,12 @@ impl FrontierEngine {
         swept
     }
 
-    /// Recognizes an authentic TLS 1.2/1.3 / Post-Quantum browser `ClientHello` stalled mid-Stage-1/2
-    /// (`480..=4096 B` well-formed record/handshake length header or previously verified subscriber IP
-    /// sending a valid `0x16 0x03 0x01|0x03` TLS record header) so packet loss / middlebox Stage-1
-    /// clamping never trips H18 `IncompleteChDrip` or applies a `SuspectStrike` to a real browser.
+    /// Lock-free structural check for a well-formed TLS 1.2/1.3 / Post-Quantum browser `ClientHello`
+    /// (`480..=4096 B` record length with exact `ch_len + 4 == rec_len` handshake framing).
     #[inline]
-    fn is_stalled_browser_client_hello_stage(
-        buf: &[u8],
-        prefix_len: u16,
-        verified_subscriber_ip: bool,
-    ) -> bool {
-        if verified_subscriber_ip
-            && prefix_len >= 4
-            && buf[0] == 0x16
-            && buf[1] == 0x03
-            && matches!(buf[2], 0x01 | 0x03)
-        {
-            return true;
-        }
-        if prefix_len >= 11
+    fn is_stalled_browser_client_hello_header(buf: &[u8], prefix_len: u16) -> bool {
+        let len = (prefix_len as usize).min(buf.len());
+        if len >= 11
             && buf[0] == 0x16
             && buf[1] == 0x03
             && matches!(buf[2], 0x01 | 0x03)
@@ -390,6 +375,26 @@ impl FrontierEngine {
             return (480..=4096).contains(&rec_len) && ch_len + 4 == rec_len as u32;
         }
         false
+    }
+
+    /// Recognizes an authentic TLS 1.2/1.3 / Post-Quantum browser `ClientHello` stalled mid-Stage-1/2.
+    /// Performs the lock-free `>= 11 B` TLS framing check first and only consults `is_verified_subscriber_ip`
+    /// when `4 <= prefix_len < 11` carries a valid `0x16 0x03 0x01|0x03` TLS Handshake record header,
+    /// avoiding `heuristics.inner` mutex contention during SYN floods (`prefix_len == 0`).
+    #[inline]
+    fn is_stalled_browser_client_hello_stage(&self, st: &FlowState) -> bool {
+        let len = (st.prefix_len as usize).min(st.prefix_buf.len());
+        if len < 4
+            || st.prefix_buf[0] != 0x16
+            || st.prefix_buf[1] != 0x03
+            || !matches!(st.prefix_buf[2], 0x01 | 0x03)
+        {
+            return false;
+        }
+        if Self::is_stalled_browser_client_hello_header(&st.prefix_buf, st.prefix_len) {
+            return true;
+        }
+        self.heuristics.is_verified_subscriber_ip(st.real_client_ip)
     }
 
     #[inline]
@@ -973,8 +978,19 @@ impl FrontierEngine {
         if meta.is_syn_ack() {
             let prev = self.flows.get(&key);
             // Idempotency on retransmitted SYN+ACK: preserve buffered Stage-1 ClientHello,
-            // synack_sent_ms RTT anchor, and initial synack_win across HAProxy SYN+ACK retries.
+            // established RTT sample, and initial synack_win across HAProxy SYN+ACK retries.
+            // Per RFC 6298 (Karn's Algorithm), if the client has not ACKed or transmitted any
+            // Stage-1 bytes yet (`!client_ack_seen && prefix_len == 0`), refresh `synack_sent_ms`
+            // so a lost initial SYN+ACK does not produce a bogus `1000+ ms` RTO RTT sample.
             if let Some(existing) = prev.filter(|s| s.server_seq_tracked && s.ack0 == meta.ack) {
+                if !existing.client_ack_seen && existing.prefix_len == 0 {
+                    self.flows.update_or_remove(&key, |s| {
+                        if !s.client_ack_seen && s.prefix_len == 0 {
+                            s.synack_sent_ms = now_ms;
+                        }
+                        (true, ())
+                    });
+                }
                 let adv_win = if existing.two_stage_done || existing.desynced {
                     u16::MAX
                 } else {
@@ -2131,11 +2147,16 @@ impl FrontierEngine {
 
                 // Do NOT rotate/penalize subnet strategies on pre-3WHS unestablished scanner sockets (`rtt_ms == 0`)
                 let penalize_rst = state.client_ack_seen || state.desynced;
+                let active_phase_strat = if state.desynced {
+                    state.strategy
+                } else {
+                    state.hybrid.inbound_strategy()
+                };
                 if self.heuristics.check_spoofed_rst_ex(
                     state.real_client_ip,
                     state.client_ttl,
                     meta.ttl,
-                    state.strategy,
+                    active_phase_strat,
                     penalize_rst,
                     &cfg.heuristics,
                     now_ms,
@@ -2301,13 +2322,18 @@ impl FrontierEngine {
             let fin_has_ts = has_tcp_tsopt(&pkt[meta.l3_header_len + 20..meta.payload_offset]);
             if let Some(state) = self.flows.get(&key) {
                 let penalize_fin = state.client_ack_seen || state.desynced;
+                let active_phase_strat = if state.desynced {
+                    state.strategy
+                } else {
+                    state.hybrid.inbound_strategy()
+                };
                 if self.heuristics.check_spoofed_fin_ex(
                     state.real_client_ip,
                     state.client_ttl,
                     meta.ttl,
                     state.client_has_tsopt,
                     fin_has_ts,
-                    state.strategy,
+                    active_phase_strat,
                     penalize_fin,
                     &cfg.heuristics,
                     now_ms,
@@ -4095,12 +4121,7 @@ impl FrontierEngine {
             && state.prefix_len > 0
             && state.tls_next_ext_offset == 0
             && state.prefix_len < state.synack_win
-            && !Self::is_stalled_browser_client_hello_stage(
-                &state.prefix_buf,
-                state.prefix_len,
-                self.heuristics
-                    .is_verified_subscriber_ip(state.real_client_ip),
-            )
+            && !self.is_stalled_browser_client_hello_stage(state)
         {
             let sample_end = (state.prefix_len as usize).min(32);
             if self.heuristics.observe_incomplete_ch_drip(
