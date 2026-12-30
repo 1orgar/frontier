@@ -1,4 +1,4 @@
-# Technical Report: Perimeter Defense, 18-Profile Hybrid Ensemble Middlebox Resilience, Zero-Alloc Int8 ML, Read-Only MCP Telemetry & Retrospective Analytics Architecture — Frontier v1.2.1
+# Technical Report: Perimeter Defense, Generative 4-Phase Hybrid Middlebox Resilience, Lossless PSD Shaping, Zero-Alloc Int8 ML, Read-Only MCP Telemetry & Retrospective Analytics Architecture — Frontier v1.3.0
 
 > **Language:** **English** · [Русский](FRONTIER_REPORT.ru.md)
 
@@ -23,7 +23,7 @@ The stack runs as four isolated least-privilege containers (`read_only: true`, `
 - **`frontier`** shares HAProxy's network namespace (`network_mode: "service:haproxy"`, holding only `CAP_NET_ADMIN` and `CAP_NET_RAW`), manages its isolated `table ip/ip6 frontier` (never invoking `flush ruleset`), and writes atomically rotated forensic segments `seg-*.jsonl` / `dec-*.jsonl`.
 - **`frontier-analytics`** (`0` Linux capabilities) consumes only sealed segments via a persistent `High-Water Mark`, enriches client IPs offline against MaxMind `.mmdb` databases (`ASN`, `Country`, parent `BGP` supernet), streams native binary blocks into **ClickHouse (`:9000` Native TCP)**, decodes carrier `HMM + Viterbi` regimes, synthesizes the 3-level weighted ensemble `playbook.json` (with deterministic FNV-1a companion-hybrid ring rotation across ASNs and Viterbi specialist overrides), and retrains/pushes anti-monoculture regularized `Int8` neural weights (`neural-model.json`).
 - **`frontier-web`** (`0` Linux capabilities) serves as an **OIDC (PKCE S256) / HS256 JWT + 4-Tier RBAC (`admin` / `editor` / `viewer` / `none`)** BFF control console with 100% offline `.mmdb` GeoIP (`mtime` hot-reload), live `SSE` telemetry, and automatic browser-region `EN`/`RU` localization (`EN` default).
-- **`frontier-mcp`** (`0` Linux capabilities) serves a strictly **Read-Only** Model Context Protocol (`Streamable HTTP` `POST /mcp` on `:9920` + `--stdio`) telemetry and intelligence server (6 `readOnlyHint: true` tools, 3 prompts, 2 resources, Subscriber-vs-Scanner Win-Rate separation, check-to-check deltas, and `AuthBruteForceGuard` `HTTP 429` progressive lockout).
+- **`frontier-mcp`** (`0` Linux capabilities) serves a strictly **Read-Only** Model Context Protocol (`Streamable HTTP` `POST /mcp` on `:9920` + `--stdio`) telemetry and intelligence server (9 `readOnlyHint: true` tools including automated carrier root-cause diagnosis & timeline spike detection, 4 prompts, 3 resources, Subscriber-vs-Scanner Win-Rate separation, check-to-check deltas, and `AuthBruteForceGuard` `HTTP 429` progressive lockout).
 
 ```mermaid
 flowchart LR
@@ -68,7 +68,7 @@ flowchart LR
 
 ## 2. 18 L3/L4 Traffic Shaping Profiles (`S1–S12` + 6 4-Phase Hybrids), `Int8 ML` & Causal Escalation DAG
 
-`src/polymorph.rs` implements 12 orthogonal base profiles (`S1–S12`) and decomposes transport shaping into 4 independent protocol phases (`HybridProfile(u32)`: `Phase I Inbound SYN+ACK/ClientHello`, `Phase II ServerHello + CCS`, `Phase III Decoy/Control`, `Phase IV Post-Handshake 24..128 KiB Burst`) yielding 6 canonical 4-phase hybrids (`hybrid_pep_morph`, `hybrid_ix_guillotine`, `hybrid_cpe_shield`, `hybrid_cascade_paws`, `hybrid_stealth_h2`, `hybrid_inorder_gate`) plus `InorderJitterMorph` (100% strictly ascending `TCP SEQ` prime-length morphing for `Split-TCP PEP` paths) and per-socket `MicroKnobs(u64)` scored in `< 120 ns` by `src/neural.rs` (`Int8 Residual MLP`, 4-bank lock-free atomic `seqlock`, `0` `unsafe`, `0` heap allocations):
+`src/polymorph.rs` implements 12 orthogonal base profiles (`S1–S12`) and decomposes transport shaping into 4 independent protocol phases (`HybridProfile(u32)`: `Phase I Inbound SYN+ACK/ClientHello`, `Phase II ServerHello + CCS`, `Phase III Decoy/Control`, `Phase IV Post-Handshake 24..128 KiB Burst`) yielding `2` topological static anchors (`hybrid_pep_morph`, `hybrid_ix_guillotine`) plus `4` dynamically evolved **Generative 4-Phase Hybrids (`gen_<p1>_<p2>_<d>_<p4>`)**, lossless **`PsdHistogramMorph` (`psd`)** trimodal CDN/HTTP-2 packet-size distribution shaping, **`InorderJitterMorph` (`ijm`)** strictly ascending `TCP SEQ` prime-length morphing, dual-plane **Temporal Drift** (inter-flow Weyl drift + intra-flow `16 KiB` epoch rotation), and per-socket `MicroKnobs(u64)` scored in `< 120 ns` by `src/neural.rs` (`Int8 Residual MLP`, 4-bank lock-free atomic `seqlock`, `0` `unsafe`, `0` heap allocations):
 - **Foundational Out-of-Order & SACK Profiles (`S1–S4`)**: `single_hole`, `disorder_reverse`, `dual_hole`, `multi_slice`.
 - **Structural TLS Record & Timing Profiles (`S5–S8`)**:
   - `S5: record_guillotine` — splits coalesced `ServerHello + CCS + EncryptedExtensions + Certificate` flights strictly along every `5 B` TLS Record header in an interleaved order;
@@ -121,12 +121,12 @@ Frontier cleanly separates fast local subnet reflex from long-horizon cross-carr
 
 ---
 
-## 5. Quality, Security & Test Coverage Audit (`v1.2.1`)
+## 5. Quality, Security & Test Coverage Audit (`v1.3.0`)
 
-- **Formatting & Strict Clippy (`-D warnings`)**: **`0` warnings** across all four Rust crates (`frontier`, `frontier-analytics`, `frontier-web`, `frontier-mcp`), validated `node --check static/app.js`, 100% `EN`/`RU` i18n key parity, 4-tier RBAC (`admin` / `editor` / `viewer` / `none`) + SSRF/PROXY/OIDC hardening, MCP progressive IP lockout (`HTTP 429` + `Retry-After`), Softmax Canary 6-hybrid anti-monoculture balancing, and valid Grafana dashboard JSON schema.
+- **Formatting & Strict Clippy (`-D warnings`)**: **`0` warnings** across all four Rust crates (`frontier`, `frontier-analytics`, `frontier-web`, `frontier-mcp`), validated `node --check static/app.js`, 100% `EN`/`RU` i18n key parity, 4-tier RBAC (`admin` / `editor` / `viewer` / `none`) + SSRF/PROXY/OIDC hardening, MCP progressive IP lockout (`HTTP 429` + `Retry-After`) + 9 deep forensic tools, Generative 4-Phase Hybrids + Lossless `PSD` Shaping + Cross-ASN Correlation + Adversarial Simulation, and valid Grafana dashboard JSON schema.
 - **Hot-Path Zero-Alloc Benchmark (`tests/zero_alloc_and_perf.rs`, `--release`)**: strictly **`0` heap allocations** on the packet processing path.
 - **Automated Line Coverage (`cargo llvm-cov --summary-only --fail-under-lines 90`)**:
   - **`frontier`**: **`>= 91.3%` Lines**
-  - **`frontier-analytics`**: **`>= 91.4%` Lines**
-  - **`frontier-mcp`**: **`>= 91.1%` Lines**
-  - **`frontier-web`**: **`>= 90.8%` Lines**
+  - **`frontier-analytics`**: **`>= 90.7%` Lines**
+  - **`frontier-mcp`**: **`>= 90.7%` Lines**
+  - **`frontier-web`**: **`>= 90.5%` Lines**

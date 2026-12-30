@@ -2,9 +2,11 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::adversarial::run_adversarial_simulation;
 use crate::models::{
-    ALL_PROFILES, CarrierRegimeReport, ForensicChRow, NUM_PROFILES, is_effective_failure_event,
-    is_ok_kind, is_scanner_kind, profile_index_from_name,
+    ALL_PROFILES, CarrierRegimeReport, ForensicChRow, NUM_PROFILES, NUM_STRATEGIES,
+    ParsedHybrid4Phase, default_generative_slots_u32, is_effective_failure_event, is_ok_kind,
+    is_scanner_kind, parse_hybrid_4phase, profile_index_from_name,
 };
 use crate::viterbi::regime_index_from_name;
 
@@ -28,10 +30,10 @@ const STRUCTURAL_MIMICRY_PRIORS: [u8; NUM_PROFILES] = [
     85, // 11: inorder_record_step
     95, // 12: hybrid_pep_morph
     96, // 13: hybrid_ix_guillotine
-    97, // 14: hybrid_cpe_shield
-    92, // 15: hybrid_cascade_paws
-    93, // 16: hybrid_stealth_h2
-    91, // 17: hybrid_inorder_gate
+    98, // 14: gen_cg_rg_fp_psd (evolved slot #1)
+    97, // 15: gen_ms_rg_bt_psd (evolved slot #2, TSopt-free)
+    94, // 16: gen_wc_cg_fp_jm (evolved slot #3)
+    93, // 17: gen_wc_ir_fp_ijm (evolved slot #4, PEP-compatible)
 ];
 
 /// Wire-compatible JSON bundle pushed via `PUT /api/v1/neural-model` to `frontier`.
@@ -45,6 +47,8 @@ pub struct QuantizedModelBundle {
     pub trained_samples: u64,
     #[serde(default = "default_mimicry_score")]
     pub etc_mimicry_score_pct: u8,
+    #[serde(default)]
+    pub adversarial_risk_pct: u8,
     #[serde(default = "default_temp_q6")]
     pub temperature_q6: u8,
     #[serde(default = "default_source")]
@@ -56,10 +60,21 @@ pub struct QuantizedModelBundle {
     pub b_out: Vec<i16>,
     #[serde(default)]
     pub profile_mimicry_pct: Vec<u8>,
+    #[serde(default = "default_generative_slots_u32")]
+    pub generative_slots: [u32; 4],
+    #[serde(default = "default_generative_slot_names")]
+    pub generative_slot_names: Vec<String>,
+}
+
+pub fn default_generative_slot_names() -> Vec<String> {
+    ALL_PROFILES[14..18]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
 }
 
 const fn default_mimicry_score() -> u8 {
-    92
+    94
 }
 
 const fn default_temp_q6() -> u8 {
@@ -85,11 +100,11 @@ impl QuantizedModelBundle {
         let mut b_out = [0i16; NEURAL_TOTAL_OUTPUTS];
 
         let base_priors: [i16; NUM_PROFILES] = [
-            -20, 10, -10, 24, 38, 30, 34, 22, 24, 26, 36, 28, 35, 36, 36, 36, 36, 35,
+            -20, 10, -10, 24, 38, 30, 34, 22, 24, 26, 36, 28, 35, 36, 37, 36, 36, 35,
         ];
         b_out[..NUM_PROFILES].copy_from_slice(&base_priors);
 
-        for &paws_idx in &[6usize, 14, 15, 17] {
+        for &paws_idx in &[6usize, 14, 16, 17] {
             w_lin[paws_idx][1] = 26;
         }
         for &pep_idx in &[11usize, 12, 17] {
@@ -129,12 +144,12 @@ impl QuantizedModelBundle {
 
         w_hid[3][1] = 24;
         w_hid[3][12] = 28;
-        w_out[15][3] = 22;
+        w_out[16][3] = 22;
         w_out[17][3] = 18;
 
         w_hid[4][1] = -28;
         w_hid[4][10] = 28;
-        w_out[16][4] = 24;
+        w_out[15][4] = 24;
         w_out[13][4] = 18;
 
         w_lin[18][3] = 18;
@@ -151,7 +166,8 @@ impl QuantizedModelBundle {
             version: 1,
             generated_unix_ms: 0,
             trained_samples: 0,
-            etc_mimicry_score_pct: 92,
+            etc_mimicry_score_pct: 94,
+            adversarial_risk_pct: 8,
             temperature_q6: 24,
             source: "physics_prior".to_string(),
             w_lin: w_lin.iter().flatten().copied().collect(),
@@ -160,6 +176,8 @@ impl QuantizedModelBundle {
             w_out: w_out.iter().flatten().copied().collect(),
             b_out: b_out.to_vec(),
             profile_mimicry_pct: STRUCTURAL_MIMICRY_PRIORS.to_vec(),
+            generative_slots: default_generative_slots_u32(),
+            generative_slot_names: default_generative_slot_names(),
         }
     }
 }
@@ -179,11 +197,160 @@ pub struct MlStatusReport {
     pub generated_unix_ms: u64,
     pub trained_samples: u64,
     pub etc_mimicry_score_pct: u8,
+    #[serde(default)]
+    pub adversarial_risk_pct: u8,
+    #[serde(default)]
+    pub evasion_score_pct: u8,
     pub monoculture_hhi_pct: u8,
     pub change_points_applied: usize,
     pub last_push_ms: u64,
     pub last_push_error: Option<String>,
+    #[serde(default)]
+    pub generative_hybrids: Vec<String>,
     pub profiles: Vec<ProfileMimicryRow>,
+}
+
+/// Online 4-Phase Generative Hybrid Synthesizer:
+/// analyzes post-change-point phase win-rates & failure residuals (`Phase I` narrow-window drops,
+/// `Phase II` record/alert tampering, `Phase III` H14 decoy overreach, `Phase IV` byte-budget freezes)
+/// and synthesizes 4 orthogonal high-evasion generative hybrids (`14..18`) while keeping topological anchors `12..13`.
+pub fn synthesize_generative_hybrids(events: &[ForensicChRow]) -> ([u32; 4], [String; 4]) {
+    let mut p1_ok = [2.0f64; NUM_STRATEGIES];
+    let mut p1_fail = [0.5f64; NUM_STRATEGIES];
+    let mut p2_ok = [2.0f64; NUM_STRATEGIES];
+    let mut p2_fail = [0.5f64; NUM_STRATEGIES];
+    let mut narrow_win_fails = 0u64;
+    let mut decoy_overreach_fails = 0u64;
+    let mut freeze_fails = 0u64;
+    let mut total_eval = 0u64;
+
+    // Seed gentle physics priors favoring proven wide-gate, guillotine, cascade, and multi-slice components
+    p1_ok[9] += 2.2; // ccs_ack_gate
+    p1_ok[3] += 1.8; // multi_slice
+    p1_ok[7] += 1.8; // window_cascade
+    p1_ok[5] += 1.5; // paced_checkerboard
+    p1_ok[11] += 1.6; // inorder_record_step
+    p2_ok[4] += 2.6; // record_guillotine
+    p2_ok[9] += 2.0; // ccs_ack_gate
+    p2_ok[5] += 1.6; // paced_checkerboard
+    p2_ok[11] += 1.8; // inorder_record_step
+
+    for ev in events {
+        if is_scanner_kind(&ev.kind) || ev.strategy.is_empty() {
+            continue;
+        }
+        let Some(parsed) = parse_hybrid_4phase(&ev.strategy) else {
+            continue;
+        };
+        if is_ok_kind(&ev.kind) {
+            total_eval += 1;
+            p1_ok[parsed.inbound] += 1.0;
+            p2_ok[parsed.server_hello] += 1.0;
+        } else if is_effective_failure_event(ev) {
+            total_eval += 1;
+            match ev.kind.as_str() {
+                "synack_blackhole" => {
+                    p1_fail[parsed.inbound] += 2.4;
+                    if ev.synack_win > 0 && ev.synack_win <= 12 {
+                        narrow_win_fails += 1;
+                    }
+                }
+                "decoy_ttl_overreach" => {
+                    decoy_overreach_fails += 1;
+                    p1_fail[parsed.inbound] += 0.6;
+                }
+                "byte_budget_freeze" | "rwnd_zero_clamp" => {
+                    freeze_fails += 1;
+                }
+                _ => {
+                    if ev.synack_win > 0 && ev.synack_win <= 12 {
+                        narrow_win_fails += 1;
+                        p1_fail[parsed.inbound] += 1.4;
+                    }
+                    p2_fail[parsed.server_hello] += 2.0;
+                }
+            }
+        }
+    }
+
+    let score_p1 = |idx: usize| -> f64 { p1_ok[idx] / (p1_ok[idx] + p1_fail[idx] * 2.0 + 1.0) };
+    let score_p2 = |idx: usize| -> f64 { p2_ok[idx] / (p2_ok[idx] + p2_fail[idx] * 2.0 + 1.0) };
+    let pick_best = |cands: &[usize], scorer: &dyn Fn(usize) -> f64| -> usize {
+        cands
+            .iter()
+            .copied()
+            .max_by(|&a, &b| scorer(a).total_cmp(&scorer(b)))
+            .unwrap_or(cands[0])
+    };
+
+    // Slot 14: Wide CPE-safe Phase I + Structural Phase II + FullTtlPaws + PsdHistogramMorph
+    let s14_p1 = pick_best(&[9, 5, 4], &score_p1);
+    let s14_p2 = pick_best(&[4, 9, 5], &score_p2);
+    let slot14 = ParsedHybrid4Phase {
+        inbound: s14_p1,
+        server_hello: s14_p2,
+        decoy: 2,    // FullTtlPaws (`fp`)
+        post_hs: 13, // PsdHistogramMorph (`psd`)
+    };
+
+    // Slot 15: Windows / No-TSopt safe generative hybrid (`BoundedTtl` or `Disabled` on high H14) + PsdHistogramMorph
+    let s15_cands_p1: &[usize] = if s14_p1 == 3 { &[5, 9, 4] } else { &[3, 5, 9] };
+    let s15_p1 = pick_best(s15_cands_p1, &score_p1);
+    let s15_p2 = pick_best(&[4, 5, 3], &score_p2);
+    let h14_elevated = total_eval >= 12 && decoy_overreach_fails * 10 >= total_eval;
+    let slot15 = ParsedHybrid4Phase {
+        inbound: s15_p1,
+        server_hello: s15_p2,
+        decoy: if h14_elevated { 0 } else { 1 }, // `nd` or `bt` (never requires TSopt!)
+        post_hs: 13,                             // PsdHistogramMorph (`psd`)
+    };
+
+    // Slot 16: Orthogonal Cascade / ACK-Gated PAWS Morph (avoids narrow `wc` if narrow_win_fails elevated!)
+    let narrow_elevated = total_eval >= 12 && narrow_win_fails * 12 >= total_eval;
+    let s16_p1 = if narrow_elevated {
+        pick_best(&[5, 3, 9], &score_p1)
+    } else {
+        pick_best(&[7, 5, 3], &score_p1)
+    };
+    let s16_p2 = if s14_p2 == 9 {
+        pick_best(&[4, 5], &score_p2)
+    } else {
+        pick_best(&[9, 5, 4], &score_p2)
+    };
+    let slot16 = ParsedHybrid4Phase {
+        inbound: s16_p1,
+        server_hello: s16_p2,
+        decoy: 2,                                         // `fp`
+        post_hs: if freeze_fails >= 3 { 13 } else { 10 }, // upgrades to `psd` under active byte-budget shaper!
+    };
+
+    // Slot 17: PEP-Compatible Strict In-Order PAWS + InorderJitterMorph
+    let s17_p1 = if narrow_elevated {
+        11 // InorderRecordStep
+    } else {
+        pick_best(&[7, 11], &score_p1)
+    };
+    let slot17 = ParsedHybrid4Phase {
+        inbound: s17_p1,
+        server_hello: 11, // InorderRecordStep (`ir`)
+        decoy: 2,         // `fp`
+        post_hs: 12,      // InorderJitterMorph (`ijm`)
+    };
+
+    let tuples = [slot14, slot15, slot16, slot17];
+    let packed = [
+        tuples[0].pack_u32(14),
+        tuples[1].pack_u32(15),
+        tuples[2].pack_u32(16),
+        tuples[3].pack_u32(17),
+    ];
+    let slugs = [
+        tuples[0].format_slug(),
+        tuples[1].format_slug(),
+        tuples[2].format_slug(),
+        tuples[3].format_slug(),
+    ];
+    (packed, slugs)
 }
 
 /// Adversarial `Encrypted Traffic Classification (ETC)` Red-Team Mimicry Discriminator:
@@ -249,7 +416,7 @@ pub fn audit_etc_mimicry(events: &[ForensicChRow]) -> (u8, u8, Vec<u8>, Vec<Prof
     };
 
     let overall = if total_active == 0 {
-        92u8
+        94u8
     } else {
         let weighted_sum: f64 = (0..NUM_PROFILES)
             .map(|i| (profile_scores[i] as f64) * (counts[i] as f64))
@@ -404,9 +571,37 @@ pub fn train_quantized_neural_model(
     }
 
     let post_cp_rows: Vec<ForensicChRow> = filtered.iter().map(|(e, _)| (*e).clone()).collect();
-    let (etc_score, hhi_pct, profile_mimicry, profile_rows) = audit_etc_mimicry(&post_cp_rows);
+    let (gen_slots, gen_slugs) = synthesize_generative_hybrids(&post_cp_rows);
+    let active_slot_names: [String; NUM_PROFILES] = std::array::from_fn(|i| {
+        if i < 14 {
+            ALL_PROFILES[i].to_string()
+        } else {
+            gen_slugs[i - 14].clone()
+        }
+    });
+    let (mut etc_score, hhi_pct, profile_mimicry, mut profile_rows) =
+        audit_etc_mimicry(&post_cp_rows);
+    for k in 0..4 {
+        profile_rows[14 + k].profile = gen_slugs[k].clone();
+    }
+    let (adv_report, adv_penalties) =
+        run_adversarial_simulation(&post_cp_rows, Some(&active_slot_names));
+    etc_score =
+        ((etc_score as u16 + adv_report.overall_evasion_score_pct as u16) / 2).clamp(45, 99) as u8;
 
     let mut w_lin: Vec<f32> = prior.w_lin.iter().map(|&v| v as f32).collect();
+    // Adapt linear TSopt (`f1`) & Decoy (`f15`) skip weights dynamically to the synthesized generative slots `14..18`
+    for (k, &packed) in gen_slots.iter().enumerate() {
+        let p = ParsedHybrid4Phase::from_packed_u32(packed);
+        let row_idx = 14 + k;
+        w_lin[row_idx * NEURAL_FEATURES + 1] =
+            if p.decoy == 2 || p.inbound == 6 || p.server_hello == 6 {
+                26.0
+            } else {
+                0.0
+            };
+        w_lin[row_idx * NEURAL_FEATURES + 15] = if p.decoy == 0 { 36.0 } else { 0.0 };
+    }
     let w_hid: Vec<f32> = prior.w_hid.iter().map(|&v| v as f32).collect();
     let b_hid: Vec<f32> = prior.b_hid.iter().map(|&v| v as f32).collect();
     let mut w_out: Vec<f32> = prior.w_out.iter().map(|&v| v as f32).collect();
@@ -416,9 +611,16 @@ pub fn train_quantized_neural_model(
     let prior_w_out = w_out.clone();
     let prior_b_out = b_out.clone();
 
+    let resolve_slot = |strat: &str| -> Option<usize> {
+        active_slot_names
+            .iter()
+            .position(|s| s.eq_ignore_ascii_case(strat.trim()))
+            .or_else(|| profile_index_from_name(strat))
+    };
+
     let mut trained_samples = 0u64;
     for (step, &(ev, r_idx)) in filtered.iter().enumerate() {
-        let Some(p_idx) = profile_index_from_name(&ev.strategy) else {
+        let Some(p_idx) = resolve_slot(&ev.strategy) else {
             continue;
         };
         let is_ok = is_ok_kind(&ev.kind);
@@ -464,13 +666,13 @@ pub fn train_quantized_neural_model(
             w_out[idx] += lr * (grad * 12.0 - l2_shrink * (w_out[idx] - prior_w_out[idx]));
         }
 
-        // Co-boost causal hybrid counterpart on specific failure triggers so sparse hybrids warm-start immediately!
+        // Co-boost causal hybrid counterpart on specific failure triggers so sparse generative hybrids warm-start immediately!
         if is_fail {
             let counterpart = match ev.kind.as_str() {
                 "decoy_ttl_overreach" => Some(13usize), // hybrid_ix_guillotine
                 "hole_stall" => Some(12),               // hybrid_pep_morph
-                "byte_budget_freeze" | "rwnd_zero_clamp" => Some(14), // hybrid_cpe_shield
-                "spoofed_rst" | "spoofed_fin" | "ack_ahead_of_snd_nxt" => Some(15), // hybrid_cascade_paws
+                "byte_budget_freeze" | "rwnd_zero_clamp" => Some(14), // evolved PSD generative slot #1
+                "spoofed_rst" | "spoofed_fin" | "ack_ahead_of_snd_nxt" => Some(16), // evolved ACK-gated PAWS generative slot #3
                 _ => None,
             };
             if let Some(c_idx) = counterpart
@@ -507,14 +709,14 @@ pub fn train_quantized_neural_model(
     let mut fail_counts = [0u64; NUM_PROFILES];
     for &(ev, _) in &filtered {
         if is_effective_failure_event(ev)
-            && let Some(p_idx) = profile_index_from_name(&ev.strategy)
+            && let Some(p_idx) = resolve_slot(&ev.strategy)
         {
             fail_counts[p_idx] += 1;
         }
     }
     for i in 0..NUM_PROFILES {
         let drift = (b_out[i] - prior_b_out[i]).clamp(-36.0, 28.0);
-        let mut reg_b = prior_b_out[i] + drift;
+        let mut reg_b = prior_b_out[i] + drift + adv_penalties[i] * 0.45;
         if trained_samples >= 40 {
             let share = profile_rows[i].share_pct as f32;
             let samples = profile_rows[i].samples;
@@ -529,16 +731,18 @@ pub fn train_quantized_neural_model(
 
     let next_ver = prev_version.max(1).saturating_add(1);
     let source = if trained_samples > 0 {
-        "clickhouse_residual_l2".to_string()
+        "clickhouse_generative_adversarial_l2".to_string()
     } else {
         "physics_prior".to_string()
     };
 
+    let generative_slot_names = gen_slugs.to_vec();
     let bundle = QuantizedModelBundle {
         version: next_ver,
         generated_unix_ms: now_ms,
         trained_samples,
         etc_mimicry_score_pct: etc_score,
+        adversarial_risk_pct: adv_report.overall_leakage_risk_pct,
         temperature_q6: 24,
         source: source.clone(),
         w_lin: w_lin
@@ -556,6 +760,8 @@ pub fn train_quantized_neural_model(
             .map(|v| v.round().clamp(-1024.0, 1024.0) as i16)
             .collect(),
         profile_mimicry_pct: profile_mimicry,
+        generative_slots: gen_slots,
+        generative_slot_names: generative_slot_names.clone(),
     };
 
     let report = MlStatusReport {
@@ -564,10 +770,13 @@ pub fn train_quantized_neural_model(
         generated_unix_ms: now_ms,
         trained_samples,
         etc_mimicry_score_pct: etc_score,
+        adversarial_risk_pct: adv_report.overall_leakage_risk_pct,
+        evasion_score_pct: adv_report.overall_evasion_score_pct,
         monoculture_hhi_pct: hhi_pct,
         change_points_applied: cp_truncated,
         last_push_ms: 0,
         last_push_error: None,
+        generative_hybrids: generative_slot_names,
         profiles: profile_rows,
     };
 
@@ -688,9 +897,17 @@ mod tests {
             "all 10 stale pre-change-point rows must be truncated before gradient updates"
         );
         assert_eq!(trained.trained_samples, 10);
+        assert_eq!(trained.generative_slot_names.len(), 4);
+        assert!(
+            trained
+                .generative_slot_names
+                .iter()
+                .all(|s| s.starts_with("gen_")),
+            "all 4 evolved slots 14..18 must be generative `gen_*` hybrids"
+        );
         assert!(
             trained.b_out[14] > prior.b_out[14],
-            "hybrid_cpe_shield bias must increase after post-change-point byte_budget_freeze wins"
+            "generative PSD slot #14 bias must increase after post-change-point byte_budget_freeze wins"
         );
         assert!(
             trained.b_out[0] < prior.b_out[0],

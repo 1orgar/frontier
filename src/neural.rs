@@ -1,13 +1,15 @@
 use std::fs;
 use std::path::Path;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use serde::{Deserialize, Serialize};
 
 use crate::ban::now_unix_ms;
 use crate::packet::TcpOsClass;
-use crate::polymorph::{MicroKnobs, NUM_PROFILES};
+use crate::polymorph::{
+    ConcreteStrategy, DecoyMode, HybridProfile, MicroKnobs, NUM_PROFILES, PostHsMode,
+};
 
 pub const NEURAL_FEATURES: usize = 16;
 pub const NEURAL_HIDDEN: usize = 24;
@@ -193,10 +195,77 @@ pub struct CompiledInt8Model {
 /// Stack-only result of a `< 120 ns` quantized forward pass (`0` heap allocations).
 #[derive(Debug, Clone, Copy)]
 pub struct NeuralInference {
-    /// Logits in Q6-ish integer scale for all `18` profiles (`0..12` base + `12..18` canonical hybrids).
+    /// Logits in Q6-ish integer scale for all `18` profiles (`0..12` base + `12..14` anchors + `14..18` live generative slots).
     pub profile_logits: [i32; NUM_PROFILES],
     /// Synthesized dynamic `MicroKnobs` adapted to this exact socket & transit regime.
     pub knobs: MicroKnobs,
+}
+
+impl NeuralInference {
+    /// Scores ANY `HybridProfile` (`0..12` base, `12..14` topological anchor, `14..18` live generative slot,
+    /// or `255` custom scope-specialized `gen_<p1>_<p2>_<d>_<p4>`) in `< 15 ns` (`0` heap allocations).
+    #[inline]
+    pub fn score_hybrid(
+        &self,
+        hp: HybridProfile,
+        gen_slots: &[u32; 4],
+        ctx: &SocketContext,
+    ) -> i32 {
+        let pid = hp.preset_id() as usize;
+        if pid < 14 {
+            return self.profile_logits[pid];
+        }
+        if hp.same_phases(HybridProfile::from_profile_index(12)) {
+            return self.profile_logits[12];
+        }
+        if hp.same_phases(HybridProfile::from_profile_index(13)) {
+            return self.profile_logits[13];
+        }
+        for (k, &raw) in gen_slots.iter().enumerate() {
+            if hp.same_phases(HybridProfile(raw)) {
+                return self.profile_logits[14 + k];
+            }
+        }
+        // Factorized 4-phase logit synthesis for custom per-scope generative hybrids (`preset_id == 255`)
+        if ctx.pep_mode && !hp.is_pep_compatible() {
+            return -10_000;
+        }
+        if !ctx.has_tsopt && hp.requires_tsopt() {
+            return -5_000;
+        }
+        let l_inb = self.profile_logits[hp.inbound_strategy() as usize];
+        let l_sh = self.profile_logits[hp.server_hello_strategy() as usize];
+        let l_dcy = match hp.decoy_mode() {
+            DecoyMode::Disabled => self.profile_logits[13].max(self.profile_logits[8]),
+            DecoyMode::BoundedTtl => {
+                if ctx.decoy_suppressed {
+                    -2_500
+                } else {
+                    self.profile_logits[3]
+                }
+            }
+            DecoyMode::FullTtlPaws => self.profile_logits[6],
+        };
+        let l_post = match hp.post_hs_mode() {
+            PostHsMode::FollowStrategy(s) => self.profile_logits[s as usize],
+            PostHsMode::InorderJitterMorph => self.profile_logits[12],
+            PostHsMode::PsdHistogramMorph => {
+                self.profile_logits[ConcreteStrategy::JitterFrameMorph as usize] + 12
+            }
+        };
+        ((l_inb + l_sh * 2 + l_dcy + l_post * 2) / 6) + 10
+    }
+}
+
+pub fn default_generative_slots() -> [u32; 4] {
+    HybridProfile::default_generative_seeds().map(|h| h.0)
+}
+
+pub fn default_generative_slot_names() -> Vec<String> {
+    HybridProfile::default_generative_seeds()
+        .iter()
+        .map(|h| h.to_slug_string())
+        .collect()
 }
 
 /// Serializable JSON wire representation exchanged via `GET / PUT /api/v1/neural-model`
@@ -211,6 +280,8 @@ pub struct QuantizedModelBundle {
     pub trained_samples: u64,
     #[serde(default = "default_mimicry_score")]
     pub etc_mimicry_score_pct: u8,
+    #[serde(default)]
+    pub adversarial_risk_pct: u8,
     #[serde(default = "default_temp_q6")]
     pub temperature_q6: u8,
     #[serde(default = "default_source")]
@@ -228,6 +299,12 @@ pub struct QuantizedModelBundle {
     /// Per-profile ETC statistical mimicry scores (`0..=100` for `18` profiles).
     #[serde(default)]
     pub profile_mimicry_pct: Vec<u8>,
+    /// Packed `HybridProfile(u32)` encodings occupying live evolved generative slots `14..18`.
+    #[serde(default = "default_generative_slots")]
+    pub generative_slots: [u32; 4],
+    /// Canonical `gen_<p1>_<p2>_<d>_<p4>` slugs corresponding to `generative_slots` (`14..18`).
+    #[serde(default = "default_generative_slot_names")]
+    pub generative_slot_names: Vec<String>,
 }
 
 const fn default_mimicry_score() -> u8 {
@@ -262,7 +339,7 @@ impl QuantizedModelBundle {
         let mut b_out = [0i16; NEURAL_TOTAL_OUTPUTS];
 
         // Baseline prior biases favoring proven anti-freeze & structural TLS-record profiles
-        // Indices 0..12: S1..S12; Indices 12..18: H1..H6 canonical hybrids
+        // Indices 0..12: S1..S12; 12..14: topological anchors; 14..18: live generative seeds
         let base_priors: [i16; NUM_PROFILES] = [
             -20, // 0: single_hole
             10,  // 1: disorder_reverse
@@ -278,16 +355,16 @@ impl QuantizedModelBundle {
             28,  // 11: inorder_record_step
             35,  // 12: hybrid_pep_morph (Inorder + PrimeJitterMorph)
             36,  // 13: hybrid_ix_guillotine (WinCascade + Guillotine + NoDecoy + JitterMorph)
-            36,  // 14: hybrid_cpe_shield (WideGate + Guillotine + PAWS + JitterMorph)
-            36,  // 15: hybrid_cascade_paws (WinCascade + CcsGate + PAWS + Checkerboard)
-            36,  // 16: hybrid_stealth_h2 (MultiSlice + Guillotine + BoundedTtl + Checkerboard)
-            35,  // 17: hybrid_inorder_gate (WinCascade + InorderStep + PAWS + InorderMorph)
+            37,  // 14: gen_cg_rg_fp_psd (WideGate + Guillotine + PAWS + PSD)
+            36,  // 15: gen_ms_rg_bt_psd (MultiSlice + Guillotine + BoundedTtl + PSD, TSopt-free)
+            36,  // 16: gen_wc_cg_fp_jm (WinCascade + CcsGate + PAWS + JitterMorph)
+            35,  // 17: gen_wc_ir_fp_ijm (WinCascade + InorderStep + PAWS + InorderMorph)
         ];
         b_out[..NUM_PROFILES].copy_from_slice(&base_priors);
 
         // Linear skip-connection physics (`f1` = has_tsopt, `f3` = carrier_proxy_ttl, `f4` = short_ix,
         // `f5` = rtt, `f10` = h2_alpn, `f13` = pep_mode, `f14` = boost_128k, `f15` = decoy_suppressed)
-        for &paws_idx in &[6usize, 14, 15, 17] {
+        for &paws_idx in &[6usize, 14, 16, 17] {
             w_lin[paws_idx][1] = 26; // requires TSopt
         }
         for &pep_idx in &[11usize, 12, 17] {
@@ -319,26 +396,26 @@ impl QuantizedModelBundle {
         w_out[11][1] = 24; // boosts `inorder_record_step`
         w_out[0][1] = -28; // suppresses SACK single_hole
 
-        // Neuron 2: `TSopt present AND H2 stream AND 128K boost` -> balanced across all PAWS/H2 hybrids
+        // Neuron 2: `TSopt present AND H2 stream AND 128K boost` -> balanced across PAWS/PSD generative hybrids
         w_hid[2][1] = 24;
         w_hid[2][10] = 24;
         w_hid[2][14] = 24;
-        w_out[14][2] = 18; // `hybrid_cpe_shield`
-        w_out[15][2] = 18; // `hybrid_cascade_paws`
-        w_out[16][2] = 18; // `hybrid_stealth_h2`
-        w_out[17][2] = 16; // `hybrid_inorder_gate`
+        w_out[14][2] = 18; // `gen_cg_rg_fp_psd`
+        w_out[15][2] = 18; // `gen_ms_rg_bt_psd`
+        w_out[16][2] = 18; // `gen_wc_cg_fp_jm`
+        w_out[17][2] = 16; // `gen_wc_ir_fp_ijm`
         w_out[10][2] = 18; // `jitter_frame_morph`
 
-        // Neuron 3: `Active injector / stateful regime (f12 > 0) AND TSopt (f1 > 0)` -> ACK-gated PAWS hybrids
+        // Neuron 3: `Active injector / stateful regime (f12 > 0) AND TSopt (f1 > 0)` -> ACK-gated PAWS generative hybrids
         w_hid[3][1] = 24;
         w_hid[3][12] = 28;
-        w_out[15][3] = 22; // `hybrid_cascade_paws`
-        w_out[17][3] = 18; // `hybrid_inorder_gate`
+        w_out[16][3] = 22; // `gen_wc_cg_fp_jm`
+        w_out[17][3] = 18; // `gen_wc_ir_fp_ijm`
 
-        // Neuron 4: `Windows / no-TSopt (f1 < 0) AND H2 stream (f10 > 0)` -> TSopt-free 4-phase hybrids
+        // Neuron 4: `Windows / no-TSopt (f1 < 0) AND H2 stream (f10 > 0)` -> TSopt-free 4-phase generative & IX hybrids
         w_hid[4][1] = -28;
         w_hid[4][10] = 28;
-        w_out[16][4] = 24; // `hybrid_stealth_h2` (BoundedTtl, works without TSopt!)
+        w_out[15][4] = 24; // `gen_ms_rg_bt_psd` (BoundedTtl + PSD, works without TSopt!)
         w_out[13][4] = 18; // `hybrid_ix_guillotine` (NoDecoy, works without TSopt!)
 
         // Knob outputs (`18..24`):
@@ -362,7 +439,8 @@ impl QuantizedModelBundle {
             version: 1,
             generated_unix_ms: 0,
             trained_samples: 0,
-            etc_mimicry_score_pct: 92,
+            etc_mimicry_score_pct: 94,
+            adversarial_risk_pct: 8,
             temperature_q6: 24,
             source: "physics_prior".to_string(),
             w_lin: w_lin.iter().flatten().copied().collect(),
@@ -371,8 +449,10 @@ impl QuantizedModelBundle {
             w_out: w_out.iter().flatten().copied().collect(),
             b_out: b_out.to_vec(),
             profile_mimicry_pct: vec![
-                68, 74, 72, 84, 93, 91, 89, 86, 88, 87, 96, 85, 95, 96, 97, 92, 93, 91,
+                68, 74, 72, 84, 93, 91, 89, 86, 88, 87, 96, 85, 95, 96, 98, 97, 94, 93,
             ],
+            generative_slots: default_generative_slots(),
+            generative_slot_names: default_generative_slot_names(),
         }
     }
 
@@ -447,6 +527,17 @@ impl CompiledInt8Model {
     /// Stack-only integer SIMD-friendly inference (`~80–120 ns`, `0 B` heap allocations).
     #[inline]
     pub fn infer_hot(&self, ctx: &SocketContext, rng_nonce: u64) -> NeuralInference {
+        let slots = default_generative_slots();
+        self.infer_hot_with_slots(ctx, &slots, rng_nonce)
+    }
+
+    #[inline]
+    pub fn infer_hot_with_slots(
+        &self,
+        ctx: &SocketContext,
+        gen_slots: &[u32; 4],
+        rng_nonce: u64,
+    ) -> NeuralInference {
         let x = &ctx.features;
 
         // 1. Hidden layer: h_j = clamp(ReLU((W_hid[j] · x) >> 6 + b_hid[j]), 0..127)
@@ -477,94 +568,7 @@ impl CompiledInt8Model {
             *out_slot = ((lin_acc + res_acc) >> 6) + (self.b_out[i] as i32);
         }
 
-        let mut profile_logits = [0i32; NUM_PROFILES];
-        profile_logits.copy_from_slice(&raw_out[..NUM_PROFILES]);
-
-        // Enforce hard physical masks directly on logits so impossible profiles never win
-        if ctx.pep_mode {
-            // Only strict In-Order profiles: S12 (11), hybrid_pep_morph (12), hybrid_inorder_gate (17)
-            for (idx, score) in profile_logits.iter_mut().enumerate() {
-                if !matches!(idx, 11 | 12 | 17) {
-                    *score -= 10_000;
-                }
-            }
-        }
-        if !ctx.has_tsopt {
-            // PAWS profiles require TSopt
-            for &idx in &[6usize, 14, 15, 17] {
-                profile_logits[idx] -= 5_000;
-            }
-        }
-        if ctx.decoy_suppressed {
-            for &idx in &[0usize, 1, 2, 3, 4, 5, 16] {
-                profile_logits[idx] -= 2_500;
-            }
-        }
-
-        // 3. Decode continuous MicroKnobs (`raw_out[18..24]`) + session entropy jitter
-        let jitter_byte = (rng_nonce & 0xFF) as u8;
-        let win_delta = raw_out[18].clamp(-10, 28) as i16;
-        let win_min = (14i16 + win_delta).clamp(6, 48) as u8;
-        let win_max = (win_min as u16 + 18 + ((jitter_byte & 0x07) as u16)).min(96) as u8;
-
-        let pace_base = if ctx.rtt_ms <= 8 {
-            65i32
-        } else if ctx.rtt_ms >= 60 {
-            145
-        } else {
-            100
-        };
-        let pace_scale_pct = (pace_base + raw_out[19].clamp(-35, 55)).clamp(50, 200) as u8;
-
-        let shaping_budget_kib = if ctx.boost_128k || raw_out[20] >= 28 {
-            128u8
-        } else if raw_out[20] <= -16 && !ctx.pep_mode {
-            32
-        } else {
-            64
-        };
-
-        // `decoy_ttl = hops - decoy_ttl_margin`:
-        // - Short paths (`hops <= 7`) or conservative signal -> margin `4` (keeps decoy far from subscriber).
-        // - Deep multi-hop transit (`hops >= 14`, decoys enabled) -> margin `2` (reaches deep regional middleboxes).
-        // - Standard transit (`8..=13` hops) -> margin `3`.
-        let decoy_ttl_margin =
-            if ctx.estimated_hops <= 7 || ctx.decoy_suppressed || raw_out[21] < -10 {
-                4u8
-            } else if ctx.estimated_hops >= 14 && raw_out[21] >= 0 {
-                2
-            } else {
-                3
-            };
-
-        let jitter_offset = (((rng_nonce >> 8) % 9) as i8) - 4; // -4..+4 per-session drift
-        let sni_cut_offset = (raw_out[22].clamp(-6, 10) as i8)
-            .saturating_add(jitter_offset)
-            .clamp(-8, 14);
-
-        let frame_profile = if raw_out[23] >= 12 {
-            1u8 // Browser HTTP/2 Mimicry distribution
-        } else if raw_out[23] <= -12 {
-            0 // Compact sub-MSS
-        } else {
-            2 // Balanced throughput
-        };
-
-        let knobs = MicroKnobs::pack(
-            win_min,
-            win_max,
-            pace_scale_pct,
-            shaping_budget_kib,
-            decoy_ttl_margin,
-            sni_cut_offset,
-            frame_profile,
-            15 + (jitter_byte % 16), // 15..30% dispersion against static histogramming
-        );
-
-        NeuralInference {
-            profile_logits,
-            knobs,
-        }
+        Self::decode_inference(&raw_out, ctx, gen_slots, rng_nonce)
     }
 }
 
@@ -575,11 +579,13 @@ pub struct NeuralTelemetrySnapshot {
     pub generated_unix_ms: u64,
     pub trained_samples: u64,
     pub etc_mimicry_score_pct: u8,
+    pub adversarial_risk_pct: u8,
     pub temperature_q6: u8,
     pub inferences_total: u64,
     pub hybrid_selections_total: u64,
     pub ensemble_rotations_total: u64,
     pub profile_mimicry_pct: Vec<u8>,
+    pub generative_slot_names: Vec<String>,
 }
 
 const MODEL_PACKED_WORDS: usize = 183;
@@ -637,29 +643,32 @@ impl CompiledInt8Model {
     fn decode_inference(
         raw_out: &[i32; NEURAL_TOTAL_OUTPUTS],
         ctx: &SocketContext,
+        gen_slots: &[u32; 4],
         rng_nonce: u64,
     ) -> NeuralInference {
         let mut profile_logits = [0i32; NUM_PROFILES];
         profile_logits.copy_from_slice(&raw_out[..NUM_PROFILES]);
 
-        // Enforce hard physical masks directly on logits so impossible profiles never win
-        if ctx.pep_mode {
-            // Only strict In-Order profiles: S12 (11), hybrid_pep_morph (12), hybrid_inorder_gate (17)
-            for (idx, score) in profile_logits.iter_mut().enumerate() {
-                if !matches!(idx, 11 | 12 | 17) {
-                    *score -= 10_000;
+        // Enforce hard dynamic physical masks across all 18 profiles (12 base + 2 anchors + 4 live generative slots)
+        for (idx, score) in profile_logits.iter_mut().enumerate() {
+            let hp = if idx < 14 {
+                HybridProfile::from_profile_index(idx)
+            } else {
+                let raw = gen_slots[idx - 14];
+                if raw == 0 {
+                    HybridProfile::from_profile_index(idx)
+                } else {
+                    HybridProfile(raw).with_preset_id(idx as u8)
                 }
+            };
+            if ctx.pep_mode && !hp.is_pep_compatible() {
+                *score -= 10_000;
             }
-        }
-        if !ctx.has_tsopt {
-            // PAWS profiles require TSopt
-            for &idx in &[6usize, 14, 15, 17] {
-                profile_logits[idx] -= 5_000;
+            if !ctx.has_tsopt && hp.requires_tsopt() {
+                *score -= 5_000;
             }
-        }
-        if ctx.decoy_suppressed {
-            for &idx in &[0usize, 1, 2, 3, 4, 5, 16] {
-                profile_logits[idx] -= 2_500;
+            if ctx.decoy_suppressed && hp.uses_ttl_decoy() {
+                *score -= 2_500;
             }
         }
 
@@ -730,6 +739,7 @@ impl CompiledInt8Model {
     fn infer_from_atomic_bank(
         bank: &[AtomicU64; MODEL_PACKED_WORDS],
         ctx: &SocketContext,
+        gen_slots: &[u32; 4],
         rng_nonce: u64,
     ) -> NeuralInference {
         let x = &ctx.features;
@@ -787,7 +797,7 @@ impl CompiledInt8Model {
             *out_slot = ((lin_acc + res_acc) >> 6) + (b_out[i] as i32);
         }
 
-        Self::decode_inference(&raw_out, ctx, rng_nonce)
+        Self::decode_inference(&raw_out, ctx, gen_slots, rng_nonce)
     }
 }
 
@@ -797,6 +807,7 @@ pub struct NeuralEngine {
     banks: Box<[[AtomicU64; MODEL_PACKED_WORDS]; NUM_MODEL_BANKS]>,
     bank_seq: [AtomicU64; NUM_MODEL_BANKS],
     active_bank: AtomicUsize,
+    generative_slots: [AtomicU32; 4],
     bundle: Mutex<QuantizedModelBundle>,
     pub inferences_total: AtomicU64,
     pub hybrid_selections_total: AtomicU64,
@@ -818,10 +829,12 @@ impl NeuralEngine {
             Box::new(std::array::from_fn(|_| {
                 std::array::from_fn(|i| AtomicU64::new(packed[i]))
             }));
+        let init_slots = bundle.generative_slots;
         Self {
             banks,
             bank_seq: std::array::from_fn(|_| AtomicU64::new(0)),
             active_bank: AtomicUsize::new(0),
+            generative_slots: std::array::from_fn(|i| AtomicU32::new(init_slots[i])),
             bundle: Mutex::new(bundle),
             inferences_total: AtomicU64::new(0),
             hybrid_selections_total: AtomicU64::new(0),
@@ -830,8 +843,34 @@ impl NeuralEngine {
     }
 
     #[inline]
+    pub fn generative_slots_raw(&self) -> [u32; 4] {
+        [
+            self.generative_slots[0].load(Ordering::Relaxed),
+            self.generative_slots[1].load(Ordering::Relaxed),
+            self.generative_slots[2].load(Ordering::Relaxed),
+            self.generative_slots[3].load(Ordering::Relaxed),
+        ]
+    }
+
+    #[inline]
+    pub fn generative_profile_from_slots(slot_idx: usize, gen_slots: &[u32; 4]) -> HybridProfile {
+        let idx = slot_idx % NUM_PROFILES;
+        if idx < 14 {
+            HybridProfile::from_profile_index(idx)
+        } else {
+            let raw = gen_slots[idx - 14];
+            if raw == 0 {
+                HybridProfile::from_profile_index(idx)
+            } else {
+                HybridProfile(raw).with_preset_id(idx as u8)
+            }
+        }
+    }
+
+    #[inline]
     pub fn infer_hot(&self, ctx: &SocketContext, rng_nonce: u64) -> NeuralInference {
         self.inferences_total.fetch_add(1, Ordering::Relaxed);
+        let gen_slots = self.generative_slots_raw();
         let head = self.active_bank.load(Ordering::Acquire);
         for back in 0..NUM_MODEL_BANKS {
             let idx = head.wrapping_sub(back) & (NUM_MODEL_BANKS - 1);
@@ -839,7 +878,12 @@ impl NeuralEngine {
             if (s1 & 1) != 0 {
                 continue;
             }
-            let out = CompiledInt8Model::infer_from_atomic_bank(&self.banks[idx], ctx, rng_nonce);
+            let out = CompiledInt8Model::infer_from_atomic_bank(
+                &self.banks[idx],
+                ctx,
+                &gen_slots,
+                rng_nonce,
+            );
             std::sync::atomic::fence(Ordering::Acquire);
             if self.bank_seq[idx].load(Ordering::Relaxed) == s1 {
                 return out;
@@ -854,7 +898,7 @@ impl NeuralEngine {
                     .compile()
                     .expect("physics default model")
             })
-            .infer_hot(ctx, rng_nonce)
+            .infer_hot_with_slots(ctx, &gen_slots, rng_nonce)
     }
 
     pub fn load_from_path(&self, path: &Path) -> bool {
@@ -879,6 +923,19 @@ impl NeuralEngine {
         if incoming.version == 0 {
             incoming.version = guard.version.saturating_add(1);
         }
+        let defaults = default_generative_slots();
+        for (k, slot) in incoming.generative_slots.iter_mut().enumerate() {
+            if *slot == 0 {
+                *slot = defaults[k];
+            } else {
+                *slot = HybridProfile(*slot).with_preset_id((14 + k) as u8).0;
+            }
+        }
+        incoming.generative_slot_names = incoming
+            .generative_slots
+            .iter()
+            .map(|&raw| HybridProfile(raw).to_slug_string())
+            .collect();
         let compiled = incoming.compile()?;
 
         if let Some(path) = persist_path {
@@ -900,6 +957,9 @@ impl NeuralEngine {
             slot.store(val, Ordering::Relaxed);
         }
         self.bank_seq[next_bank].fetch_add(1, Ordering::Release);
+        for (k, &raw) in incoming.generative_slots.iter().enumerate() {
+            self.generative_slots[k].store(raw, Ordering::Relaxed);
+        }
         self.active_bank.store(next_bank, Ordering::Release);
 
         let out = incoming.clone();
@@ -919,11 +979,13 @@ impl NeuralEngine {
             generated_unix_ms: b.generated_unix_ms,
             trained_samples: b.trained_samples,
             etc_mimicry_score_pct: b.etc_mimicry_score_pct,
+            adversarial_risk_pct: b.adversarial_risk_pct,
             temperature_q6: b.temperature_q6,
             inferences_total: self.inferences_total.load(Ordering::Relaxed),
             hybrid_selections_total: self.hybrid_selections_total.load(Ordering::Relaxed),
             ensemble_rotations_total: self.ensemble_rotations_total.load(Ordering::Relaxed),
             profile_mimicry_pct: b.profile_mimicry_pct.clone(),
+            generative_slot_names: b.generative_slot_names.clone(),
         }
     }
 }
@@ -953,8 +1015,17 @@ mod tests {
         );
         let inf1 = engine.infer_hot(&ctx_no_tsopt, 0x1234_5678);
         assert!(inf1.profile_logits[6] < -1000);
-        assert!(inf1.profile_logits[14] < -1000);
+        assert!(inf1.profile_logits[14] < -1000); // gen_cg_rg_fp_psd requires TSopt
+        assert!(inf1.profile_logits[15] > 0); // gen_ms_rg_bt_psd is TSopt-free!
         assert!(inf1.profile_logits[4] > 0); // record_guillotine remains strong
+        let custom_tsopt_free = HybridProfile::from_name("gen_wc_rg_nd_psd").unwrap();
+        assert!(
+            inf1.score_hybrid(
+                custom_tsopt_free,
+                &engine.generative_slots_raw(),
+                &ctx_no_tsopt
+            ) > 0
+        );
 
         // 2. Carrier Split-TCP / LTE-PEP mode must strictly isolate In-Order profiles (`11`, `12`, `17`)
         let ctx_pep = SocketContext::build(

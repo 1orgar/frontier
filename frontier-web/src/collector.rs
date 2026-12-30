@@ -612,17 +612,43 @@ impl UpstreamCollector {
         let ml = self
             .analytics_json("GET", "/api/v1/ml/status", None)
             .unwrap_or(Value::Null);
+        let adversarial = self
+            .analytics_json("GET", "/api/v1/ml/adversarial", None)
+            .unwrap_or(Value::Null);
+        let correlations = self
+            .analytics_json("GET", "/api/v1/correlations", None)
+            .unwrap_or(Value::Null);
         Ok(serde_json::json!({
             "active": active,
             "decisions": decisions,
             "recommendations": recommendations,
             "config": config,
             "ml": ml,
+            "adversarial": adversarial,
+            "correlations": correlations,
         }))
     }
 
     pub fn analytics_ml_status(&self) -> Result<Value, (u16, String)> {
         self.analytics_json("GET", "/api/v1/ml/status", None)
+    }
+
+    pub fn analytics_ml_adversarial(&self, query: &str) -> Result<Value, (u16, String)> {
+        let path = if query.is_empty() {
+            "/api/v1/ml/adversarial".to_string()
+        } else {
+            format!("/api/v1/ml/adversarial?{query}")
+        };
+        self.analytics_json("GET", &path, None)
+    }
+
+    pub fn analytics_correlations(&self, query: &str) -> Result<Value, (u16, String)> {
+        let path = if query.is_empty() {
+            "/api/v1/correlations".to_string()
+        } else {
+            format!("/api/v1/correlations?{query}")
+        };
+        self.analytics_json("GET", &path, None)
     }
 
     pub fn analytics_ml_train_push(&self) -> Result<Value, (u16, String)> {

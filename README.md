@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="docs/assets/social-preview.png" alt="Frontier v1.2.1 — Active L3/L4 Network Perimeter Defense, Middlebox Resilience & Transport Session Integrity Engine" width="100%" />
+  <img src="docs/assets/social-preview.png" alt="Frontier v1.3.0 — Active L3/L4 Network Perimeter Defense, Generative 4-Phase Hybrids, Lossless PSD Shaping & Transport Session Integrity Engine" width="100%" />
 </p>
 
-<h1 align="center">Frontier v1.2.1</h1>
+<h1 align="center">Frontier v1.3.0</h1>
 
 <p align="center">
   <b>Active L3/L4 Network Perimeter Defense, 18-Profile Hybrid Ensemble Middlebox Resilience, Zero-Alloc Int8 ML, Read-Only MCP Telemetry &amp; Transport Session Integrity Engine for HAProxy (<code>NFQUEUE</code> + <code>SOCK_RAW</code> + <code>nftables</code> + <code>QUIC / HTTP/3</code> + <code>ClickHouse Native TCP</code> + <code>MCP</code>)</b>
@@ -30,11 +30,11 @@ The stack is composed of four isolated pure-Rust microservices:
 1. **`frontier` (data-plane engine, `:9104`)** — drops scanners and malformed probes in the Linux kernel **prior to `conntrack` state allocation**, orchestrates **18 adaptive L3/L4 shaping profiles (`S1–S12` + 6 4-phase hybrids)** with a deterministic Causal Escalation DAG, **4-tier QUIC stratification**, **Zero-Alloc `Int8 Residual NeuralEngine`**, and **24 transport anomaly detectors (`H1–H24`)** (**`0` heap allocations** on the hot packet path, `p50 ~ 417 ns`, `p99 ~ 2.4 µs`), hands verified connections over to the direct kernel **fast-path** (`ct_bypass_mark = 0x40000`) while maintaining a lifetime guard against forged `TCP RST / FIN` teardown packets, and writes segmented forensic passports (`seg-*.jsonl`) and reflex decisions (`dec-*.jsonl`).
 2. **[`frontier-analytics`](frontier-analytics/) (optional retrospective analytics daemon, `:9910`)** — ingests sealed `seg` / `dec` segments by `High-Water Mark (HWM)` into **ClickHouse over binary Native TCP (`:9000`)** with offline MaxMind `.mmdb` enrichment (`ASN`, `Country`, and parent `BGP` supernet prefix), serves a Query-Driven investigation API (`0` background `SELECT` polling), decodes carrier `HMM + Viterbi` transit regimes, trains `Int8` weights online, and synthesizes a **3-Level Cross-ASN Weighted Ensemble Playbook**.
 3. **[`frontier-web`](frontier-web/) (control plane & BFF console, `:9900`)** — responsive desktop and mobile PWA console with **OIDC / SSO (`Authorization Code + PKCE S256`)**, `HS256 JWT`, **4-tier RBAC (`admin` / `editor` / `viewer` / `none` Access-Restricted overlay)**, automatic browser-locale detection (**`EN` default** + `RU`), real-time Retina oscillograms over `SSE`, byte-level `Packet X-Ray`, kernel firewall control, and conditional ClickHouse Analytics & Playbook views.
-4. **[`frontier-mcp`](frontier-mcp/) (optional Read-Only Model Context Protocol server, `:9920` / `--stdio`)** — exposes pre-aggregated operational intelligence across **6 `readOnlyHint: true` MCP tools**, 3 prompts, and 2 resources over MCP **`Streamable HTTP` (`POST /mcp` + `MCP-Session-Id`)** and `--stdio` to AI assistants (Antigravity, Claude Desktop / Claude Code, Cursor, MCP Inspector) with automatic Subscriber-vs-Scanner Win-Rate separation, check-to-check telemetry deltas, constant-time Bearer/`X-API-Key` auth, and progressive IP brute-force lockout (`AuthBruteForceGuard`, `HTTP 429` + `Retry-After`).
+4. **[`frontier-mcp`](frontier-mcp/) (optional Read-Only Model Context Protocol server, `:9920` / `--stdio`)** — exposes pre-aggregated operational intelligence across **9 `readOnlyHint: true` MCP tools**, 4 prompts, and 3 resources over MCP **`Streamable HTTP` (`POST /mcp` + `MCP-Session-Id`)** and `--stdio` to AI assistants (Antigravity, Claude Desktop / Claude Code, Cursor, MCP Inspector) with automatic Subscriber-vs-Scanner Win-Rate separation, carrier root-cause diagnosis & timeline spike detection, check-to-check telemetry deltas, constant-time Bearer/`X-API-Key` auth, and progressive IP brute-force lockout (`AuthBruteForceGuard`, `HTTP 429` + `Retry-After`).
 
 ---
 
-## Management Console `frontier-web` (`v1.2.1`)
+## Management Console `frontier-web` (`v1.3.0`)
 
 | Node Overview, Real-Time Oscilloscope, 18 Profiles (`S1–S12 + 6 Hybrids`) & 24 Detectors (`H1–H24`) | Live Byte-Level Handshake Segmentation (`Packet X-Ray`) |
 | :---: | :---: |
@@ -50,13 +50,15 @@ The stack is composed of four isolated pure-Rust microservices:
 
 ---
 
-## Core Security & Transport Subsystems (`v1.2.1`)
+## Core Security & Transport Subsystems (`v1.3.0`)
 
-### 0. `v1.2.1` Highlights: Read-Only `frontier-mcp` Intelligence Server, Softmax Canary & 4-Phase Hybrid Balancing
+### 0. `v1.3.0` Highlights: Generative 4-Phase Hybrids, Lossless `PSD` Histogram Shaping, Cross-ASN Correlation, Temporal Drift & 9-Tool Forensics MCP
 
-- **Read-Only `frontier-mcp` Server (`:9920` Streamable HTTP & `--stdio`) + Brute-Force Lockout (`HTTP 429`)**: Standalone zero-capability Rust microservice allowing LLM agents to query executive status briefings, per-carrier `ASN` SLA & Viterbi regimes, forensic target drill-downs, `Int8 ML` vs. Playbook diffs, `nftables` perimeter shield digests, and `Packet X-Ray` traces without SSH host access or state-mutation risk, hardened with progressive IP lockout (`5` auth failures in `60s` -> `900s` `2x` backoff up to `24h` with right-to-left `X-Forwarded-For` anti-spoofing).
-- **Softmax / Boltzmann Canary & Anti-Monoculture 6-Hybrid Balancing (`v1.2.1`)**: Replaces greedy `argmax` Canary probing with zero-alloc Softmax/Boltzmann ticket sampling across all physically compatible profiles outside the active `Top-3` ensemble, equalizes 4-phase hybrid physics priors (`Neuron 2/3/4`, including `TSopt`-free Windows `hybrid_stealth_h2` & `hybrid_ix_guillotine`), distributes companion hybrids across independent ASNs via deterministic FNV-1a ring rotation, enforces Viterbi regime-specialist hybrid injection, and bounds online `Int8` bias drift against winner-take-all feedback loops.
-- **4-Phase Composable Hybrid Profiles (`HybridProfile(u32)`, `18` Total Profiles)**: Decomposes transport shaping into four independent stages (`Inbound SYN+ACK/ClientHello`, `ServerHello + CCS`, `Decoy/Control`, `Post-Handshake 24..128 KiB Burst`) plus `InorderJitterMorph` (100% strictly ascending `TCP SEQ` prime-length morphing for `Split-TCP PEP` paths), adding 6 canonical hybrids (`hybrid_pep_morph`, `hybrid_ix_guillotine`, `hybrid_cpe_shield`, `hybrid_cascade_paws`, `hybrid_stealth_h2`, `hybrid_inorder_gate`) with Phase-Targeted Causal Repair.
+- **Generative 4-Phase Hybrids (`gen_<p1>_<p2>_<d>_<p4>`, `18` Active Profiles)**: Retains the `2` topological static anchors (`hybrid_pep_morph` for `H12 Split-TCP PEP` and `hybrid_ix_guillotine` for `H14 Short-IX`) while replacing the `4` fixed static hybrids with dynamically evolved 4-phase generative profiles synthesized from per-phase residuals, `HHI` diversity, and Adversarial Simulation (`0 B` hot-path heap allocations via stack-encoded `HybridProfile::write_slug` and dynamic `Int8` physical masking).
+- **Lossless L3/L4 Byte Budget / Packet Size Distribution (`PSD`) Shaping (`PostHsMode::PsdHistogramMorph`, `psd`)**: Non-invasively projects outbound post-handshake TCP segment boundaries onto a trimodal empirical CDN/HTTP-2 packet-size histogram (`[61..137 B]` control frames, `[223..509 B]` header/API blocks, `[643..1187 B]` media chunks) with `0` TLS AEAD payload modifications.
+- **Dual-Plane `Temporal Drift` & Closed-Loop `Adversarial Statistical Simulator` (`/api/v1/ml/adversarial`)**: Combines inter-flow golden-ratio Weyl drift on `MicroKnobs` & co-optimal ensemble rotation with intra-flow `16 KiB` epoch boundary shifts, audited continuously by an internal 4-detector statistical traffic simulator (`PSD` KL-divergence, lag-1 autocorrelation / `HHI`, narrow-window retransmission side-channels, and `H14/H21` TTL leakage) feeding direct penalty gradients into `train_quantized_neural_model`.
+- **`Cross-ASN & Per-BGP Signature Correlation` (`/api/v1/correlations`) & Regional `(ASN, BGP)` `HMM + Viterbi`**: Detects synchronized middlebox waves (`ΔTTL` injector clusters, `byte_budget_freeze` thresholds, `H14` decoy overreach, `TLS ECH` interference, narrow `SYN+ACK <= 12 B` drops) across `>= 2` carriers or `>= 2` BGP supernets for proactive Playbook cross-immunization, while isolating regional `(ASN, BGP Supernet)` Viterbi trellises, capping single-IP parallel browser socket burst cascades (`250 ms` dedup), and explicitly separating **Pre-SNI Transport Loss** from **Target-SNI TLS Win-Rate**.
+- **9-Tool Read-Only `frontier-mcp` Server (`:9920` Streamable HTTP & `--stdio`) + Brute-Force Lockout (`HTTP 429`)**: Standalone zero-capability Rust microservice exposing 9 forensic & SLA tools (`frontier_status_briefing`, `frontier_carrier_sla`, `frontier_investigate_target`, `frontier_ml_and_playbook`, `frontier_perimeter_shield`, `frontier_packet_xray`, `frontier_root_cause_diagnosis`, `frontier_timeline_anomalies`, `frontier_compare_profiles`), 4 prompts, and 3 resources, hardened with progressive IP lockout (`5` auth failures in `60s` -> `900s` `2x` backoff up to `24h`).
 - **Weighted Strategy Ensembles (`Top-3 + Canary`) & Dynamic `MicroKnobs(u64)`**: Replaces single-profile monoculture in `PlaybookRule` with weighted co-optimal ensembles, instant soft-failover against 6-hour local vetoes, and per-socket micro-parameter calibration (`SYN+ACK` window, RTT-scaled `MicroPacer`, `32/64/128 KiB` budget, decoy TTL margin, SNI offset) audited via `knobs_digest` in ClickHouse.
 - **Zero-Alloc `Int8 Residual NeuralEngine` (`< 120 ns`, `1.5 KiB` in L1 Cache)**: Quantized residual MLP (`0` heap allocations on the packet path) scored per socket context, trained online from ClickHouse with L2 shrinkage toward domain physics and audited by an Adversarial `Encrypted Traffic Classification (ETC)` Mimicry Discriminator (`HHI` dispersion + retransmission entropy).
 - **`HMM + Viterbi` Carrier Transit Regime & Change-Point Decoder**: 6-state log-space Viterbi trellis per `ASN` / `BGP` supernet that absorbs isolated LTE radio drops while pinpointing exact policy `change-point` timestamps to truncate stale history during Playbook and ML synthesis.
@@ -176,7 +178,7 @@ All four containers (`frontier`, `frontier-analytics`, `frontier-web`, `frontier
 ### Core Data-Plane `frontier` (`:9104`)
 | Method & Path | Description |
 | :--- | :--- |
-| `GET /healthz` | Daemon status, version `1.2.1`, `active_flows`, `rst_guards_active`, `active_bans`, `ram_patched`, and `nft_table_present` |
+| `GET /healthz` | Daemon status, version `1.3.0`, `active_flows`, `rst_guards_active`, `active_bans`, `ram_patched`, and `nft_table_present` |
 | `GET /metrics` | Prometheus metrics (`frontier_*`, covering all 12 base + 6 hybrid profiles, 4 QUIC strata, and 24 `H1–H24` detectors) |
 | `GET /api/v1/stats` | Full JSON snapshot of packet counters, all 18 profiles (`S1–S12` + 6 hybrids), `MicroPacer`, 4-tier `QUIC`, and 24 anomaly counters |
 | `GET /api/v1/heuristics` | Interference index (`0..2`), Playbook version/rule count, top `/24` & `/48` subnets (`active_hybrid`, IP/OS/RTT), `NeuralEngine` stats, and event feed |
@@ -206,7 +208,7 @@ All four containers (`frontier`, `frontier-analytics`, `frontier-web`, `frontier
 ### Read-Only MCP Telemetry Server `frontier-mcp` (`:9920` & `--stdio`)
 | Transport / Endpoint | Description |
 | :--- | :--- |
-| `POST /mcp` (`DELETE /mcp`) | MCP `Streamable HTTP` JSON-RPC 2.0 endpoint (`MCP-Session-Id`, constant-time `Bearer` / `X-API-Key`, `Origin` guard, and `HTTP 429` `AuthBruteForceGuard`) exposing 6 `readOnlyHint: true` tools (`frontier_status_briefing`, `frontier_carrier_sla`, `frontier_investigate_target`, `frontier_ml_and_playbook`, `frontier_perimeter_shield`, `frontier_packet_xray`), 3 prompts, and 2 resources |
+| `POST /mcp` (`DELETE /mcp`) | MCP `Streamable HTTP` JSON-RPC 2.0 endpoint (`MCP-Session-Id`, constant-time `Bearer` / `X-API-Key`, `Origin` guard, and `HTTP 429` `AuthBruteForceGuard`) exposing 9 `readOnlyHint: true` tools (`frontier_status_briefing`, `frontier_carrier_sla`, `frontier_investigate_target`, `frontier_ml_and_playbook`, `frontier_perimeter_shield`, `frontier_packet_xray`, `frontier_root_cause_diagnosis`, `frontier_timeline_anomalies`, `frontier_compare_profiles`), 4 prompts, and 3 resources |
 | `GET /healthz` | Daemon readiness, active MCP session count, and `auth_guard` brute-force lockout counters |
 | `frontier-mcp --stdio` | Line-delimited JSON-RPC 2.0 stdio transport for local IDE / CLI MCP hosts |
 

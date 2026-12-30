@@ -50,7 +50,7 @@
   "annotations": {
     "list": []
   },
-  "description": "Frontier v1.2.1 — Active L3/L4 Network Perimeter Defense, 18-Profile Hybrid Ensemble Middlebox Resilience, 4-Tier QUIC & Session Integrity Dashboard",
+  "description": "Frontier v1.3.0 — Active L3/L4 Network Perimeter Defense, Generative 4-Phase Hybrids, Lossless PSD Shaping, Cross-ASN Correlation, 4-Tier QUIC & Session Integrity Dashboard",
   "editable": true,
   "fiscalYearStartMonth": 0,
   "graphTooltip": 1,
@@ -70,7 +70,7 @@
       },
       "options": {
         "mode": "markdown",
-        "content": "### **FRONTIER `v1.2.1`** · Active L3/L4 Network Perimeter Defense, Middlebox Resilience & Session Integrity\n> **18 Adaptive L3/L4 Shaping Profiles (`S1–S12` + 6 4-Phase Hybrids + Causal DAG + Weighted Ensembles + Zero-Alloc Int8 ML)** · **4-Tier QUIC / HTTP/3 Shield (`UDP :443`)** · **Pre-Conntrack `nftables` Shield (`@ban_ips` / `@ban_cidrs`)** · **24 Transport Anomaly Detectors `H1–H24`** · **`0` Heap Allocs/Packet**"
+        "content": "### **FRONTIER `v1.3.0`** · Active L3/L4 Network Perimeter Defense, Middlebox Resilience & Session Integrity\n> **18 Adaptive L3/L4 Shaping Profiles (`S1–S12` + 2 Anchors + 4 Generative Hybrids + Lossless `PSD` Shaping + Temporal Drift + Zero-Alloc Int8 ML)** · **4-Tier QUIC / HTTP/3 Shield (`UDP :443`)** · **Pre-Conntrack `nftables` Shield (`@ban_ips` / `@ban_cidrs`)** · **24 Transport Anomaly Detectors `H1–H24`** · **`0` Heap Allocs/Packet**"
       }
     },
     {
@@ -2150,7 +2150,7 @@
     ]
   },
   "timezone": "browser",
-  "title": "Frontier v1.2.1 · L3/L4 Perimeter Defense & Transport Session Integrity",
+  "title": "Frontier v1.3.0 · L3/L4 Perimeter Defense & Transport Session Integrity",
   "uid": "frontier-perimeter-v110",
   "version": 2
 }

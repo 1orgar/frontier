@@ -1,4 +1,4 @@
-# Технический доклад: Архитектура защиты периметра, 18-профильной гибридной устойчивости к транзитным узлам, Zero-Alloc Int8 ML, Read-Only MCP-аналитики и ClickHouse — Frontier v1.2.1
+# Технический доклад: Архитектура защиты периметра, генеративной 4-фазной гибридной устойчивости, Lossless PSD-шейпинга, Zero-Alloc Int8 ML, Read-Only MCP-аналитики и ClickHouse — Frontier v1.3.0
 
 > **Язык:** [English](FRONTIER_REPORT.md) · **Русский**
 
@@ -23,7 +23,7 @@
 - **`frontier`** работает в едином сетевом неймспейсе с HAProxy (`network_mode: "service:haproxy"`, только `CAP_NET_ADMIN` и `CAP_NET_RAW`), управляет собственной таблицей `table ip/ip6 frontier` (никогда не вызывая `flush ruleset`) и пишет атомарно ротируемые сегменты `seg-*.jsonl` / `dec-*.jsonl`.
 - **`frontier-analytics`** (`0` Linux capabilities) по `High-Water Mark` читает только запечатанные сегменты, обогащает IP через локальные базы MaxMind `.mmdb` (`ASN`, `Country`, родительский `BGP`-супернет), загружает блоки в **ClickHouse (`:9000` Native TCP)**, декодирует режимы провайдеров `HMM + Viterbi`, формирует 3-уровневый ансамблевый `playbook.json` (с FNV-1a ротацией гибридных компаньонов по независимым `ASN` и обязательной инъекцией профильного гибрида режима Витерби) и регламентно переобучает антимонокультурно регуляризованную `Int8`-нейросеть (`neural-model.json`).
 - **`frontier-web`** (`0` Linux capabilities) выступает защищённым **OIDC (PKCE S256) / HS256 JWT + 4-уровневым RBAC (`admin` / `editor` / `viewer` / `none`)** BFF-контроллером со 100% оффлайн `.mmdb` GeoIP (`mtime` hot-reload), `SSE`-стримом и автовыбором локали `EN` / `RU` по региону браузера (`EN` по умолчанию).
-- **`frontier-mcp`** (`0` Linux capabilities) предоставляет строго **Read-Only** сервис Model Context Protocol (`Streamable HTTP` `POST /mcp` на `:9920` + `--stdio`): 6 `readOnlyHint: true` инструментов, 3 промпта, 2 ресурса, автоотделение абонентского `Win-Rate` от шума сканеров, расчёт дельт между проверками и прогрессивная блокировка IP при подборе токена (`AuthBruteForceGuard`, `HTTP 429` + `Retry-After`).
+- **`frontier-mcp`** (`0` Linux capabilities) предоставляет строго **Read-Only** сервис Model Context Protocol (`Streamable HTTP` `POST /mcp` на `:9920` + `--stdio`): 9 `readOnlyHint: true` инструментов (включая автоматический root-cause анализ инцидентов и таймлайн деградаций), 4 промпта, 3 ресурса, автоотделение абонентского `Win-Rate` от шума сканеров, расчёт дельт между проверками и прогрессивная блокировка IP при подборе токена (`AuthBruteForceGuard`, `HTTP 429` + `Retry-After`).
 
 ```mermaid
 flowchart LR
@@ -68,7 +68,7 @@ flowchart LR
 
 ## 2. 18 профилей шейпинга L3/L4 (`S1–S12` + 6 4-фазных гибридов), `Int8 ML` и граф каузальной эскалации
 
-В `src/polymorph.rs` реализовано 12 ортогональных базовых профилей (`S1–S12`) и 4-фазная композитная декомпозиция тракта (`HybridProfile(u32)`: `Фаза I Inbound SYN+ACK/ClientHello`, `Фаза II ServerHello + CCS`, `Фаза III Decoy/Control`, `Фаза IV Post-Handshake 24..128 КиБ`), формирующая 6 канонических гибридов (`hybrid_pep_morph`, `hybrid_ix_guillotine`, `hybrid_cpe_shield`, `hybrid_cascade_paws`, `hybrid_stealth_h2`, `hybrid_inorder_gate`), режим `InorderJitterMorph` (100% строго восходящий `TCP SEQ` с нарезкой по простым длинам для `Split-TCP PEP`) и динамические `MicroKnobs(u64)`, оцениваемые за `< 120 нс` в `src/neural.rs` (`Int8 Residual MLP`, 4-банковый lock-free `seqlock`, `0` `unsafe`, `0` аллокаций в куче):
+В `src/polymorph.rs` реализовано 12 ортогональных базовых профилей (`S1–S12`) и 4-фазная композитная декомпозиция тракта (`HybridProfile(u32)`: `Фаза I Inbound SYN+ACK/ClientHello`, `Фаза II ServerHello + CCS`, `Фаза III Decoy/Control`, `Фаза IV Post-Handshake 24..128 КиБ`), объединяющая `2` топологических статических якоря (`hybrid_pep_morph`, `hybrid_ix_guillotine`) и `4` динамически порождаемых **генеративных 4-фазных гибрида (`gen_<p1>_<p2>_<d>_<p4>`)**, режим **`PsdHistogramMorph` (`psd`)** тримодального CDN/HTTP-2 шейпинга распределения размеров пакетов (`0` изменений AEAD-шифротекста), режим **`InorderJitterMorph` (`ijm`)** строго восходящего `TCP SEQ` для `Split-TCP PEP`, двухконтурный **Temporal Drift** (дрейф Вейля + смена эпох каждые `16 КиБ`) и динамические `MicroKnobs(u64)`, оцениваемые за `< 120 нс` в `src/neural.rs` (`Int8 Residual MLP`, 4-банковый lock-free `seqlock`, `0` `unsafe`, `0` аллокаций в куче):
 - **Базовые out-of-order и SACK-профили (`S1–S4`)**: `single_hole`, `disorder_reverse`, `dual_hole`, `multi_slice`.
 - **Структурные TLS- и тайминг-профили (`S5–S8`)**:
   - `S5: record_guillotine` — нарезает коалесцированный полёт `ServerHello + CCS + EncryptedExtensions + Certificate` строго по `5 Б` заголовкам каждой TLS-записи в шахматном порядке;
@@ -121,12 +121,12 @@ flowchart LR
 
 ---
 
-## 5. Итоговый аудит качества, безопасности и покрытия (`v1.2.1`)
+## 5. Итоговый аудит качества, безопасности и покрытия (`v1.3.0`)
 
-- **Форматирование и строгий Clippy (`-D warnings`)**: **`0` предупреждений** во всех четырёх крейтах (`frontier`, `frontier-analytics`, `frontier-web`, `frontier-mcp`), проверены `node --check static/app.js`, 100% полнота словарей локализации `EN`/`RU`, 4-уровневый RBAC (`admin` / `editor` / `viewer` / `none`), защита от SSRF/PROXY/OIDC-спуфинга, прогрессивная блокировка брутфорса MCP (`HTTP 429` + `Retry-After`), Softmax Canary балансировка 6 гибридов и JSON-схема дашборда Grafana.
+- **Форматирование и строгий Clippy (`-D warnings`)**: **`0` предупреждений** во всех четырёх крейтах (`frontier`, `frontier-analytics`, `frontier-web`, `frontier-mcp`), проверены `node --check static/app.js`, 100% полнота словарей локализации `EN`/`RU`, 4-уровневый RBAC (`admin` / `editor` / `viewer` / `none`), защита от SSRF/PROXY/OIDC-спуфинга, прогрессивная блокировка брутфорса MCP (`HTTP 429` + `Retry-After`) + 9 форензик-инструментов, генеративные 4-фазные гибриды + Lossless `PSD`-шейпинг + Cross-ASN корреляция + Adversarial Simulation и JSON-схема дашборда Grafana.
 - **Hot-Path Zero-Alloc бенчмарк (`tests/zero_alloc_and_perf.rs`, `--release`)**: строго **`0` аллокаций в куче** на пакетном тракте.
 - **Покрытие кода тестами (`cargo llvm-cov --summary-only --fail-under-lines 90`)**:
   - **`frontier`**: **`>= 91.3%` Lines**
-  - **`frontier-analytics`**: **`>= 91.4%` Lines**
-  - **`frontier-mcp`**: **`>= 91.1%` Lines**
-  - **`frontier-web`**: **`>= 90.8%` Lines**
+  - **`frontier-analytics`**: **`>= 90.7%` Lines**
+  - **`frontier-mcp`**: **`>= 90.7%` Lines**
+  - **`frontier-web`**: **`>= 90.5%` Lines**

@@ -1,4 +1,4 @@
-# Step-by-Step Deployment Guide: Frontier v1.2.1 with HAProxy 3.2, ClickHouse, MCP & Docker Compose
+# Step-by-Step Deployment Guide: Frontier v1.3.0 with HAProxy 3.2, ClickHouse, MCP & Docker Compose
 
 > **Language:** **English** · [Русский](INSTALL_HAPROXY_DOCKER.ru.md)
 
@@ -11,7 +11,7 @@ Architecture overview:
 - **`frontier`** shares HAProxy's network namespace (`network_mode: "service:haproxy"`), manages an isolated `nftables` table (`table ip frontier` **without touching the host's global ruleset**), drops scanners pre-`conntrack`, orchestrates **18 L3/L4 traffic shaping profiles (`S1–S12` + 6 4-phase hybrids)** with a Causal Escalation DAG, **4-tier QUIC stratification**, **Zero-Alloc `Int8 Residual NeuralEngine`**, and **24 transport anomaly detectors (`H1–H24`)**, offloads verified streams to the kernel fast-path (`ct mark |= 0x40000`), and spools forensic segments `seg-*.jsonl` / `dec-*.jsonl`.
 - **`frontier-analytics`** (`172.28.0.13:9910`, optional) ingests sealed segments by `HWM` into **ClickHouse Native TCP (`:9000`)**, enriches IPs offline via `.mmdb` databases (`ASN`, country, parent `BGP` prefix), decodes **`HMM + Viterbi`** carrier regimes, synthesizes the **3-Level Weighted Ensemble Strategy Playbook**, and automatically retrains/pushes `Int8` neural weights.
 - **`frontier-web`** (`172.28.0.12`, bound to `127.0.0.1:9900`) provides the **OIDC (PKCE S256) / HS256 JWT + 4-Tier RBAC (`admin` / `editor` / `viewer` / `none`)** operator console (Retina oscilloscopes over `SSE`, Packet X-Ray, ClickHouse Analytics + Playbook + ML, Kernel Shield, and hot RAM calibration) with 100% offline `.mmdb` GeoIP and automatic browser-region **`EN` / `RU` localization (`EN` default)**.
-- **`frontier-mcp`** (`172.28.0.14`, bound to `127.0.0.1:9920`, optional) provides the **Read-Only Model Context Protocol (`Streamable HTTP` `POST /mcp` + `--stdio`)** server for AI assistants (6 `readOnlyHint: true` tools, 3 prompts, 2 resources) with automatic Subscriber-vs-Scanner Win-Rate separation, check-to-check telemetry deltas, and progressive IP brute-force lockout (`HTTP 429` + `Retry-After`).
+- **`frontier-mcp`** (`172.28.0.14`, bound to `127.0.0.1:9920`, optional) provides the **Read-Only Model Context Protocol (`Streamable HTTP` `POST /mcp` + `--stdio`)** server for AI assistants (9 `readOnlyHint: true` tools, 4 prompts, 3 resources) with automatic Subscriber-vs-Scanner Win-Rate separation, automated carrier root-cause diagnosis, check-to-check telemetry deltas, and progressive IP brute-force lockout (`HTTP 429` + `Retry-After`).
 
 ---
 
@@ -158,4 +158,4 @@ docker compose up -d --build
   docker exec haproxy haproxy -c -f /usr/local/etc/haproxy/haproxy.cfg && \
   docker kill -s USR2 haproxy
   ```
-- **Prometheus & Grafana**: scrape `:9104/metrics` with `Authorization: Bearer <FRONTIER_API_TOKEN>` and import [`deploy/grafana/frontier-dashboard.json`](../deploy/grafana/frontier-dashboard.json) (`v1.2.1`, covering all 18 profiles `S1–S12 + 6 hybrids`, 4-tier QUIC, and 24 detectors `H1–H24`).
+- **Prometheus & Grafana**: scrape `:9104/metrics` with `Authorization: Bearer <FRONTIER_API_TOKEN>` and import [`deploy/grafana/frontier-dashboard.json`](../deploy/grafana/frontier-dashboard.json) (`v1.3.0`, covering all 18 profiles `S1–S12 + 2 anchors + 4 generative hybrids`, 4-tier QUIC, and 24 detectors `H1–H24`).

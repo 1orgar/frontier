@@ -862,6 +862,48 @@ fn handle_conn(
                         )
                     }
                 },
+                ("GET", "/api/analytics/ml/adversarial") => {
+                    match collector.analytics_ml_adversarial(&req.query) {
+                        Ok(res) => write_resp(
+                            &mut stream,
+                            200,
+                            "application/json",
+                            None,
+                            &serde_json::to_vec(&res).unwrap_or_default(),
+                        ),
+                        Err((code, msg)) => {
+                            let err = serde_json::json!({ "error": msg });
+                            write_resp(
+                                &mut stream,
+                                code,
+                                "application/json",
+                                None,
+                                &serde_json::to_vec(&err).unwrap_or_default(),
+                            )
+                        }
+                    }
+                }
+                ("GET", "/api/analytics/correlations") => {
+                    match collector.analytics_correlations(&req.query) {
+                        Ok(res) => write_resp(
+                            &mut stream,
+                            200,
+                            "application/json",
+                            None,
+                            &serde_json::to_vec(&res).unwrap_or_default(),
+                        ),
+                        Err((code, msg)) => {
+                            let err = serde_json::json!({ "error": msg });
+                            write_resp(
+                                &mut stream,
+                                code,
+                                "application/json",
+                                None,
+                                &serde_json::to_vec(&err).unwrap_or_default(),
+                            )
+                        }
+                    }
+                }
                 ("POST" | "PUT", "/api/analytics/ml/train-push") => {
                     match collector.analytics_ml_train_push() {
                         Ok(res) => {
@@ -1174,7 +1216,9 @@ fn required_rbac_role(method: &str, path: &str, body: &[u8]) -> RbacRole {
         | ("POST", "/api/analytics/query")
         | ("POST", "/api/analytics/export")
         | ("GET", "/api/analytics/playbook")
+        | ("GET", "/api/analytics/correlations")
         | ("GET", "/api/analytics/ml/status")
+        | ("GET", "/api/analytics/ml/adversarial")
         | ("GET", "/api/forensics/export") => RbacRole::Viewer,
 
         // Operational NetOps actions (IP/CIDR bans, Playbook apply/config, HWM sync, NeuralEngine train-push)

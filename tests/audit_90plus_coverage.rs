@@ -3862,9 +3862,9 @@ fn test_v1_2_hybrid_ensembles_neural_api_and_pre_3whs_scanner_immunity() {
     let _ = engine.forensics.flush_pending(&f_cfg);
     let exported = String::from_utf8(engine.forensics.export_jsonl(&f_cfg, 32, true)).unwrap();
     assert!(
-        exported.contains("\"strategy\":\"hybrid_inorder_gate\"")
+        exported.contains("\"strategy\":\"gen_wc_ir_fp_ijm\"")
             && exported.contains("\"kind\":\"spoofed_rst\""),
-        "hybrid failure must attribute exact hybrid profile in forensics, got:\n{exported}"
+        "hybrid failure must attribute exact generative hybrid slug in forensics, got:\n{exported}"
     );
 
     // 7. Playbook TTL refresh when `ensemble` weights change while `preferred_strategy` stays identical:
@@ -5325,14 +5325,14 @@ fn test_security_and_logic_audit_regressions_all_fixes() {
                 &neural,
                 1_000 + i,
             );
-            let name = hp.as_str();
-            if name.starts_with("hybrid_") {
+            let name = hp.to_slug_string();
+            if name.starts_with("hybrid_") || name.starts_with("gen_") {
                 tsopt_hybrids.insert(name);
             }
         }
         assert!(
             tsopt_hybrids.len() >= 3,
-            "Softmax Canary on TSopt+H2 sockets must explore >=3 distinct 4-phase hybrids instead of collapsing onto hybrid_cpe_shield; got: {:?}",
+            "Softmax Canary on TSopt+H2 sockets must explore >=3 distinct 4-phase hybrids (anchors + generative); got: {:?}",
             tsopt_hybrids
         );
 
@@ -5350,25 +5350,22 @@ fn test_security_and_logic_audit_regressions_all_fixes() {
                 &neural,
                 2_000 + i,
             );
-            let name = hp.as_str();
+            let name = hp.to_slug_string();
             assert!(
                 !matches!(
-                    name,
-                    "hybrid_cpe_shield"
-                        | "hybrid_cascade_paws"
-                        | "hybrid_inorder_gate"
-                        | "paws_teardown"
+                    name.as_str(),
+                    "gen_cg_rg_fp_psd" | "gen_wc_cg_fp_jm" | "gen_wc_ir_fp_ijm" | "paws_teardown"
                 ),
                 "Windows socket without TSopt must never select PAWS profile `{name}`"
             );
-            if name.starts_with("hybrid_") {
+            if name.starts_with("hybrid_") || name.starts_with("gen_") {
                 win_hybrids.insert(name);
             }
         }
         assert!(
-            win_hybrids.contains("hybrid_stealth_h2")
+            win_hybrids.contains("gen_ms_rg_bt_psd")
                 || win_hybrids.contains("hybrid_ix_guillotine"),
-            "Windows no-TSopt Softmax Canary must explore TSopt-free hybrids (hybrid_stealth_h2 / hybrid_ix_guillotine); got: {:?}",
+            "Windows no-TSopt Softmax Canary must explore TSopt-free hybrids (gen_ms_rg_bt_psd / hybrid_ix_guillotine); got: {:?}",
             win_hybrids
         );
     }

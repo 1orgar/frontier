@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="docs/assets/social-preview.png" alt="Frontier v1.2.1 — Система активной защиты сетевого периметра L3/L4, устойчивости к транзитным узлам и целостности транспортных сессий" width="100%" />
+  <img src="docs/assets/social-preview.png" alt="Frontier v1.3.0 — Система активной защиты сетевого периметра L3/L4, генеративных 4-фазных гибридов, PSD-шейпинга и целостности транспортных сессий" width="100%" />
 </p>
 
-<h1 align="center">Frontier v1.2.1</h1>
+<h1 align="center">Frontier v1.3.0</h1>
 
 <p align="center">
   <b>Система активной защиты сетевого периметра L3/L4, 18-профильной гибридной устойчивости к транзитным middlebox-узлам (Middlebox Resilience), Zero-Alloc Int8 ML, Read-Only MCP-аналитики и целостности транспортных сессий для HAProxy (<code>NFQUEUE</code> + <code>SOCK_RAW</code> + <code>nftables</code> + <code>QUIC / HTTP/3</code> + <code>ClickHouse Native TCP</code> + <code>MCP</code>)</b>
@@ -30,11 +30,11 @@
 1. **`frontier` (ядро обработки трафика, `:9104`)** — отсекает сканеры и невалидные зонды на уровне ядра Linux **до создания записей `conntrack`**, управляет **18 адаптивными профилями L3/L4-шейпинга (`S1–S12` + 6 4-фазных гибридов)** с каузальным графом эскалации, **4-уровневой стратификацией QUIC**, **Zero-Alloc `Int8 Residual NeuralEngine`** и **24 детекторами транспортных аномалий (`H1–H24`)** (**`0` аллокаций в куче** на горячем пути, `p50 ~ 417 нс`, `p99 ~ 2.4 мкс`), после чего переводит верифицированное соединение в прямой ядерный **fast-path** (`ct_bypass_mark = 0x40000`), сохраняя пожизненный страж от спуфинга `TCP RST / FIN` и записывая ротируемые сегменты форензики (`seg-*.jsonl`) и решений рефлекса (`dec-*.jsonl`).
 2. **[`frontier-analytics`](frontier-analytics/README.ru.md) (опциональный сервис ретроспективной аналитики, `:9910`)** — регламентно загружает запечатанные сегменты `seg` / `dec` по `High-Water Mark (HWM)` в **ClickHouse по бинарному Native TCP (`:9000`)** с оффлайн-обогащением `ASN`, `Country` и реального родительского `BGP`-префикса из локальных `.mmdb`, предоставляет Query-Driven API расследований (`0` фоновых `SELECT`-запросов), декодирует транзитные режимы `HMM + Viterbi`, обучает `Int8`-нейросеть и синтезирует **3-уровневый Cross-ASN Playbook ансамблей**.
 3. **[`frontier-web`](frontier-web/README.ru.md) (веб-консоль управления и BFF, `:9900`)** — адаптивная десктопная и мобильная PWA-консоль с поддержкой **OIDC / SSO (`Authorization Code + PKCE S256`)**, `HS256 JWT`, **4-уровневого RBAC (`admin` / `editor` / `viewer` / заглушка «Нет доступа» для пользователей без роли)**, автоопределением языка по региону браузера (`EN` по умолчанию + `RU`), осциллограммами реального времени через `SSE`, побайтовым рентгеном рукопожатий (`Packet X-Ray`), управлением ядерным щитом и условным разделом «Аналитика».
-4. **[`frontier-mcp`](frontier-mcp/README.ru.md) (опциональный Read-Only MCP-сервер телеметрии, `:9920` / `--stdio`)** — предоставляет агрегированную оперативную аналитику через **6 `readOnlyHint: true` MCP-инструментов**, 3 промпта и 2 ресурса по протоколу **`Streamable HTTP` (`POST /mcp` + `MCP-Session-Id`)** и `--stdio` для LLM-ассистентов (Antigravity, Claude Desktop / Claude Code, Cursor, MCP Inspector) с авторазделением абонентского `Win-Rate` и шума сканеров, расчётом дельт между проверками, constant-time авторизацией и прогрессивной блокировкой IP при подборе токена (`AuthBruteForceGuard`, `HTTP 429` + `Retry-After`).
+4. **[`frontier-mcp`](frontier-mcp/README.ru.md) (опциональный Read-Only MCP-сервер телеметрии, `:9920` / `--stdio`)** — предоставляет агрегированную оперативную аналитику через **9 `readOnlyHint: true` MCP-инструментов**, 4 промпта и 3 ресурса по протоколу **`Streamable HTTP` (`POST /mcp` + `MCP-Session-Id`)** и `--stdio` для LLM-ассистентов (Antigravity, Claude Desktop / Claude Code, Cursor, MCP Inspector) с авторазделением абонентского `Win-Rate` и шума сканеров, автоматическим root-cause разбором инцидентов и таймлайном деградаций, расчётом дельт между проверками, constant-time авторизацией и прогрессивной блокировкой IP при подборе токена (`AuthBruteForceGuard`, `HTTP 429` + `Retry-After`).
 
 ---
 
-## Веб-консоль управления `frontier-web` (`v1.2.1`)
+## Веб-консоль управления `frontier-web` (`v1.3.0`)
 
 | Обзор трафика, осциллограммы, 18 профилей (`S1–S12 + 6 гибридов`) и 24 детектора (`H1–H24`) | Побайтовый рентген рукопожатий (`Packet X-Ray`) |
 | :---: | :---: |
@@ -50,13 +50,15 @@
 
 ---
 
-## Ключевые подсистемы безопасности и транспорта (`v1.2.1`)
+## Ключевые подсистемы безопасности и транспорта (`v1.3.0`)
 
-### 0. Новое в `v1.2.1`: Read-Only MCP-сервер `frontier-mcp`, Softmax Canary и балансировка 6 гибридов
+### 0. Новое в `v1.3.0`: Генеративные 4-фазные гибриды, Lossless `PSD`-шейпинг, Cross-ASN корреляция, Temporal Drift и 9 форензик-инструментов MCP
 
-- **Read-Only сервис `frontier-mcp` (`:9920` Streamable HTTP и `--stdio`) + защита от брутфорса (`HTTP 429`)**: изолированный Rust-микросервис без Linux capabilities, позволяющий LLM-моделям снимать сводки состояния сервера, SLA операторов и режимы Витерби, форензик-расследования по `ASN`/CIDR/IP/`SNI`, дифф `Int8 ML` и Playbook, аудит ядерного щита `nftables` и трассы `Packet X-Ray` без SSH-доступа к хосту и без риска мутации настроек; защищён прогрессивной блокировкой IP (`5` ошибок авторизации за `60 с` -> бан на `900 с` с `2x` удвоением до `24 ч` и защитой от спуфинга `X-Forwarded-For`).
-- **Softmax / Boltzmann Canary и антимонокультурная балансировка 6 гибридов (`v1.2.1`)**: заменяет жадный `argmax`-выбор Canary-проб на zero-alloc Softmax/Boltzmann-выборку по всем физически совместимым профилям вне активного `Top-3` ансамбля, выравнивает базовые веса 4-фазных гибридов (`Neuron 2/3/4`, включая поддержку `TSopt`-free Windows-гибридов `hybrid_stealth_h2` и `hybrid_ix_guillotine`), распределяет гибридные компаньоны по независимым `ASN` через детерминированное FNV-1a кольцо, гарантирует подстановку профильного гибрида режима Витерби и ограничивает дрейф смещений `b_out` при онлайн-переобучении `Int8 ML`.
-- **4-фазные композитные гибриды (`HybridProfile(u32)`, всего `18` профилей)**: независимая декомпозиция тракта на 4 фазы (`Inbound SYN+ACK/ClientHello`, `ServerHello + CCS`, `Decoy/Control`, `Post-Handshake 24..128 КиБ`), режим `InorderJitterMorph` (100% строго восходящий `TCP SEQ` с нарезкой по простым длинам для `Split-TCP PEP`), 6 канонических гибридов (`hybrid_pep_morph`, `hybrid_ix_guillotine`, `hybrid_cpe_shield`, `hybrid_cascade_paws`, `hybrid_stealth_h2`, `hybrid_inorder_gate`) и точечный фазовый ремонт (`Phase-Targeted Causal Repair`).
+- **Генеративные 4-фазные гибриды (`gen_<p1>_<p2>_<d>_<p4>`, `18` активных профилей)**: сохраняет `2` топологических якоря (`hybrid_pep_morph` для `H12 Split-TCP PEP` и `hybrid_ix_guillotine` для `H14 Short-IX`) и заменяет `4` статических гибрида динамически синтезируемыми 4-фазными комбинациями на основе пофазных остатков (residuals), дисперсии `HHI` и Adversarial-симуляции (`0 Б` аллокаций в пакетном тракте через стековый `HybridProfile::write_slug` и динамическую физическую маску `TSopt`/`PEP`/`H14` в `Int8 NeuralEngine`).
+- **Lossless L3/L4 Byte Budget / Packet Size Distribution (`PSD`) Shaping (`PostHsMode::PsdHistogramMorph`, `psd`)**: неинвазивно проецирует границы исходящих TCP-сегментов на тримодальную эмпирическую гистограмму современного CDN / HTTP-2 трафика (`[61..137 Б]` управляющие кадры, `[223..509 Б]` API/заголовки, `[643..1187 Б]` медиа-блоки) с `0` модификаций TLS AEAD шифротекста.
+- **Двухконтурный `Temporal Drift` и замкнутый `Adversarial Statistical Simulator` (`/api/v1/ml/adversarial`)**: сочетает межсессионный дрейф Вейля (золотое сечение) по `MicroKnobs` и ротации близких профилей ансамбля с внутрисессионной сменой эпохи нарезки каждые `16 КиБ`, под непрерывным контролем 4-детекторного статистического аудитора (`PSD` KL-дивергенция, автокорреляция lag-1 / `HHI`, ретрансмиты на узком окне `SYN+ACK <= 12 Б` и `H14/H21` утечка TTL), подающего штрафной градиент напрямую в `train_quantized_neural_model`.
+- **`Cross-ASN & Per-BGP Signature Correlation` (`/api/v1/correlations`) и региональный `(ASN, BGP)` `HMM + Viterbi`**: выявляет синхронные транзитные волны (`ΔTTL` кластеры инжекторов, пороги `byte_budget_freeze`, `H14` перелёт обманок, деградация `TLS ECH`, дроп `SYN+ACK <= 12 Б`) в `>= 2` операторах или `>= 2` BGP-суперсетях для упреждающей кросс-иммунизации `StrategyPlaybook`, изолирует региональные декодеры Витерби по паре `(ASN, BGP Supernet)`, защищает от каскадных ротаций при всплеске параллельных сокетов одного IP (`250 мс` дедупликация) и явно разделяет **Pre-SNI потери радиоканала/3WHS** и **Target-SNI TLS Win-Rate**.
+- **9-инструментальный Read-Only сервис `frontier-mcp` (`:9920` Streamable HTTP и `--stdio`) + защита от брутфорса (`HTTP 429`)**: изолированный Rust-микросервис без Linux capabilities с 9 инструментами глубокой форензики (`frontier_status_briefing`, `frontier_carrier_sla`, `frontier_investigate_target`, `frontier_ml_and_playbook`, `frontier_perimeter_shield`, `frontier_packet_xray`, `frontier_root_cause_diagnosis`, `frontier_timeline_anomalies`, `frontier_compare_profiles`), 4 промптами и 3 ресурсами.
 - **Взвешенные ансамбли стратегий (`Top-3 + Canary`) и динамические `MicroKnobs(u64)`**: замена монокультуры одного профиля в `PlaybookRule` на ко-оптимальный ансамбль с мгновенным Soft-Failover при локальном 6ч карантине и динамической калибровкой микро-параметров (`SYN+ACK` окно, RTT-масштаб `MicroPacer`, бюджет `32/64/128 КиБ`, отступ TTL, сдвиг разреза SNI) с аудитом `knobs_digest` в ClickHouse.
 - **`Zero-Alloc Int8 Residual NeuralEngine` (`< 120 нс`, `1.5 КиБ` в L1-кэше)**: квантованная residual-нейросеть (`0` аллокаций в пакетном тракте) для контекстной оценки сокета, обучаемая онлайн по ClickHouse с L2-регуляризацией к физическому приору и проверкой через Adversarial `Encrypted Traffic Classification (ETC)` Mimicry Discriminator (дисперсия `HHI` + энтропия ретрансмитов).
 - **Декодер транзитных режимов и точек смены политики `HMM + Viterbi`**: 6-состояний лог-Витерби по каждому `ASN` / `BGP`, поглощающий одиночные радиопотери LTE и определяющий точный `change-point` для отсечения устаревшей истории при синтезе Playbook и обучении ML.
@@ -176,7 +178,7 @@ docker exec frontier nft list table ip frontier
 ### Ядро `frontier` (`:9104`)
 | Метод и путь | Описание |
 | :--- | :--- |
-| `GET /healthz` | Статус демона, версия `1.2.1`, `active_flows`, `rst_guards_active`, `active_bans`, `ram_patched` и `nft_table_present` |
+| `GET /healthz` | Статус демона, версия `1.3.0`, `active_flows`, `rst_guards_active`, `active_bans`, `ram_patched` и `nft_table_present` |
 | `GET /metrics` | Метрики Prometheus (`frontier_*`, включая 12 базовых + 6 гибридных профилей, 4 уровня QUIC и 24 детектора `H1–H24`) |
 | `GET /api/v1/stats` | Полный JSON-срез пакетов, всех 18 профилей (`S1–S12` + 6 гибридов), `MicroPacer`, 4-уровневого `QUIC` и 24 счётчиков аномалий |
 | `GET /api/v1/heuristics` | Индекс вмешательства (`0..2`), версия/число правил Playbook, топ `/24` & `/48` подсетей (`active_hybrid`, IP/ОС/RTT), статистика `NeuralEngine` и лента событий |
@@ -206,7 +208,7 @@ docker exec frontier nft list table ip frontier
 ### Read-Only MCP-сервер `frontier-mcp` (`:9920` и `--stdio`)
 | Транспорт / эндпоинт | Описание |
 | :--- | :--- |
-| `POST /mcp` (`DELETE /mcp`) | MCP `Streamable HTTP` JSON-RPC 2.0 (`MCP-Session-Id`, constant-time `Bearer` / `X-API-Key`, защита `Origin` и `HTTP 429` `AuthBruteForceGuard`): 6 `readOnlyHint: true` инструментов (`frontier_status_briefing`, `frontier_carrier_sla`, `frontier_investigate_target`, `frontier_ml_and_playbook`, `frontier_perimeter_shield`, `frontier_packet_xray`), 3 промпта и 2 ресурса |
+| `POST /mcp` (`DELETE /mcp`) | MCP `Streamable HTTP` JSON-RPC 2.0 (`MCP-Session-Id`, constant-time `Bearer` / `X-API-Key`, защита `Origin` и `HTTP 429` `AuthBruteForceGuard`): 9 `readOnlyHint: true` инструментов (`frontier_status_briefing`, `frontier_carrier_sla`, `frontier_investigate_target`, `frontier_ml_and_playbook`, `frontier_perimeter_shield`, `frontier_packet_xray`, `frontier_root_cause_diagnosis`, `frontier_timeline_anomalies`, `frontier_compare_profiles`), 4 промпта и 3 ресурса |
 | `GET /healthz` | Готовность сервиса, число активных MCP-сессий и счётчики блокировок брутфорса `auth_guard` |
 | `frontier-mcp --stdio` | Построчный JSON-RPC 2.0 транспорт `stdio` для локальных IDE / CLI MCP-клиентов |
 

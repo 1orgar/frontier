@@ -10,11 +10,14 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tracing::{info, warn};
 
+use crate::adversarial::run_adversarial_simulation;
 use crate::backend::AnalyticsBackend;
+use crate::correlation::{detect_cross_asn_correlations, immunize_playbook_with_correlations};
 use crate::ml::{MlStatusReport, QuantizedModelBundle, train_quantized_neural_model};
 use crate::mmdb::MmdbEnricher;
 use crate::models::{
-    DecisionChRow, ForensicChRow, HwmChRow, HwmState, PlaybookConfig, RawDecisionRecord,
+    ALL_PROFILES, AdversarialSimulationReport, CrossAsnCorrelationReport, DecisionChRow,
+    ForensicChRow, HwmChRow, HwmState, NUM_PROFILES, PlaybookConfig, RawDecisionRecord,
     RawForensicRecord, StrategyPlaybook, now_unix_ms,
 };
 use crate::viterbi::decode_carrier_regimes;
@@ -95,7 +98,7 @@ impl AnalyticsEngine {
             .unwrap_or_else(|| MlStatusReport {
                 model_version: 1,
                 source: "physics_prior".to_string(),
-                etc_mimicry_score_pct: 92,
+                etc_mimicry_score_pct: 94,
                 ..Default::default()
             });
 
@@ -447,7 +450,54 @@ impl AnalyticsEngine {
         {
             crate::backend::enrich_playbook_with_viterbi_regimes(&mut pb, &regimes);
         }
+        if let Ok(corr_rep) = self.cross_asn_correlations(Some(cfg.lookback_hours)).await
+            && !corr_rep.waves.is_empty()
+        {
+            immunize_playbook_with_correlations(&mut pb, &corr_rep);
+        }
         Ok(pb)
+    }
+
+    pub async fn cross_asn_correlations(
+        &self,
+        lookback_hours: Option<u64>,
+    ) -> Result<CrossAsnCorrelationReport, String> {
+        self.ensure_ready().await?;
+        let hrs = lookback_hours
+            .unwrap_or_else(|| self.playbook_config().lookback_hours)
+            .clamp(1, 720);
+        let events = self.backend.fetch_recent_events(hrs, 20_000).await?;
+        let mut bgp_map = std::collections::HashMap::new();
+        for ev in &events {
+            if !ev.subnet.is_empty() && !bgp_map.contains_key(&ev.subnet) {
+                let bgp = self.mmdb.lookup_cidr_or_ip(&ev.subnet).3;
+                if !bgp.is_empty() {
+                    bgp_map.insert(ev.subnet.clone(), bgp);
+                }
+            }
+        }
+        Ok(detect_cross_asn_correlations(&events, &bgp_map, hrs))
+    }
+
+    pub async fn adversarial_simulation_snapshot(
+        &self,
+        lookback_hours: Option<u64>,
+    ) -> Result<AdversarialSimulationReport, String> {
+        self.ensure_ready().await?;
+        let hrs = lookback_hours
+            .unwrap_or_else(|| self.playbook_config().lookback_hours)
+            .clamp(1, 720);
+        let events = self.backend.fetch_recent_events(hrs, 20_000).await?;
+        let active_gen = self.ml_status.lock().unwrap().generative_hybrids.clone();
+        let mut slot_names: [String; NUM_PROFILES] =
+            std::array::from_fn(|i| ALL_PROFILES[i].to_string());
+        for (i, g) in active_gen.iter().take(4).enumerate() {
+            if !g.is_empty() {
+                slot_names[14 + i] = g.clone();
+            }
+        }
+        let (rep, _) = run_adversarial_simulation(&events, Some(&slot_names));
+        Ok(rep)
     }
 
     pub async fn ml_status_snapshot(&self) -> Result<MlStatusReport, String> {

@@ -212,7 +212,7 @@
     "an.kpi_spool": "Локальный буфер ядра",
     "an.kpi_pb_mode": "Режим Playbook ↗",
     "an.tab_exp": "Срез и Дашборд",
-    "an.tab_exp_sub": "Фильтры ClickHouse, таймлайн и 12 профилей",
+    "an.tab_exp_sub": "Фильтры ClickHouse, таймлайн и 18 профилей",
     "an.tab_pb": "Playbook стратегий",
     "an.tab_pb_sub": "3-уровневый Cross-ASN Warm-Start, BGP & пины",
     "an.tab_pass": "Паспорта и журнал dec",
@@ -224,7 +224,7 @@
     "an.q_frz": "🧊 Заморозки 16–24 КиБ (H7)",
     "an.q_rst": "⚡ Инжекции RST / FIN",
     "an.q_h14": "🧬 Детекторы H14–H18 (TTL/rwnd/ACK)",
-    "an.q_cmp": "🏆 Сравнение 12 профилей",
+    "an.q_cmp": "🏆 Сравнение 18 профилей",
     "an.q_scan": "🤖 Внешние сканеры (:443)",
     "an.period": "Период:",
     "an.p1h": "1 ЧАС",
@@ -242,7 +242,7 @@
     "an.f_os": "Клиентская ОС (TCP SYN)",
     "an.opt_all_os": "Все ОС",
     "an.f_strat": "Профиль шейпинга",
-    "an.opt_all_strat": "Все 18 профилей (12 базовых + 6 гибридов)",
+    "an.opt_all_strat": "Все 18 профилей (12 базовых + 2 якоря + 4 генеративных)",
     "an.f_scope": "Срез событий",
     "an.sc_clients": "Клиентские сессии (без внешних сканеров)",
     "an.sc_all": "Все события (клиенты + сканеры)",
@@ -263,7 +263,7 @@
     "pb.quic_auto": "QUIC: авто",
     "an.f_grp": "Группировка отчёта",
     "an.gb_asn": "По операторам связи (ASN)",
-    "an.gb_strat": "По 12 профилям шейпинга",
+    "an.gb_strat": "По 18 профилям шейпинга",
     "an.gb_sub": "По клиентским подсетям (/24 и /48)",
     "an.gb_sni": "По целевым доменам (SNI)",
     "an.gb_os": "По клиентским ОС",
@@ -298,8 +298,8 @@
     "an.grp_empty": "Нет данных по выбранному фильтру",
     "an.vit_title": "Декодированные режимы транзита операторов и точки смены политики (HMM + Viterbi)",
     "an.vit_sub": "6-состояний лог-Витерби (поглощает одиночные радиопотери LTE)",
-    "an.pat_title": "Выявленные паттерны и матрица 12 профилей на срезе",
-    "an.mat_title": "Матрица 12 профилей на срезе",
+    "an.pat_title": "Кросс-ASN волны, паттерны и матрица 18 профилей на срезе",
+    "an.mat_title": "Матрица 18 профилей на срезе",
     "an.mat_sub": "Только клиентские рукопожатия",
     "an.th_prof": "Профиль",
     "an.frz_title": "Пороги заморозки (H7) и кластеры ΔTTL",
@@ -2659,7 +2659,7 @@ observability:
     const an = st.anomalies || {};
     const raw = st.raw_injections || {};
 
-    $("hdr-version").textContent = "v" + (hl.version || "1.2.1");
+    $("hdr-version").textContent = "v" + (hl.version || "1.3.0");
     const ramPatched = Boolean(hl.ram_patched);
     const ramCnt = Number(hl.ram_patches_count || 0);
     const ramBadge = $("ram-patch-badge");
@@ -2739,8 +2739,8 @@ observability:
       $("lbl-active-mode").textContent =
         d.config.desync.strategy === "polymorphic"
           ? tr(
-              `Mode: polymorphic · ${enCnt}/12 base + 6 hybrids + Int8 ML`,
-              `Режим: polymorphic · ${enCnt}/12 базовых + 6 гибридов + Int8 ML`
+              `Mode: polymorphic · ${enCnt}/12 base + 2 anchors + 4 generative + PSD + Int8 ML`,
+              `Режим: polymorphic · ${enCnt}/12 базовых + 2 якоря + 4 генеративных + PSD + Int8 ML`
             )
           : `${tr("Mode", "Режим")}: ${d.config.desync.strategy}`;
       if (!configLoadedOnce) {
@@ -2749,42 +2749,88 @@ observability:
       }
     }
 
-    const HYBRID_SPECS = [
-      ["hybrid_pep_morph", "S12: inorder_step → S12 · NoDecoy · InorderJitterMorph"],
-      ["hybrid_ix_guillotine", "S8: window_cascade → S5: guillotine · NoDecoy · JitterMorph"],
-      ["hybrid_cpe_shield", "S10: ccs_ack_gate → S5: guillotine · Full-TTL PAWS · JitterMorph"],
-      ["hybrid_cascade_paws", "S8: window_cascade → S10: ccs_ack_gate · Full-TTL PAWS · Checkerboard"],
-      ["hybrid_stealth_h2", "S4: multi_slice → S5: guillotine · Bounded-TTL · Checkerboard"],
-      ["hybrid_inorder_gate", "S8: window_cascade → S12: inorder_step · Full-TTL PAWS · InorderMorph"],
+    const PHASE_STRAT_CODES = {
+      sh: "S1: single_hole",
+      dr: "S2: disorder_reverse",
+      dh: "S3: dual_hole",
+      ms: "S4: multi_slice",
+      rg: "S5: guillotine",
+      pc: "S6: checkerboard",
+      pt: "S7: paws_teardown",
+      wc: "S8: window_cascade",
+      dm: "S9: decoy_free_slice",
+      cg: "S10: ccs_ack_gate",
+      jm: "S11: jitter_morph",
+      ir: "S12: inorder_step",
+    };
+    const PHASE_DECOY_CODES = {
+      nd: "NoDecoy",
+      bt: "Bounded-TTL",
+      fp: "Full-TTL PAWS",
+    };
+    const PHASE_POST_CODES = {
+      psd: "PSD Histogram Morph",
+      ijm: "InorderJitterMorph",
+      jm: "JitterMorph",
+      pc: "Checkerboard",
+      rg: "Guillotine",
+      ir: "InorderStep",
+    };
+    const STATIC_HYBRID_SPECS = {
+      hybrid_pep_morph: "S12: inorder_step → S12 · NoDecoy · InorderJitterMorph (H12 Anchor)",
+      hybrid_ix_guillotine: "S8: window_cascade → S5: guillotine · NoDecoy · JitterMorph (H14 Anchor)",
+      hybrid_cpe_shield: "S10: ccs_ack_gate → S5: guillotine · Full-TTL PAWS · PSD Histogram Morph",
+      hybrid_stealth_h2: "S4: multi_slice → S5: guillotine · Bounded-TTL · PSD Histogram Morph",
+      hybrid_cascade_paws: "S8: window_cascade → S10: ccs_ack_gate · Full-TTL PAWS · JitterMorph",
+      hybrid_inorder_gate: "S8: window_cascade → S12: inorder_step · Full-TTL PAWS · InorderJitterMorph",
+    };
+    const isHybridName = (nm) => nm.startsWith("hybrid_") || nm.startsWith("gen_");
+    const decodeHybridFormula = (nm) => {
+      if (STATIC_HYBRID_SPECS[nm]) return STATIC_HYBRID_SPECS[nm];
+      if (nm.startsWith("gen_")) {
+        const parts = nm.slice(4).split("_");
+        if (parts.length === 4) {
+          const p1 = PHASE_STRAT_CODES[parts[0]] || parts[0];
+          const p2 = PHASE_STRAT_CODES[parts[1]] || parts[1];
+          const dec = PHASE_DECOY_CODES[parts[2]] || parts[2];
+          const post = PHASE_POST_CODES[parts[3]] || PHASE_STRAT_CODES[parts[3]] || parts[3];
+          return `${p1} → ${p2} · ${dec} · ${post}`;
+        }
+      }
+      return "4-Phase Composable Hybrid";
+    };
+
+    const DEFAULT_HYBRID_SLOTS = [
+      "hybrid_pep_morph",
+      "hybrid_ix_guillotine",
+      "gen_cg_rg_fp_psd",
+      "gen_ms_rg_bt_psd",
+      "gen_wc_cg_fp_jm",
+      "gen_wc_ir_fp_ijm",
     ];
-    const hybridSpecMap = Object.fromEntries(HYBRID_SPECS);
-    const stratByName = new Map(strats.map((s) => [s.strategy, s]));
-    const baseStrats = strats.filter((s) => !String(s.strategy || "").startsWith("hybrid_"));
-    const hybridStrats = HYBRID_SPECS.map(([name, phases]) => {
-      const found = stratByName.get(name);
+    const baseStrats = strats.filter((s) => !isHybridName(String(s.strategy || "")));
+    const rawHybrids = strats.filter((s) => isHybridName(String(s.strategy || "")));
+    const hybridSource =
+      rawHybrids.length > 0
+        ? rawHybrids
+        : DEFAULT_HYBRID_SLOTS.map((nm) => ({ strategy: nm, selected: 0, completed: 0 }));
+    const hybridStrats = hybridSource.map((s) => {
+      const nm = String(s.strategy || "");
       return {
-        strategy: name,
-        selected: Number(found ? found.selected : 0),
-        completed: Number(found ? found.completed : 0),
-        phases,
+        strategy: nm,
+        selected: Number(s.selected || 0),
+        completed: Number(s.completed || 0),
+        phases: decodeHybridFormula(nm),
+        isGenerative: nm.startsWith("gen_"),
       };
     });
-    for (const s of strats) {
-      const nm = String(s.strategy || "");
-      if (nm.startsWith("hybrid_") && !hybridSpecMap[nm]) {
-        hybridStrats.push({
-          strategy: nm,
-          selected: Number(s.selected || 0),
-          completed: Number(s.completed || 0),
-          phases: "4-Phase Custom Repair",
-        });
-      }
-    }
     const renderStratRow = (s, isHybrid) => {
       const share = totSel > 0 ? (s.selected / totSel) * 100 : 0;
       const win = s.selected > 0 ? ((s.completed / s.selected) * 100).toFixed(1) : "100.0";
       const badge = isHybrid
-        ? `<span class="strat-hybrid-badge">${esc(tr("4-PHASE", "4 ФАЗЫ"))}</span>`
+        ? `<span class="strat-hybrid-badge">${esc(
+            s.isGenerative ? tr("GEN 4-PHASE", "ГЕН 4-ФАЗЫ") : tr("ANCHOR", "ЯКОРЬ")
+          )}</span>`
         : "";
       const subline = isHybrid && s.phases
         ? `<div class="strat-phase-sub">${esc(s.phases)}</div>`
@@ -2803,8 +2849,8 @@ observability:
     const hybridDivider = `<div class="strat-hybrid-divider">
       <span>⚡ ${esc(
         tr(
-          "4-Phase Composable Hybrids (IN → SH → Decoy → Post-HS)",
-          "4-фазные гибридные профили (IN → SH → Decoy → Post-HS)"
+          "Generative & Anchor 4-Phase Hybrids (IN → SH → Decoy → Post-HS / PSD)",
+          "Генеративные и якорные 4-фазные гибриды (IN → SH → Decoy → Post-HS / PSD)"
         )
       )}</span>
       <span>${fmtInt(hybCmp)} / ${fmtInt(hybSel)}</span>
@@ -3568,12 +3614,21 @@ observability:
             ? rawLbl.split(" · ")[0] + " · " + localizeTtlClassification(parseInt(g.key.replace(/[^\d+-]/g, ""), 10) || 0, rawLbl)
             : rawLbl;
         const gwr = Number(g.win_rate_pct ?? 100);
+        const tlsWr = Number(g.tls_sni_win_rate_pct ?? gwr);
+        const preSniFail = Number(g.pre_sni_fail || 0);
         const wrCls =
           g.ok + g.fail === 0
             ? "muted"
             : gwr < 85 && g.fail >= 2
             ? "accent-red"
             : "accent-green";
+        const wrTitle =
+          preSniFail > 0
+            ? tr(
+                `Target-SNI TLS Win-Rate: ${tlsWr.toFixed(1)}% · Pre-SNI Transport Loss: ${preSniFail}`,
+                `Успешность TLS с SNI: ${tlsWr.toFixed(1)}% · Потери до SNI: ${preSniFail}`
+              )
+            : "";
 
         const subs = Array.isArray(g.subnets) ? g.subnets : [];
         const bgps = Array.isArray(g.bgp_prefixes) ? g.bgp_prefixes : [];
@@ -3665,7 +3720,11 @@ observability:
           <td>${fmtInt(g.total)}</td>
           <td>${fmtInt(g.ok)}</td>
           <td class="${g.fail > 0 ? "accent-red" : ""}">${fmtInt(g.fail)}</td>
-          <td class="${wrCls}"><b>${g.ok + g.fail > 0 ? gwr.toFixed(1) + "%" : "—"}</b></td>
+          <td class="${wrCls}" title="${esc(wrTitle)}"><b>${g.ok + g.fail > 0 ? gwr.toFixed(1) + "%" : "—"}</b>${
+          preSniFail > 0 && tlsWr > gwr + 0.2
+            ? `<div class="muted" style="font-size:10px">TLS: ${tlsWr.toFixed(1)}%</div>`
+            : ""
+        }</td>
           <td>${esc(rttRetr)}</td>
           <td><span class="tag tag-desync">${esc(g.best_strategy || "—")}</span></td>
         </tr>`;
@@ -3712,13 +3771,21 @@ observability:
       `Время запроса CH: ${fmtInt(sum.query_elapsed_ms || 0)} мс`
     );
     const wr = Number(sum.win_rate_pct ?? 100);
+    const tlsWr = Number(sum.tls_sni_win_rate_pct ?? wr);
+    const preSniFail = Number(sum.pre_sni_fail_events || 0);
     $("anres-winrate").textContent = `${wr.toFixed(1)}%`;
     $("anres-winrate").className =
       "kpi-value " + (wr < 85 && sum.fail_events > 0 ? "accent-red" : "accent-green");
-    $("anres-okfail").textContent = tr(
-      `OK: ${fmtInt(sum.ok_events || 0)} · Fails: ${fmtInt(sum.fail_events || 0)}`,
-      `OK: ${fmtInt(sum.ok_events || 0)} · Сбоев: ${fmtInt(sum.fail_events || 0)}`
-    );
+    $("anres-okfail").textContent =
+      preSniFail > 0
+        ? tr(
+            `TLS SNI: ${tlsWr.toFixed(1)}% · OK: ${fmtInt(sum.ok_events || 0)} · Pre-SNI: ${fmtInt(preSniFail)}`,
+            `TLS SNI: ${tlsWr.toFixed(1)}% · OK: ${fmtInt(sum.ok_events || 0)} · До SNI: ${fmtInt(preSniFail)}`
+          )
+        : tr(
+            `OK: ${fmtInt(sum.ok_events || 0)} · Fails: ${fmtInt(sum.fail_events || 0)}`,
+            `OK: ${fmtInt(sum.ok_events || 0)} · Сбоев: ${fmtInt(sum.fail_events || 0)}`
+          );
     $("anres-anoms").textContent = fmtInt(sum.anomaly_events || 0);
     $("anres-scanners").textContent = tr(
       `Scanners: ${fmtInt(sum.scanner_events || 0)}`,
@@ -3820,9 +3887,10 @@ observability:
                 const sevCls = isClean ? "sev-info" : "sev-high";
                 const tagCls = isClean ? "tag-fastpath" : "tag-warn";
                 const fl = vr.country ? countryFlag(vr.country) : "";
+                const bgpSuffix = vr.bgp_prefix ? ` · BGP ${vr.bgp_prefix}` : "";
                 const carrierLbl =
                   vr.asn > 0
-                    ? `${fl}${vr.country ? vr.country + " · " : ""}AS${vr.asn} · ${vr.as_org || "—"}`
+                    ? `${fl}${vr.country ? vr.country + " · " : ""}AS${vr.asn} · ${vr.as_org || "—"}${bgpSuffix}`
                     : `${fl}${vr.carrier_key}`;
                 const cpTxt =
                   vr.last_change_point_ms > 0
@@ -3855,15 +3923,49 @@ observability:
               .join("");
     }
 
+    const corrWaves = Array.isArray(res.cross_asn_correlations) ? res.cross_asn_correlations : [];
+    const corrCardsHtml = corrWaves
+      .slice(0, 6)
+      .map((w) => {
+        const sevClass = w.severity === "high" ? "sev-high" : "sev-medium";
+        const tagClass = w.severity === "high" ? "tag-ban" : "tag-warn";
+        const scopeCnt = Math.max(
+          Array.isArray(w.affected_asns) ? w.affected_asns.length : 0,
+          Array.isArray(w.affected_bgp_prefixes) ? w.affected_bgp_prefixes.length : 0
+        );
+        return `<div class="pattern-card ${sevClass}">
+          <div class="pattern-head">
+            <span class="tag ${tagClass}">CROSS-ASN WAVE · ${esc(w.signature_kind || "WAVE")} · ${
+          w.confidence_pct || 0
+        }%</span>
+            <span class="muted">${esc(
+              tr(
+                `${fmtInt(w.total_events || 0)} events · scopes: ${fmtInt(scopeCnt)}`,
+                `${fmtInt(w.total_events || 0)} событий · сегментов: ${fmtInt(scopeCnt)}`
+              )
+            )}</span>
+          </div>
+          <div class="pattern-title">${esc(w.title || w.signature_key || "—")}</div>
+          <div class="pattern-evidence">${esc(w.evidence || "")}</div>
+          <div class="pattern-rec">${esc(
+            tr("Immunization Profile: ", "Профиль иммунизации: ") +
+              (w.recommended_profile || "—") +
+              (w.recommendation ? ` — ${w.recommendation}` : "")
+          )}</div>
+        </div>`;
+      })
+      .join("");
+
     $("patterns-grid").innerHTML =
-      patterns.length === 0
+      patterns.length === 0 && corrWaves.length === 0
         ? `<div class="panel-card"><span class="muted">${esc(
             tr(
               "No anomalous transport patterns or degradation detected on the selected slice.",
               "На выбранном срезе аномальных паттернов или деградации не выявлено."
             )
           )}</span></div>`
-        : patterns
+        : corrCardsHtml +
+          patterns
             .map((p) => {
               const loc = localizePatternCard(p, res);
               const sevClass =
@@ -4119,13 +4221,43 @@ observability:
     const rec = bundle?.recommendations || {};
     const cfg = bundle?.config || {};
     const ml = bundle?.ml || {};
+    const adv = bundle?.adversarial || {};
+    const corr = bundle?.correlations || {};
     const liveNeural = lastDashboard?.heuristics?.neural || {};
+
+    const genHybrids = Array.isArray(ml.generative_hybrids)
+      ? ml.generative_hybrids
+      : Array.isArray(liveNeural.generative_slot_names)
+      ? liveNeural.generative_slot_names
+      : [];
+    for (const selId of ["pb-pin-strategy", "an-f-strategy"]) {
+      const selEl = $(selId);
+      if (selEl && genHybrids.length > 0) {
+        const existing = new Set(Array.from(selEl.options).map((o) => o.value));
+        for (const gh of genHybrids) {
+          if (gh && !existing.has(gh)) {
+            const opt = document.createElement("option");
+            opt.value = gh;
+            opt.textContent = `${gh} (Generative 4-Phase)`;
+            selEl.insertBefore(opt, selEl.options[1] || null);
+          }
+        }
+      }
+    }
 
     const mVer = liveNeural.version || ml.model_version || 1;
     const mSrc = liveNeural.source || ml.source || "physics_prior";
     const mSamples = ml.trained_samples ?? liveNeural.trained_samples ?? 0;
-    const mScore = ml.etc_mimicry_score_pct ?? liveNeural.etc_mimicry_score_pct ?? 92;
-    const mHhi = ml.monoculture_hhi_pct ?? 0;
+    const mScore =
+      adv.overall_evasion_score_pct ??
+      ml.evasion_score_pct ??
+      ml.etc_mimicry_score_pct ??
+      liveNeural.etc_mimicry_score_pct ??
+      94;
+    const mPsd = adv.psd_entropy_score_pct ?? 95;
+    const mDrift = adv.temporal_drift_score_pct ?? 92;
+    const mHhi = ml.monoculture_hhi_pct ?? adv.monoculture_risk_pct ?? 0;
+    const mWaves = Array.isArray(corr.waves) ? corr.waves.length : 0;
     const mInfs = liveNeural.inferences_total || 0;
     const mRots = liveNeural.ensemble_rotations_total || 0;
     const mCp = ml.change_points_applied || 0;
@@ -4134,10 +4266,12 @@ observability:
       $("pb-ml-ver").textContent = `v${mVer} · ${mSrc}`;
     }
     if ($("pb-ml-inf")) {
-      $("pb-ml-inf").textContent = tr(
-        `L1 inferences: ${fmtInt(mInfs)} · trained samples: ${fmtInt(mSamples)}`,
-        `L1-выводов: ${fmtInt(mInfs)} · обучающая выборка: ${fmtInt(mSamples)}`
-      );
+      const genTxt = genHybrids.length > 0 ? ` · gen: ${genHybrids.slice(0, 2).join(", ")}` : "";
+      $("pb-ml-inf").textContent =
+        tr(
+          `L1 inferences: ${fmtInt(mInfs)} · samples: ${fmtInt(mSamples)}`,
+          `L1-выводов: ${fmtInt(mInfs)} · выборка: ${fmtInt(mSamples)}`
+        ) + genTxt;
     }
     if ($("pb-ml-mimicry")) {
       $("pb-ml-mimicry").textContent = `${mScore}%`;
@@ -4145,21 +4279,15 @@ observability:
         "pb-ws-val " + (mScore >= 85 ? "accent-green" : "accent-amber");
     }
     if ($("pb-ml-hhi")) {
-      $("pb-ml-hhi").textContent =
-        mHhi > 0
-          ? tr(
-              `Dispersion HHI: ${mHhi}% (lower = stronger anti-monoculture)`,
-              `Индекс концентрации HHI: ${mHhi}% (ниже = выше защита от монокультуры)`
-            )
-          : tr(
-              "Statistical flow naturalness & anti-monoculture dispersion",
-              "Естественность статистического профиля и защита от монокультуры"
-            );
+      $("pb-ml-hhi").textContent = tr(
+        `PSD entropy: ${mPsd}% · Temporal drift: ${mDrift}% · HHI: ${mHhi}%`,
+        `PSD-энтропия: ${mPsd}% · Темп. дрейф: ${mDrift}% · HHI: ${mHhi}%`
+      );
     }
     if ($("pb-ml-rotations")) {
       $("pb-ml-rotations").textContent = tr(
-        `${fmtInt(mRots)} ensemble shifts`,
-        `${fmtInt(mRots)} ротаций ансамбля`
+        `${fmtInt(mRots)} shifts · ${fmtInt(mWaves)} cross-ASN waves`,
+        `${fmtInt(mRots)} ротаций · ${fmtInt(mWaves)} кросс-ASN волн`
       );
     }
     if ($("pb-ml-cp")) {

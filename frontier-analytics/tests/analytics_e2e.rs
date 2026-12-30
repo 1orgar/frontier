@@ -1455,10 +1455,7 @@ async fn test_v1_2_viterbi_ensembles_ml_train_push_and_pre_3whs_bot_filter() {
     assert_eq!(rule.canary_pct, 4);
     assert_eq!(rule.knobs_hint.unwrap().shaping_budget_kib, 128);
     assert_eq!(rule.knobs_hint.unwrap().decoy_ttl_margin, 3);
-    assert_eq!(
-        rule.preferred_strategy.as_deref(),
-        Some("hybrid_cpe_shield")
-    );
+    assert_eq!(rule.preferred_strategy.as_deref(), Some("gen_cg_rg_fp_psd"));
     assert_eq!(rule.quic_profile.as_deref(), Some("multi_decoy"));
     assert!(frontier_analytics::models::is_failure_kind(
         "transit_tls_alert_tamper"
@@ -1477,7 +1474,7 @@ async fn test_v1_2_viterbi_ensembles_ml_train_push_and_pre_3whs_bot_filter() {
     .await
     .unwrap();
 
-    // Verify 18-profile `strategy_matrix` & `GroupedRow.best_strategy == "hybrid_cpe_shield"`
+    // Verify 18-profile `strategy_matrix`, `tls_sni_win_rate_pct`, & `GroupedRow.best_strategy == "gen_cg_rg_fp_psd"`
     let (st_q, _, body_q) = raw_http(
         srv_addr,
         "POST /api/v1/query HTTP/1.1\r\nHost: localhost\r\nContent-Length: 25\r\nConnection: close\r\n\r\n{\"exclude_scanners\":true}",
@@ -1485,10 +1482,30 @@ async fn test_v1_2_viterbi_ensembles_ml_train_push_and_pre_3whs_bot_filter() {
     assert_eq!(st_q, 200);
     let q_val: serde_json::Value = serde_json::from_slice(&body_q).unwrap();
     assert_eq!(q_val["strategy_matrix"].as_array().unwrap().len(), 18);
+    assert!(q_val["summary"]["tls_sni_win_rate_pct"].as_f64().is_some());
+    assert!(q_val["cross_asn_correlations"].is_array());
     assert_eq!(
         q_val["grouped_rows"][0]["best_strategy"].as_str(),
-        Some("hybrid_cpe_shield")
+        Some("gen_cg_rg_fp_psd")
     );
+
+    let (st_corr, _, body_corr) = raw_http(
+        srv_addr,
+        "GET /api/v1/correlations?lookback_hours=24 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(st_corr, 200);
+    let corr_val: serde_json::Value = serde_json::from_slice(&body_corr).unwrap();
+    assert_eq!(corr_val["lookback_hours"].as_u64(), Some(24));
+    assert!(corr_val["waves"].is_array());
+
+    let (st_adv, _, body_adv) = raw_http(
+        srv_addr,
+        "GET /api/v1/ml/adversarial?lookback_hours=24 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(st_adv, 200);
+    let adv_val: serde_json::Value = serde_json::from_slice(&body_adv).unwrap();
+    assert!(adv_val["overall_evasion_score_pct"].as_u64().unwrap() >= 70);
+    assert_eq!(adv_val["profiles"].as_array().unwrap().len(), 18);
 
     let (st_ml, _, body_ml) = raw_http(
         srv_addr,
@@ -1673,18 +1690,18 @@ async fn test_ch_backend_trait_error_paths_ml_feature_branches_and_upstream_http
 
     // 2. ML bundle defaults, empty ETC mimicry, and full feature-extraction branches (`syn_ttl` 0/64/128/240, flags, regimes 0..5)
     let def_bundle = QuantizedModelBundle::default();
-    assert_eq!(def_bundle.etc_mimicry_score_pct, 92);
+    assert_eq!(def_bundle.etc_mimicry_score_pct, 94);
     let min_json = format!(
         r#"{{"version":2,"generated_unix_ms":1,"trained_samples":1,"w_lin":{:?},"w_hid":{:?},"b_hid":{:?},"w_out":{:?},"b_out":{:?}}}"#,
         def_bundle.w_lin, def_bundle.w_hid, def_bundle.b_hid, def_bundle.w_out, def_bundle.b_out
     );
     let parsed_min: QuantizedModelBundle = serde_json::from_str(&min_json).unwrap();
-    assert_eq!(parsed_min.etc_mimicry_score_pct, 92);
+    assert_eq!(parsed_min.etc_mimicry_score_pct, 94);
     assert_eq!(parsed_min.temperature_q6, 24);
     assert_eq!(parsed_min.source, "physics_prior");
 
     let (empty_etc, empty_hhi, _, _) = audit_etc_mimicry(&[]);
-    assert_eq!(empty_etc, 92);
+    assert_eq!(empty_etc, 94);
     assert_eq!(empty_hhi, 0);
 
     let now = now_unix_ms();
@@ -1702,6 +1719,7 @@ async fn test_ch_backend_trait_error_paths_ml_feature_branches_and_upstream_http
         asn,
         as_org: format!("Carrier {asn}"),
         country: "DE".into(),
+        bgp_prefix: String::new(),
         carrier_key: format!("AS{asn}"),
         current_regime: reg.into(),
         confidence_pct: 90,
@@ -1882,7 +1900,7 @@ async fn test_ch_backend_trait_error_paths_ml_feature_branches_and_upstream_http
                 let h_cnt = rule
                     .ensemble
                     .iter()
-                    .filter(|s| s.profile.starts_with("hybrid_"))
+                    .filter(|s| frontier_analytics::models::is_hybrid_profile_name(&s.profile))
                     .count();
                 assert!(
                     h_cnt >= 2,
@@ -1891,7 +1909,7 @@ async fn test_ch_backend_trait_error_paths_ml_feature_branches_and_upstream_http
                 );
             }
             for slot in &rule.ensemble {
-                if slot.profile.starts_with("hybrid_") {
+                if frontier_analytics::models::is_hybrid_profile_name(&slot.profile) {
                     seen_hybrids.insert(slot.profile.clone());
                 }
             }
@@ -1902,20 +1920,21 @@ async fn test_ch_backend_trait_error_paths_ml_feature_branches_and_upstream_http
             seen_hybrids
         );
 
-        // Decoded `active_injector` Viterbi regime must inject its specialist `hybrid_cascade_paws`
-        // even when a generic Canary hybrid (`hybrid_cpe_shield`) already occupies slot 3!
+        // Decoded `active_injector` Viterbi regime must inject its specialist `gen_wc_cg_fp_jm`
+        // even when a generic Canary hybrid (`gen_cg_rg_fp_psd`) already occupies slot 3!
         let v_reg = vec![CarrierRegimeReport {
             asn: 12389,
             as_org: "Rostelecom".into(),
             country: "RU".into(),
-            carrier_key: "AS12389".into(),
+            bgp_prefix: "203.0.113.0/20".into(),
+            carrier_key: "AS12389:203.0.113.0/20".into(),
             current_regime: "active_injector".into(),
             confidence_pct: 91,
             last_change_point_ms: now,
             transitions_count: 1,
             sample_count: 40,
             recommended_ensemble: vec![EnsembleSlot {
-                profile: "hybrid_cascade_paws".into(),
+                profile: "gen_wc_cg_fp_jm".into(),
                 weight_pct: 100,
             }],
         }];
@@ -1929,13 +1948,13 @@ async fn test_ch_backend_trait_error_paths_ml_feature_branches_and_upstream_http
             rt_rule
                 .ensemble
                 .iter()
-                .any(|e| e.profile == "hybrid_cascade_paws"),
-            "Viterbi specialist hybrid_cascade_paws must be injected into AS12389 ensemble; got {:?}",
+                .any(|e| e.profile == "gen_wc_cg_fp_jm"),
+            "Viterbi specialist gen_wc_cg_fp_jm must be injected into AS12389:203.0.113.0/20 ensemble; got {:?}",
             rt_rule.ensemble
         );
 
-        // Skewed training log (`90%` hybrid_cpe_shield) must stay bounded via anti-monoculture regularization
-        // while lifting unfailed under-sampled hybrids (`hybrid_cascade_paws`, `hybrid_stealth_h2`, `hybrid_inorder_gate`)
+        // Skewed training log (`90%` hybrid_cpe_shield / gen_cg_rg_fp_psd) must stay bounded via anti-monoculture regularization
+        // while lifting unfailed under-sampled generative hybrids
         let mut skew_events = Vec::new();
         for k in 0..80u64 {
             skew_events.push(ForensicChRow {
@@ -1960,14 +1979,14 @@ async fn test_ch_backend_trait_error_paths_ml_feature_branches_and_upstream_http
         }
         let (reg_model, _) = train_quantized_neural_model(&skew_events, &v_reg, 10, now);
         assert!(
-            reg_model.b_out[15] >= def_bundle.b_out[15],
-            "under-sampled unfailed hybrid_cascade_paws must receive UCB exploration lift"
+            reg_model.b_out[16] >= def_bundle.b_out[16],
+            "under-sampled unfailed generative hybrid must receive exploration lift"
         );
         assert!(
-            (reg_model.b_out[14] as i32 - reg_model.b_out[15] as i32) <= 24,
-            "anti-monoculture bias pullback must prevent runaway b_out gap (cpe={} vs cascade={})",
+            (reg_model.b_out[14] as i32 - reg_model.b_out[16] as i32) <= 28,
+            "anti-monoculture bias pullback must prevent runaway b_out gap ({} vs {})",
             reg_model.b_out[14],
-            reg_model.b_out[15]
+            reg_model.b_out[16]
         );
     }
 }

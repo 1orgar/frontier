@@ -46,8 +46,11 @@ pub const DEFAULT_PLAYBOOK_TTL_MS: u64 = 48 * 3_600_000;
 
 /// Every 15 seconds without fresh anomalies on a subnet decays its anomaly score.
 const ANOMALY_DECAY_INTERVAL_MS: u64 = 15_000;
-/// Cooldown (`ms`) deduplicating parallel browser socket timeouts from a single burst on the same `(subnet, strategy, trigger)`.
+/// Cooldown (`ms`) deduplicating parallel browser socket timeouts from a single burst on the same `(subnet, ip/strategy, trigger)`.
 const PARALLEL_BURST_COOLDOWN_MS: u64 = 250;
+/// Sliding window (`12 s`) guarding a `/24` against a single subscriber IP (e.g. LTE radio drop with 6–8 open browser tabs)
+/// cascading through multiple ensemble arms and burning multi-bit 6h `local_veto_mask` across other CGNAT subscribers.
+const SINGLE_IP_CASCADE_WINDOW_MS: u64 = 12_000;
 
 /// Returns `true` when `SYN` was originated/proxied by an inline Carrier Gi-LAN SYN-Proxy / Split-TCP PEP
 /// (`Initial TTL = 255`, `recorded_ttl > 200`, `syn_hops = 255 - recorded_ttl`) and a subsequent packet
@@ -261,16 +264,17 @@ pub fn causal_fallback_chain(
             ],
             1 << (ConcreteStrategy::PawsTeardown as u8),
         ),
-        // Post-ClientHello silent drop -> try decoy-free or 1-RTT CCS barrier depending on what failed
+        // Post-ClientHello silent drop -> prioritize wide-window 1-RTT CCS barrier & structural TLS record splits
+        // ahead of narrow-window `DecoyFreeMicroslice` (`6..12 B`), avoiding mobile/CPE narrow-window friction unless H14 active!
         DpiAnomalyKind::PostClientHelloBlackhole => {
-            if failed.uses_decoys() {
+            if failed == ConcreteStrategy::CcsAckGate {
                 (
                     &[
-                        ConcreteStrategy::DecoyFreeMicroslice,
-                        ConcreteStrategy::CcsAckGate,
-                        ConcreteStrategy::InorderRecordStep,
                         ConcreteStrategy::RecordGuillotine,
                         ConcreteStrategy::PawsTeardown,
+                        ConcreteStrategy::PacedCheckerboard,
+                        ConcreteStrategy::DecoyFreeMicroslice,
+                        ConcreteStrategy::InorderRecordStep,
                     ],
                     0,
                 )
@@ -280,7 +284,8 @@ pub fn causal_fallback_chain(
                         ConcreteStrategy::CcsAckGate,
                         ConcreteStrategy::RecordGuillotine,
                         ConcreteStrategy::PawsTeardown,
-                        ConcreteStrategy::WindowCascade,
+                        ConcreteStrategy::DecoyFreeMicroslice,
+                        ConcreteStrategy::InorderRecordStep,
                     ],
                     0,
                 )
@@ -707,8 +712,14 @@ struct SubnetProfile {
     /// forcing `select_best_strategy` to test it next even if it had an older historical sample.
     causal_override: bool,
     last_escalated_strategy: Option<ConcreteStrategy>,
+    last_escalation_ip: Option<IpAddr>,
     last_escalation_trigger: Option<DpiAnomalyKind>,
     last_escalation_ms: u64,
+    cascade_window_start_ms: u64,
+    cascade_primary_ip: Option<IpAddr>,
+    cascade_multi_ip: bool,
+    cascade_rotations: u8,
+    temporal_drift_seq: u32,
     /// Confirmed DPI anomalies on active flows (spoofed RST/FIN, post-CH freeze, hole stall, SYN burst).
     confirmed_score: u32,
     /// Unauthenticated background scanner noise (half-open SYN scan, non-TLS probe).
@@ -747,8 +758,14 @@ impl SubnetProfile {
             warm_seeded: false,
             causal_override: false,
             last_escalated_strategy: None,
+            last_escalation_ip: None,
             last_escalation_trigger: None,
             last_escalation_ms: 0,
+            cascade_window_start_ms: 0,
+            cascade_primary_ip: None,
+            cascade_multi_ip: false,
+            cascade_rotations: 0,
+            temporal_drift_seq: 0,
             confirmed_score: 0,
             scanner_score: 0,
             avg_rtt_ms: 0,
@@ -831,7 +848,12 @@ impl SubnetProfile {
         veto_failed_immediately: bool,
         now_unix: u64,
     ) -> (ConcreteStrategy, u16) {
-        let (chain, class_veto) = causal_fallback_chain(failed, trigger);
+        let (chain, class_veto) =
+            if self.decoy_suppressed && trigger == DpiAnomalyKind::PostClientHelloBlackhole {
+                causal_fallback_chain(failed, DpiAnomalyKind::DecoyTtlOverreach)
+            } else {
+                causal_fallback_chain(failed, trigger)
+            };
         let veto_exp = now_unix.saturating_add(LOCAL_VETO_TTL_MS);
         if veto_failed_immediately {
             self.veto_until_unix_ms[failed as usize] = veto_exp;
@@ -870,22 +892,69 @@ impl SubnetProfile {
     #[inline]
     fn is_parallel_burst_duplicate(
         &mut self,
+        raw_ip: IpAddr,
         strategy: ConcreteStrategy,
         trigger: DpiAnomalyKind,
         now_ms: u64,
     ) -> bool {
-        if self.last_escalated_strategy == Some(strategy)
+        let ip = canonical_ip(raw_ip);
+        let within_cooldown = self.last_escalation_ms == now_ms
+            || (now_ms > self.last_escalation_ms
+                && now_ms - self.last_escalation_ms <= PARALLEL_BURST_COOLDOWN_MS);
+        if within_cooldown
             && self.last_escalation_trigger == Some(trigger)
-            && (self.last_escalation_ms == now_ms
-                || (now_ms > self.last_escalation_ms
-                    && now_ms - self.last_escalation_ms <= PARALLEL_BURST_COOLDOWN_MS))
+            && (self.last_escalated_strategy == Some(strategy)
+                || self.last_escalation_ip == Some(ip))
         {
             return true;
         }
         self.last_escalated_strategy = Some(strategy);
+        self.last_escalation_ip = Some(ip);
         self.last_escalation_trigger = Some(trigger);
         self.last_escalation_ms = now_ms;
         false
+    }
+
+    /// Evaluates whether a timeout burst originates from a single subscriber IP (e.g. mobile radio drop
+    /// across parallel browser tabs) vs multiple distinct IPs in the `/24`.
+    /// Returns `(allow_rotation, allow_multi_arm_veto)`.
+    #[inline]
+    fn evaluate_single_ip_timeout_cascade(
+        &mut self,
+        raw_ip: IpAddr,
+        now_ms: u64,
+        now_unix: u64,
+    ) -> (bool, bool) {
+        let ip = canonical_ip(raw_ip);
+        if self.cascade_primary_ip.is_none()
+            || now_ms.saturating_sub(self.cascade_window_start_ms) > SINGLE_IP_CASCADE_WINDOW_MS
+        {
+            self.cascade_window_start_ms = now_ms;
+            self.cascade_primary_ip = Some(ip);
+            self.cascade_multi_ip = false;
+            self.cascade_rotations = 1;
+            let existing_vetoes = self.active_veto_mask(now_unix).count_ones();
+            return (true, existing_vetoes == 0);
+        }
+        if self.cascade_primary_ip != Some(ip) {
+            self.cascade_multi_ip = true;
+            return (true, true);
+        }
+        if self.cascade_multi_ip {
+            return (true, true);
+        }
+        self.cascade_rotations = self.cascade_rotations.saturating_add(1);
+        let allow_rotation = self.cascade_rotations <= 2;
+        let allow_veto = self.active_veto_mask(now_unix).count_ones() == 0;
+        (allow_rotation, allow_veto)
+    }
+
+    #[inline]
+    fn member_is_verified(&self, raw_ip: IpAddr) -> bool {
+        let ip = canonical_ip(raw_ip);
+        self.members
+            .iter()
+            .any(|slot| slot.active && slot.ip == ip && slot.successes > 0)
     }
 
     #[inline]
@@ -1180,7 +1249,7 @@ pub struct SubnetTelemetry {
     pub subnet: String,
     pub preferred_strategy: ConcreteStrategy,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub active_hybrid: Option<&'static str>,
+    pub active_hybrid: Option<String>,
     pub anomaly_score: u32,
     pub successes: u32,
     pub failures: u32,
@@ -1984,7 +2053,7 @@ impl HeuristicsEngine {
             self.match_playbook_hot(client_ip, now_unix);
 
         let prefix = SubnetKey::from_ip(client_ip);
-        // Single-lock read/update of SubnetProfile + UCB1 fallback arm selection (`0` extra locks!)
+        // Single-lock read/update of SubnetProfile + UCB1 fallback arm selection + Inter-Flow Temporal Drift sequence (`0` extra locks!)
         let (
             pep_mode,
             boost_128k,
@@ -1994,6 +2063,7 @@ impl HeuristicsEngine {
             veto_mask,
             local_fresher,
             ucb_fallback_strat,
+            drift_seq,
         ) = {
             let mut guard = self.inner.lock().unwrap();
             if cfg.enabled && cfg.subnet_bandit {
@@ -2005,6 +2075,8 @@ impl HeuristicsEngine {
                 entry.last_seen_ms = now_ms;
                 entry.last_seen_unix_ms = now_unix;
                 entry.touch_member(client_ip, 0, 0, 0, now_ms);
+                entry.temporal_drift_seq = entry.temporal_drift_seq.wrapping_add(1);
+                let d_seq = entry.temporal_drift_seq;
 
                 let v_mask = entry.active_veto_mask(now_unix);
                 let mut eff_mask = if (base_mask & !v_mask) != 0 {
@@ -2068,9 +2140,12 @@ impl HeuristicsEngine {
                     v_mask,
                     entry.last_dec_seq > pb_hwm && entry.causal_override,
                     entry.select_best_strategy(eff_mask, nonce),
+                    d_seq,
                 )
             } else if let Some(prof) = guard.subnets.get_mut(&prefix) {
                 prof.refresh_unix_ttls(now_unix);
+                prof.temporal_drift_seq = prof.temporal_drift_seq.wrapping_add(1);
+                let d_seq = prof.temporal_drift_seq;
                 let min_floor = if prof.min_synack_win_until_unix_ms > now_unix {
                     prof.min_synack_win
                 } else {
@@ -2085,6 +2160,7 @@ impl HeuristicsEngine {
                     prof.active_veto_mask(now_unix),
                     prof.last_dec_seq > pb_hwm && prof.causal_override,
                     SubnetProfile::pick_from_mask(base_mask, nonce),
+                    d_seq,
                 )
             } else {
                 (
@@ -2096,9 +2172,13 @@ impl HeuristicsEngine {
                     0,
                     false,
                     SubnetProfile::pick_from_mask(base_mask, nonce),
+                    (nonce as u32),
                 )
             }
         };
+
+        // Golden-ratio Weyl sequence for Inter-Flow Temporal Drift (`0` heap allocations)
+        let drift_phi = (drift_seq as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
 
         let eff_rtt = if measured_rtt_ms > 0 {
             measured_rtt_ms
@@ -2129,8 +2209,9 @@ impl HeuristicsEngine {
             boost_128k,
             decoy_suppressed,
         );
-        let ml = neural.infer_hot(&sock_ctx, nonce);
-        let mut knobs = if let Some(ref rule) = pb_match
+        let gen_slots = neural.generative_slots_raw();
+        let ml = neural.infer_hot(&sock_ctx, nonce ^ drift_phi);
+        let raw_knobs = if let Some(ref rule) = pb_match
             && let Some(hint) = rule.knobs_hint
         {
             // Blend Playbook carrier route hint with per-socket jitter, measured RTT & boost flags
@@ -2163,6 +2244,34 @@ impl HeuristicsEngine {
         } else {
             ml.knobs
         };
+        // Apply Inter-Flow Temporal Drift to MicroKnobs so consecutive flows from the same `/24`
+        // never repeat static `(SYN+ACK win, MicroPacer cadence, SNI cut offset, knobs_digest)` tuples
+        let win_drift = ((drift_phi >> 12) & 0x03) as u8;
+        let pace_drift = (((drift_phi >> 20) % 13) as i16) - 5;
+        let cut_drift = (((drift_phi >> 28) % 7) as i8) - 3;
+        let jit_drift = ((drift_phi >> 36) % 6) as u8;
+        let drifted_win_min = raw_knobs.synack_win_min().saturating_add(win_drift).min(60);
+        let drifted_win_max = raw_knobs
+            .synack_win_max()
+            .saturating_add(win_drift)
+            .max(drifted_win_min + 6)
+            .min(96);
+        let drifted_pace = (raw_knobs.pace_scale_pct() as i16 + pace_drift).clamp(45, 220) as u8;
+        let drifted_cut = raw_knobs
+            .sni_cut_offset()
+            .saturating_add(cut_drift)
+            .clamp(-8, 14);
+        let drifted_jitter = raw_knobs.jitter_pct().saturating_add(jit_drift).min(38);
+        let mut knobs = MicroKnobs::pack(
+            drifted_win_min,
+            drifted_win_max,
+            drifted_pace,
+            raw_knobs.shaping_budget_kib(),
+            raw_knobs.decoy_ttl_margin(),
+            drifted_cut,
+            raw_knobs.frame_profile(),
+            drifted_jitter,
+        );
         if boost_128k {
             knobs = knobs.with_boost_128k();
         }
@@ -2186,7 +2295,7 @@ impl HeuristicsEngine {
 
         let all_twelve_open = base_mask == ALL_STRATEGIES_MASK;
 
-        // Tier 1: Manual Operator Pin (supports both classic strategies and 4-phase canonical hybrids!)
+        // Tier 1: Manual Operator Pin (supports classic strategies, topological anchors, and any `gen_*` hybrid!)
         if let Some(ref rule) = pb_match
             && rule.operator_pinned
         {
@@ -2209,7 +2318,7 @@ impl HeuristicsEngine {
             }
         }
 
-        // Tier 2: Weighted Strategy Ensemble (`Top-3 + Canary`) with Soft-Failover & ML Socket Context
+        // Tier 2: Weighted Strategy Ensemble (`Top-3 + Canary`) with Soft-Failover, Live Generative Slots & Inter-Flow Temporal Drift
         if cfg.enabled
             && cfg.subnet_bandit
             && !local_fresher
@@ -2217,7 +2326,7 @@ impl HeuristicsEngine {
             && rule.ensemble_len > 0
         {
             // Softmax / Boltzmann Canary exploration (`1..=25%`) over physically valid profiles
-            // outside the entire active Top-3 ensemble (prevents single-hybrid winner-take-all collapse!)
+            // outside the active Top-3 ensemble (including live evolved generative slots `14..18`!)
             let count = (rule.ensemble_len as usize).min(3);
             if rule.canary_pct > 0 && ((nonce % 100) as u8) < rule.canary_pct && all_twelve_open {
                 let mut adj_logits = [i32::MIN; NUM_PROFILES];
@@ -2226,22 +2335,22 @@ impl HeuristicsEngine {
                     if logit <= -1_000 {
                         continue; // Hard physical incompatibility (e.g. PAWS without TSopt or OOO on PEP)
                     }
+                    let cand = NeuralEngine::generative_profile_from_slots(idx, &gen_slots);
                     let in_active_ensemble = rule
                         .ensemble_profiles
                         .iter()
                         .take(count)
-                        .any(|ep| ep.preset_id() == idx as u8);
+                        .any(|ep| ep.same_phases(cand));
                     if in_active_ensemble {
                         continue;
                     }
-                    let cand = HybridProfile::from_profile_index(idx);
                     let cand_phases = cand.phases_mask();
                     if (veto_mask & cand_phases) != 0
                         || (rule.allowed_mask & (1u16 << (cand.primary_strategy() as u8))) == 0
                     {
                         continue;
                     }
-                    // Subtle +18 exploration affinity ensures all 6 4-phase hybrids get probed evenly
+                    // Subtle +18 exploration affinity ensures topological & generative 4-phase hybrids get probed evenly
                     let adj = logit.saturating_add(if idx >= NUM_STRATEGIES { 18 } else { 0 });
                     adj_logits[idx] = adj;
                     if adj > max_logit {
@@ -2261,14 +2370,16 @@ impl HeuristicsEngine {
                         canary_total_w = canary_total_w.saturating_add(w);
                     }
                     if canary_total_w > 0 {
-                        let mut ticket = ((nonce >> 24) as u32) % canary_total_w;
+                        let mut ticket = (((nonce ^ drift_phi) >> 24) as u32) % canary_total_w;
                         let mut picked = None;
                         for (idx, &w) in weights.iter().enumerate() {
                             if w == 0 {
                                 continue;
                             }
                             if ticket < w {
-                                picked = Some(HybridProfile::from_profile_index(idx));
+                                picked = Some(NeuralEngine::generative_profile_from_slots(
+                                    idx, &gen_slots,
+                                ));
                                 break;
                             }
                             ticket -= w;
@@ -2283,7 +2394,8 @@ impl HeuristicsEngine {
                 }
             }
 
-            // Soft-Failover + ML Socket Context reweighting over Ensemble slots (`0` heap allocs)
+            // Soft-Failover + ML Socket Context + Inter-Flow Temporal Drift phase wave over Ensemble slots (`0` heap allocs)
+            const DRIFT_WAVE_PCT: [u32; 3] = [112, 100, 88];
             let mut eff_w = [0u32; 3];
             let mut total_w = 0u32;
             for (i, slot_w) in eff_w.iter_mut().enumerate().take(count) {
@@ -2295,19 +2407,22 @@ impl HeuristicsEngine {
                 if !all_twelve_open && (base_mask & (1u16 << prim)) == 0 {
                     continue;
                 }
-                let pid = (hp.preset_id() as usize).min(NUM_PROFILES - 1);
-                let logit = ml.profile_logits[pid];
+                let logit = ml.score_hybrid(hp, &gen_slots, &sock_ctx);
                 if logit <= -1_000 {
                     continue; // Hard physical incompatibility (e.g. PAWS without TSopt or OOO on PEP)
                 }
                 let context_mult = (100 + logit.clamp(-60, 120)) as u32;
-                let w = (rule.ensemble_weights[i] as u32).saturating_mul(context_mult);
+                let wave_mult = DRIFT_WAVE_PCT[((drift_seq as usize) + i) % 3];
+                let w = (rule.ensemble_weights[i] as u32)
+                    .saturating_mul(context_mult)
+                    .saturating_mul(wave_mult)
+                    / 100;
                 *slot_w = w;
                 total_w = total_w.saturating_add(w);
             }
 
             if total_w > 0 {
-                let mut ticket = ((nonce >> 16) as u32) % total_w;
+                let mut ticket = (((nonce ^ drift_phi) >> 16) as u32) % total_w;
                 let mut chosen_idx = 0usize;
                 for (i, &w) in eff_w.iter().enumerate().take(count) {
                     if w == 0 {
@@ -2334,7 +2449,7 @@ impl HeuristicsEngine {
             && let Some(hp) = rule.preferred_hybrid
             && hp.is_hybrid()
             && all_twelve_open
-            && (veto_mask & (1u16 << (hp.primary_strategy() as u8))) == 0
+            && (veto_mask & hp.phases_mask()) == 0
         {
             hp
         } else {
@@ -2344,14 +2459,17 @@ impl HeuristicsEngine {
         // Automatic Fast-ML Hybrid synthesis when multiple cascaded conditions co-exist on the route:
         if all_twelve_open && !chosen.is_hybrid() {
             if pep_mode && boost_128k {
-                // Split-TCP PEP + Post-HS byte freeze -> `hybrid_pep_morph` (100% In-Order + Prime Morphing!)
+                // Split-TCP PEP + Post-HS byte freeze -> Topological Anchor #1: `hybrid_pep_morph`
                 chosen = HybridProfile::from_profile_index(12);
             } else if decoy_suppressed && boost_128k {
-                // Short IX hop (H14) + Post-HS freeze (H7/H15) -> `hybrid_ix_guillotine`
+                // Short IX hop (H14) + Post-HS freeze (H7/H15) -> Topological Anchor #2: `hybrid_ix_guillotine`
                 chosen = HybridProfile::from_profile_index(13);
-            } else if min_synack_floor >= 32 && boost_128k && has_tsopt {
-                // Narrow SYN+ACK rejected by CPE (H3) + Post-HS freeze -> `hybrid_cpe_shield`
-                chosen = HybridProfile::from_profile_index(14);
+            } else if min_synack_floor >= 32 && boost_128k {
+                // Narrow SYN+ACK rejected by CPE (H3) + Post-HS freeze -> Wide-window PSD Generative Hybrid (`14` if TSopt, `15` if no-TSopt)
+                chosen = NeuralEngine::generative_profile_from_slots(
+                    if has_tsopt { 14 } else { 15 },
+                    &gen_slots,
+                );
             }
         }
 
@@ -2746,6 +2864,7 @@ impl HeuristicsEngine {
             profile.last_seen_unix_ms = now_unix;
             profile.touch_member(ip, 0, 1, 1, now_ms);
             if profile.is_parallel_burst_duplicate(
+                ip,
                 strategy,
                 DpiAnomalyKind::HoleRetransmitStall,
                 now_ms,
@@ -2844,15 +2963,14 @@ impl HeuristicsEngine {
             profile.last_seen_unix_ms = now_unix;
             if desynced {
                 profile.touch_member(ip, 0, 1, 1, now_ms);
-                if profile.is_parallel_burst_duplicate(strategy, kind, now_ms) {
+                if profile.is_parallel_burst_duplicate(ip, strategy, kind, now_ms) {
                     None
                 } else {
-                    let seq = self.dec_seq.fetch_add(1, Ordering::Relaxed) + 1;
+                    let (allow_rotation, allow_veto) =
+                        profile.evaluate_single_ip_timeout_cascade(ip, now_ms, now_unix);
                     profile.arms[strategy as usize].failures =
                         profile.arms[strategy as usize].failures.saturating_add(1);
                     let arm = profile.arms[strategy as usize];
-                    let veto_now =
-                        arm.failures >= 2 && arm.failures.saturating_mul(2) > arm.successes;
                     if kind == DpiAnomalyKind::SynAckBlackhole {
                         profile.min_synack_win = 64;
                         profile.min_synack_win_until_unix_ms =
@@ -2869,32 +2987,50 @@ impl HeuristicsEngine {
                             now_unix.saturating_add(BOOST_128K_TTL_MS);
                     }
                     profile.rebalance_arms_if_saturated();
-                    let (next, veto_mask) =
-                        profile.escalate_causally(strategy, kind, veto_now, now_unix);
-                    profile.confirmed_score = profile.confirmed_score.saturating_add(2);
-                    profile.last_dec_seq = seq;
-                    self.dirty.store(true, Ordering::Relaxed);
-                    Some(CompactDecisionSlot {
-                        dec_seq: seq,
-                        unix_ms: now_unix,
-                        prefix,
-                        client_ip: ip,
-                        trigger: kind,
-                        old_strategy_idx: strategy as u8,
-                        new_strategy_idx: next as u8,
-                        local_veto_mask: veto_mask,
-                        boost_128k: profile.byte_freeze_boost,
-                        pep_mode: profile.pep_mode,
-                        quic_breaker: profile.quic_breaker_until_ms > now_ms
-                            || profile.quic_breaker_until_unix_ms > now_unix,
-                        rtt_ms: profile.avg_rtt_ms,
-                        arm_scores: profile.compact_arm_scores(),
-                    })
+                    if !allow_rotation {
+                        None
+                    } else {
+                        let seq = self.dec_seq.fetch_add(1, Ordering::Relaxed) + 1;
+                        let veto_now = allow_veto
+                            && arm.failures >= 2
+                            && arm.failures.saturating_mul(2) > arm.successes;
+                        let (next, veto_mask) =
+                            profile.escalate_causally(strategy, kind, veto_now, now_unix);
+                        profile.confirmed_score = profile.confirmed_score.saturating_add(2);
+                        profile.last_dec_seq = seq;
+                        self.dirty.store(true, Ordering::Relaxed);
+                        Some(CompactDecisionSlot {
+                            dec_seq: seq,
+                            unix_ms: now_unix,
+                            prefix,
+                            client_ip: ip,
+                            trigger: kind,
+                            old_strategy_idx: strategy as u8,
+                            new_strategy_idx: next as u8,
+                            local_veto_mask: veto_mask,
+                            boost_128k: profile.byte_freeze_boost,
+                            pep_mode: profile.pep_mode,
+                            quic_breaker: profile.quic_breaker_until_ms > now_ms
+                                || profile.quic_breaker_until_unix_ms > now_unix,
+                            rtt_ms: profile.avg_rtt_ms,
+                            arm_scores: profile.compact_arm_scores(),
+                        })
+                    }
                 }
             } else {
+                let verified_subscriber = profile.member_is_verified(ip);
                 profile.touch_member(ip, 0, 0, 1, now_ms);
-                // Half-open internet port scans (Shodan/Masscan) only bump capped scanner_score
-                profile.scanner_score = profile.scanner_score.saturating_add(1).min(4);
+                if verified_subscriber && kind == DpiAnomalyKind::SynAckBlackhole {
+                    // Verified subscriber IP hitting pre-ACK SYN+ACK loss (e.g. CPE/BNG dropping narrow SYN+ACK windows):
+                    // widen `min_synack_win` floor to 48 B without polluting `scanner_score`!
+                    profile.min_synack_win = profile.min_synack_win.max(48);
+                    profile.min_synack_win_until_unix_ms =
+                        now_unix.saturating_add(BOOST_128K_TTL_MS);
+                    self.dirty.store(true, Ordering::Relaxed);
+                } else {
+                    // Unverified half-open internet port scans (Shodan/Masscan) only bump capped scanner_score
+                    profile.scanner_score = profile.scanner_score.saturating_add(1).min(4);
+                }
                 None
             }
         };
@@ -4167,6 +4303,7 @@ impl HeuristicsEngine {
             profile.tls_alert_hits = profile.tls_alert_hits.saturating_add(1);
             if profile.tls_alert_hits < 2
                 || profile.is_parallel_burst_duplicate(
+                    ip,
                     strategy,
                     DpiAnomalyKind::TransitTlsAlertTamper,
                     now_ms,
@@ -4317,7 +4454,7 @@ impl HeuristicsEngine {
                     if let Some(hp) = rule.preferred_hybrid
                         && hp.is_hybrid()
                     {
-                        item.active_hybrid = Some(hp.as_str());
+                        item.active_hybrid = Some(hp.to_slug_string());
                         continue;
                     }
                     for &hp in rule
@@ -4326,7 +4463,7 @@ impl HeuristicsEngine {
                         .take((rule.ensemble_len as usize).min(3))
                     {
                         if hp.is_hybrid() {
-                            item.active_hybrid = Some(hp.as_str());
+                            item.active_hybrid = Some(hp.to_slug_string());
                             break;
                         }
                     }
@@ -4336,9 +4473,9 @@ impl HeuristicsEngine {
                 }
             }
             if item.pep_mode && item.byte_freeze_boost {
-                item.active_hybrid = Some("hybrid_pep_morph");
+                item.active_hybrid = Some("hybrid_pep_morph".to_string());
             } else if item.decoy_suppressed && item.byte_freeze_boost {
-                item.active_hybrid = Some("hybrid_ix_guillotine");
+                item.active_hybrid = Some("hybrid_ix_guillotine".to_string());
             }
         }
 
@@ -5071,11 +5208,12 @@ mod tests {
             seq_pre_burst + 1,
             "6 parallel sockets in same sweep_expired burst must deduplicate to 1 causal escalation"
         );
-        // Causal DAG from `MultiSlice` on `PostClientHelloBlackhole` escalates to `DecoyFreeMicroslice`,
-        // and `causal_override` MUST serve `DecoyFreeMicroslice` even though `WindowCascade` had an older trial!
+        // Causal DAG from `MultiSlice` on `PostClientHelloBlackhole` (without H14 decoy_suppressed)
+        // escalates to wide-window `CcsAckGate` (`32..64 B`) to avoid narrow-window mobile/CPE friction,
+        // and `causal_override` MUST serve `CcsAckGate` even though `WindowCascade` had an older trial!
         assert_eq!(
             h.recommend_strategy(fixed_ip, &cfg, 5_050),
-            ConcreteStrategy::DecoyFreeMicroslice
+            ConcreteStrategy::CcsAckGate
         );
 
         // Even a 2nd distinct burst 500ms later (`failures = 2` vs `successes = 30`, 93.7% win-rate)
@@ -5128,5 +5266,107 @@ mod tests {
             DpiAnomalyKind::PostClientHelloBlackhole
         );
         assert!(h.min_synack_window_floor(bng_ip) >= 24);
+
+        // Fix #1: Single-IP LTE radio drop across mixed ensemble arms (7 sockets in 10.6s)
+        // must NOT spam 7 dec_seq rotations or burn multi-bit 6h local_veto_mask across the /24!
+        let lte_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 175));
+        let dec_before_lte = h.current_dec_seq();
+        // Simultaneous mixed-strategy sweep tick (<250ms) from the same IP deduplicates to 1 rotation:
+        h.observe_expired_handshake(
+            lte_ip,
+            true,
+            true,
+            ConcreteStrategy::RecordGuillotine,
+            &cfg,
+            10_000,
+        );
+        h.observe_expired_handshake(
+            lte_ip,
+            true,
+            true,
+            ConcreteStrategy::PawsTeardown,
+            &cfg,
+            10_050,
+        );
+        assert_eq!(h.current_dec_seq(), dec_before_lte + 1);
+        // Subsequent stalled sockets from the SAME single IP over 10s are capped to <= 2 rotations & <= 1 veto bit:
+        for (idx, strat) in [
+            ConcreteStrategy::RecordGuillotine,
+            ConcreteStrategy::CcsAckGate,
+            ConcreteStrategy::PawsTeardown,
+            ConcreteStrategy::PacedCheckerboard,
+            ConcreteStrategy::JitterFrameMorph,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            h.observe_expired_handshake(
+                lte_ip,
+                true,
+                true,
+                strat,
+                &cfg,
+                11_500 + (idx as u64) * 1_800,
+            );
+        }
+        assert!(
+            h.current_dec_seq() <= dec_before_lte + 2,
+            "single-IP 10.6s LTE drop must cap dec_seq rotations to <= 2"
+        );
+        let lte_snap = h
+            .snapshot()
+            .top_subnets
+            .into_iter()
+            .find(|s| s.subnet == "198.51.100.0/24")
+            .unwrap();
+        assert!(
+            lte_snap.local_veto_mask.count_ones() <= 1,
+            "single-IP timeout burst must never burn multi-arm veto mask across CGNAT /24"
+        );
+
+        // Fix #2: Verified subscriber IP hitting pre-ACK SynAckBlackhole raises min_synack_win >= 48
+        let rtk_ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 125));
+        h.record_handshake_success(rtk_ip, ConcreteStrategy::WindowCascade, 20_000);
+        assert_eq!(
+            h.observe_expired_handshake(
+                rtk_ip,
+                false,
+                false,
+                ConcreteStrategy::WindowCascade,
+                &cfg,
+                21_000
+            ),
+            DpiAnomalyKind::SynAckBlackhole
+        );
+        assert!(
+            h.min_synack_window_floor(rtk_ip) >= 48,
+            "verified subscriber SynAckBlackhole must widen SYN+ACK floor to >= 48 B"
+        );
+
+        // Inter-Flow Temporal Drift: consecutive flows from the same /24 exhibit distinct drifted MicroKnobs
+        let neural = NeuralEngine::new();
+        let mut seen_digests = std::collections::HashSet::new();
+        for step in 0..8u64 {
+            let dec = h.recommend_hybrid_route_ctx(
+                rtk_ip,
+                TcpOsClass::LinuxAndroid,
+                true,
+                true,
+                54,
+                7,
+                28,
+                true,
+                false,
+                &cfg,
+                ALL_STRATEGIES_MASK,
+                &neural,
+                22_000 + step * 10,
+            );
+            seen_digests.insert(dec.knobs.digest_u32());
+        }
+        assert!(
+            seen_digests.len() >= 3,
+            "Inter-Flow Temporal Drift must vary MicroKnobs across consecutive flows"
+        );
     }
 }

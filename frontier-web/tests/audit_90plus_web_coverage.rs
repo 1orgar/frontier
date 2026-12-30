@@ -1636,6 +1636,10 @@ fn test_v1_2_offline_mmdb_hot_reload_sse_live_stream_and_ml_bff_routes() {
                     let req = read_full_http_req(&mut st);
                     let body = if req.contains("/api/v1/ml/train-push") {
                         r#"{"model_version":3,"source":"clickhouse_residual_l2","trained_samples":512,"etc_mimicry_score_pct":96}"#
+                    } else if req.contains("/api/v1/ml/adversarial") {
+                        r#"{"overall_evasion_score_pct":95,"psd_entropy_score_pct":97,"temporal_drift_score_pct":93,"monoculture_risk_pct":7}"#
+                    } else if req.contains("/api/v1/correlations") {
+                        r#"{"lookback_hours":24,"evaluated_events":64,"waves":[]}"#
                     } else if req.contains("/api/v1/ml/status") {
                         r#"{"model_version":2,"source":"clickhouse_residual_l2","trained_samples":256,"etc_mimicry_score_pct":95}"#
                     } else {
@@ -1720,6 +1724,26 @@ fn test_v1_2_offline_mmdb_hot_reload_sse_live_stream_and_ml_bff_routes() {
     );
     assert_eq!(ml_st_code, 200);
     assert!(String::from_utf8_lossy(&ml_st_body).contains("\"model_version\":2"));
+
+    let (adv_code, _, adv_body) = raw_http_bytes(
+        web_addr,
+        &format!(
+            "GET /api/analytics/ml/adversarial?lookback_hours=24 HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+            login.token
+        ),
+    );
+    assert_eq!(adv_code, 200);
+    assert!(String::from_utf8_lossy(&adv_body).contains("\"overall_evasion_score_pct\":95"));
+
+    let (corr_code, _, corr_body) = raw_http_bytes(
+        web_addr,
+        &format!(
+            "GET /api/analytics/correlations?lookback_hours=24 HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+            login.token
+        ),
+    );
+    assert_eq!(corr_code, 200);
+    assert!(String::from_utf8_lossy(&corr_body).contains("\"lookback_hours\":24"));
 
     let (ml_push_code, _, ml_push_body) = raw_http_bytes(
         web_addr,

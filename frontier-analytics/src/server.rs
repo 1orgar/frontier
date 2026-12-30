@@ -116,7 +116,9 @@ async fn handle_conn(
                     "GET /api/v1/playbook/config",
                     "PUT /api/v1/playbook/config",
                     "POST /api/v1/playbook/push",
+                    "GET /api/v1/correlations",
                     "GET /api/v1/ml/status",
+                    "GET /api/v1/ml/adversarial",
                     "POST /api/v1/ml/train-push",
                 ]
             });
@@ -241,10 +243,24 @@ async fn handle_conn(
                 Err(e) => write_err(&mut stream, 502, &e).await,
             }
         }
+        ("GET", "/api/v1/correlations") => {
+            let hrs = parse_query_u64(&req.query, "lookback_hours");
+            match engine.cross_asn_correlations(hrs).await {
+                Ok(rep) => write_json(&mut stream, 200, &rep).await,
+                Err(e) => write_err(&mut stream, 502, &e).await,
+            }
+        }
         ("GET", "/api/v1/ml/status") => match engine.ml_status_snapshot().await {
             Ok(rep) => write_json(&mut stream, 200, &rep).await,
             Err(e) => write_err(&mut stream, 502, &e).await,
         },
+        ("GET", "/api/v1/ml/adversarial") => {
+            let hrs = parse_query_u64(&req.query, "lookback_hours");
+            match engine.adversarial_simulation_snapshot(hrs).await {
+                Ok(rep) => write_json(&mut stream, 200, &rep).await,
+                Err(e) => write_err(&mut stream, 502, &e).await,
+            }
+        }
         ("POST" | "PUT", "/api/v1/ml/train-push") => {
             match engine.train_and_push_neural_model().await {
                 Ok(rep) => write_json(&mut stream, 200, &rep).await,

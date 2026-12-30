@@ -61,6 +61,7 @@ fn spawn_mock_frontier_and_analytics(
         while !stop_fr.load(Ordering::Relaxed) {
             match fr_listener.accept() {
                 Ok((mut st, _)) => {
+                    let _ = st.set_nonblocking(false);
                     let _ = st.set_read_timeout(Some(Duration::from_millis(300)));
                     let mut b = [0u8; 4096];
                     let n = st.read(&mut b).unwrap_or(0);
@@ -169,18 +170,44 @@ fn spawn_mock_frontier_and_analytics(
                         "/api/v1/decisions" => (
                             200,
                             false,
-                            json!({
-                                "dec_seq": 12,
-                                "decisions": [
-                                    {
-                                        "seq": 12,
-                                        "subnet": "198.51.100.0/24",
-                                        "trigger": "spoofed_rst",
-                                        "old_strategy": "single_hole",
-                                        "new_strategy": "paws_teardown"
-                                    }
-                                ]
-                            }),
+                            json!([
+                                {
+                                    "dec_seq": 10,
+                                    "ts_ms": 1_798_632_739_600u64,
+                                    "subnet": "198.51.100.0/24",
+                                    "client_ip": "198.51.100.75",
+                                    "trigger": "post_ch_blackhole",
+                                    "old_strategy": "record_guillotine",
+                                    "new_strategy": "decoy_free_microslice",
+                                    "rtt_ms": 42,
+                                    "local_veto_mask": 16,
+                                    "boost_128k": true
+                                },
+                                {
+                                    "dec_seq": 11,
+                                    "ts_ms": 1_798_632_742_100u64,
+                                    "subnet": "198.51.100.0/24",
+                                    "client_ip": "198.51.100.75",
+                                    "trigger": "post_ch_blackhole",
+                                    "old_strategy": "paws_teardown",
+                                    "new_strategy": "ccs_ack_gate",
+                                    "rtt_ms": 45,
+                                    "local_veto_mask": 80,
+                                    "boost_128k": true
+                                },
+                                {
+                                    "dec_seq": 12,
+                                    "ts_ms": 1_798_632_745_000u64,
+                                    "subnet": "198.51.100.0/24",
+                                    "client_ip": "198.51.100.75",
+                                    "trigger": "spoofed_rst",
+                                    "old_strategy": "decoy_free_microslice",
+                                    "new_strategy": "paws_teardown",
+                                    "rtt_ms": 48,
+                                    "local_veto_mask": 336,
+                                    "boost_128k": true
+                                }
+                            ]),
                         ),
                         "/api/v1/bans" => (
                             200,
@@ -275,6 +302,7 @@ fn spawn_mock_frontier_and_analytics(
         while !stop_an.load(Ordering::Relaxed) {
             match an_listener.accept() {
                 Ok((mut st, _)) => {
+                    let _ = st.set_nonblocking(false);
                     let _ = st.set_read_timeout(Some(Duration::from_millis(300)));
                     let mut b = [0u8; 8192];
                     let n = st.read(&mut b).unwrap_or(0);
@@ -286,9 +314,38 @@ fn spawn_mock_frontier_and_analytics(
 
                     // Enforce read-only invariant on frontier-analytics!
                     assert!(
-                        method == "GET" || (method == "POST" && path == "/api/v1/query"),
+                        method == "GET"
+                            || (method == "POST"
+                                && (path == "/api/v1/query" || path == "/api/v1/export")),
                         "unexpected non-readonly call on analytics: {method} {path}"
                     );
+
+                    if method == "POST" && path == "/api/v1/export" {
+                        let ndjson_rows = vec![
+                            json!({"ts_ms": 1_798_630_000_000u64, "kind": "handshake_ok", "client_ip": "198.51.100.10", "subnet": "198.51.100.0/24", "asn": 12389, "os": "iOS / macOS", "sni": "example.com", "strategy": "hybrid_cpe_shield", "syn_ttl": 54, "syn_rtt_ms": 22, "synack_win": 36, "retransmits": 0, "flags": ["tsopt", "sack", "h2"]}),
+                            json!({"ts_ms": 1_798_630_005_000u64, "kind": "handshake_ok", "client_ip": "198.51.200.12", "subnet": "198.51.200.0/24", "asn": 12389, "os": "Windows", "sni": "example.com", "strategy": "hybrid_stealth_h2", "syn_ttl": 121, "syn_rtt_ms": 15, "synack_win": 24, "retransmits": 0, "flags": ["sack", "h2"]}),
+                            json!({"ts_ms": 1_798_632_739_000u64, "kind": "synack_blackhole", "client_ip": "198.51.100.75", "subnet": "198.51.100.0/24", "asn": 12389, "os": "Windows", "sni": "", "strategy": "", "syn_ttl": 121, "syn_rtt_ms": 0, "synack_win": 8, "retransmits": 0, "flags": ["sack"]}),
+                            json!({"ts_ms": 1_798_632_740_000u64, "kind": "synack_blackhole", "client_ip": "198.51.100.75", "subnet": "198.51.100.0/24", "asn": 12389, "os": "Windows", "sni": "", "strategy": "", "syn_ttl": 121, "syn_rtt_ms": 0, "synack_win": 10, "retransmits": 0, "flags": ["sack"]}),
+                            json!({"ts_ms": 1_798_632_741_000u64, "kind": "spoofed_rst", "client_ip": "198.51.100.75", "subnet": "198.51.100.0/24", "asn": 12389, "os": "Windows", "sni": "", "strategy": "decoy_free_microslice", "syn_ttl": 121, "anomaly_ttl": 53, "delta_ttl": 68, "syn_rtt_ms": 0, "synack_win": 8, "retransmits": 1, "flags": ["sack"]}),
+                            json!({"ts_ms": 1_798_632_742_000u64, "kind": "post_ch_blackhole", "client_ip": "198.51.100.75", "subnet": "198.51.100.0/24", "asn": 12389, "os": "Windows", "sni": "example.com", "strategy": "decoy_free_microslice", "syn_ttl": 121, "syn_rtt_ms": 1450, "synack_win": 8, "retransmits": 2, "flags": ["sack", "ech"]}),
+                            json!({"ts_ms": 1_798_632_743_000u64, "kind": "decoy_ttl_overreach", "client_ip": "198.51.100.75", "subnet": "198.51.100.0/24", "asn": 12389, "os": "Windows", "sni": "example.com", "strategy": "multi_slice", "syn_ttl": 121, "syn_rtt_ms": 800, "synack_win": 20, "retransmits": 1, "flags": ["sack", "ech"]}),
+                            json!({"ts_ms": 1_798_632_744_000u64, "kind": "spoofed_rst", "client_ip": "198.51.100.75", "subnet": "198.51.100.0/24", "asn": 12389, "os": "Windows", "sni": "example.com", "strategy": "hybrid_stealth_h2", "syn_ttl": 121, "anomaly_ttl": 53, "delta_ttl": 68, "syn_rtt_ms": 30, "synack_win": 24, "retransmits": 0, "flags": ["sack", "post_hs"]}),
+                            json!({"ts_ms": 1_798_632_745_000u64, "kind": "post_ch_blackhole", "client_ip": "198.51.100.75", "subnet": "198.51.100.0/24", "asn": 12389, "os": "Windows", "sni": "", "strategy": "", "syn_ttl": 121, "syn_rtt_ms": 30, "synack_win": 24, "retransmits": 0, "flags": ["sack"]}),
+                            json!({"ts_ms": 1_798_632_746_000u64, "kind": "scanner_payload", "client_ip": "203.0.113.99", "subnet": "203.0.113.0/24", "asn": 8075, "os": "Raw / Scanner", "sni": "", "strategy": "", "syn_ttl": 240, "syn_rtt_ms": 0, "synack_win": 0, "retransmits": 0, "flags": []}),
+                        ];
+                        let mut nd = String::new();
+                        for r in ndjson_rows {
+                            nd.push_str(&serde_json::to_string(&r).unwrap());
+                            nd.push('\n');
+                        }
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            nd.len(),
+                            nd
+                        );
+                        let _ = st.write_all(resp.as_bytes());
+                        continue;
+                    }
 
                     let cur_hs = hs_an.load(Ordering::Relaxed);
                     let body_val = match (method, path) {
@@ -298,12 +355,41 @@ fn spawn_mock_frontier_and_analytics(
                             "lag_bytes": 0,
                             "pending_forensic_segments": 0
                         }),
+                        ("GET", "/api/v1/facets") => json!({
+                            "asns": [
+                                { "asn": 12389, "as_org": "PJSC Rostelecom", "country": "RU", "events": 500 },
+                                { "asn": 12958, "as_org": "T2 Mobile LLC", "country": "RU", "events": 40 },
+                                { "asn": 64555, "as_org": "ExampleCustomOrg Telecom", "country": "RU", "events": 12 }
+                            ],
+                            "countries": ["RU", "US"],
+                            "snis": ["example.com"],
+                            "oses": ["Windows", "iOS / macOS"]
+                        }),
                         ("GET", "/api/v1/ml/status") => json!({
                             "model_version": 27,
-                            "etc_mimicry_score_pct": 85,
+                            "etc_mimicry_score_pct": 94,
                             "monoculture_hhi_pct": 12,
                             "change_points_applied": 3,
+                            "generative_hybrids": ["gen_cg_rg_fp_psd", "gen_ms_rg_bt_psd", "gen_wc_cg_fp_jm", "gen_wc_ir_fp_ijm"],
                             "last_push_error": null
+                        }),
+                        ("GET", "/api/v1/ml/adversarial") => json!({
+                            "overall_evasion_score_pct": 95,
+                            "psd_entropy_score_pct": 97,
+                            "temporal_drift_score_pct": 93,
+                            "monoculture_risk_pct": 8
+                        }),
+                        ("GET", "/api/v1/correlations") => json!({
+                            "lookback_hours": 24,
+                            "evaluated_events": 120,
+                            "waves": [
+                                {
+                                    "signature_kind": "SYNC_TRANSIT_TTL_INJECTOR",
+                                    "severity": "high",
+                                    "title": "Synchronized ΔTTL -12 Injector Wave",
+                                    "recommended_profile": "gen_cg_rg_fp_psd"
+                                }
+                            ]
                         }),
                         ("GET", "/api/v1/playbook/config") => json!({
                             "auto_sync_enabled": true,
@@ -325,74 +411,117 @@ fn spawn_mock_frontier_and_analytics(
                                 }
                             ]
                         }),
-                        ("POST", "/api/v1/query") => json!({
-                            "summary": {
-                                "total_events": cur_hs + 14,
-                                "ok_events": cur_hs,
-                                "fail_events": 10,
-                                "anomaly_events": 14,
-                                "scanner_events": 8,
-                                "win_rate_pct": 99.0,
-                                "unique_ips": 25
-                            },
-                            "grouped_rows": [
-                                {
-                                    "key": "AS12389",
-                                    "label": "AS12389 · Example Telecom PJSC",
-                                    "asn": 12389,
-                                    "country": "RU",
-                                    "ok": cur_hs,
-                                    "fail": 0,
-                                    "anomalies": 4,
-                                    "scanners": 0,
-                                    "win_rate_pct": 100.0,
-                                    "avg_rtt_ms": 22,
-                                    "avg_retransmits": 0.05,
-                                    "best_strategy": "hybrid_cpe_shield",
-                                    "subnets_count": 2
+                        ("POST", "/api/v1/query") => {
+                            let is_subnet_grp = req.contains("\"group_by\":\"subnet\"");
+                            let grouped_rows = if is_subnet_grp {
+                                json!([
+                                    {
+                                        "key": "198.51.100.0/24",
+                                        "label": "198.51.100.0/24",
+                                        "asn": 12389,
+                                        "country": "RU",
+                                        "ok": 20,
+                                        "fail": 5,
+                                        "anomalies": 6,
+                                        "scanners": 0,
+                                        "win_rate_pct": 80.0,
+                                        "avg_rtt_ms": 40,
+                                        "avg_retransmits": 0.2,
+                                        "best_strategy": "hybrid_cpe_shield",
+                                        "subnets_count": 1,
+                                        "bgp_prefixes": ["198.51.0.0/17"]
+                                    },
+                                    {
+                                        "key": "198.51.200.0/24",
+                                        "label": "198.51.200.0/24",
+                                        "asn": 12389,
+                                        "country": "RU",
+                                        "ok": 30,
+                                        "fail": 0,
+                                        "anomalies": 0,
+                                        "scanners": 0,
+                                        "win_rate_pct": 100.0,
+                                        "avg_rtt_ms": 15,
+                                        "avg_retransmits": 0.0,
+                                        "best_strategy": "hybrid_stealth_h2",
+                                        "subnets_count": 1,
+                                        "bgp_prefixes": ["198.51.128.0/17"]
+                                    }
+                                ])
+                            } else {
+                                json!([
+                                    {
+                                        "key": "AS12389",
+                                        "label": "AS12389 · Example Telecom PJSC",
+                                        "asn": 12389,
+                                        "country": "RU",
+                                        "ok": cur_hs,
+                                        "fail": 0,
+                                        "anomalies": 4,
+                                        "scanners": 0,
+                                        "win_rate_pct": 100.0,
+                                        "avg_rtt_ms": 22,
+                                        "avg_retransmits": 0.05,
+                                        "best_strategy": "hybrid_cpe_shield",
+                                        "subnets_count": 2
+                                    },
+                                    {
+                                        "key": "AS8075",
+                                        "label": "AS8075 · Microsoft Corporation",
+                                        "asn": 8075,
+                                        "country": "US",
+                                        "ok": 0,
+                                        "fail": 10,
+                                        "anomalies": 10,
+                                        "scanners": 8,
+                                        "win_rate_pct": 0.0,
+                                        "avg_rtt_ms": 145,
+                                        "avg_retransmits": 0.0,
+                                        "best_strategy": "—",
+                                        "subnets_count": 1
+                                    }
+                                ])
+                            };
+                            json!({
+                                "summary": {
+                                    "total_events": cur_hs + 14,
+                                    "ok_events": cur_hs,
+                                    "fail_events": 10,
+                                    "anomaly_events": 14,
+                                    "scanner_events": 8,
+                                    "win_rate_pct": 99.0,
+                                    "unique_ips": 25
                                 },
-                                {
-                                    "key": "AS8075",
-                                    "label": "AS8075 · Microsoft Corporation",
-                                    "asn": 8075,
-                                    "country": "US",
-                                    "ok": 0,
-                                    "fail": 10,
-                                    "anomalies": 10,
-                                    "scanners": 8,
-                                    "win_rate_pct": 0.0,
-                                    "avg_rtt_ms": 145,
-                                    "avg_retransmits": 0.0,
-                                    "best_strategy": "—",
-                                    "subnets_count": 1
-                                }
-                            ],
-                            "viterbi_regimes": [
-                                {
-                                    "asn": 12389,
-                                    "as_org": "Example Telecom PJSC",
-                                    "country": "RU",
-                                    "current_regime": "active_injector",
-                                    "confidence_pct": 99,
-                                    "transitions_count": 1,
-                                    "recommended_ensemble": [
-                                        { "profile": "hybrid_cascade_paws", "weight_pct": 45 }
-                                    ]
-                                }
-                            ],
-                            "discovered_patterns": [
-                                {
-                                    "severity": "warn",
-                                    "code": "SPOOFED_RST_INJECTION",
-                                    "title": "Post-handshake TCP RST mitigated by RstGuard"
-                                }
-                            ],
-                            "strategy_matrix": [],
-                            "ttl_clusters": [],
-                            "freeze_buckets": [],
-                            "decisions": [],
-                            "events": []
-                        }),
+                                "grouped_rows": grouped_rows,
+                                "carrier_regimes": [
+                                    {
+                                        "asn": 12389,
+                                        "as_org": "Example Telecom PJSC",
+                                        "country": "RU",
+                                        "current_regime": "active_injector",
+                                        "confidence_pct": 99,
+                                        "transitions_count": 1,
+                                        "recommended_ensemble": [
+                                            { "profile": "hybrid_cascade_paws", "weight_pct": 45 }
+                                        ]
+                                    }
+                                ],
+                                "discovered_patterns": [
+                                    {
+                                        "severity": "warn",
+                                        "code": "SPOOFED_RST_INJECTION",
+                                        "title": "Post-handshake TCP RST mitigated by RstGuard"
+                                    }
+                                ],
+                                "strategy_matrix": [],
+                                "ttl_clusters": [],
+                                "freeze_buckets": [],
+                                "recent_decisions": [],
+                                "recent_passports": [
+                                    { "kind": "spoofed_rst", "client_ip": "198.51.100.75" }
+                                ]
+                            })
+                        }
                         _ => json!({ "error": "not found" }),
                     };
 
@@ -582,10 +711,10 @@ fn test_streamable_http_mcp_full_lifecycle_all_readonly_tools_prompts_resources_
         }
     };
 
-    // 5. `tools/list` -> 6 strictly read-only tools (also test SSE-only framing!)
+    // 5. `tools/list` -> 9 strictly read-only tools (also test SSE-only framing!)
     let tools_res = post_rpc(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}), true);
     let tools = tools_res["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 6);
+    assert_eq!(tools.len(), 9);
     for t in tools {
         assert_eq!(t["annotations"]["readOnlyHint"], true);
         assert_eq!(t["annotations"]["destructiveHint"], false);
@@ -706,12 +835,94 @@ fn test_streamable_http_mcp_full_lifecycle_all_readonly_tools_prompts_resources_
     );
     assert_eq!(xray["result"]["structuredContent"]["matched_count"], 1);
 
+    // 6b. Execute new deep-forensics tools (`frontier_root_cause_diagnosis`, `frontier_timeline_anomalies`, `frontier_compare_profiles`)
+    for diag_target in [
+        "Ростелеком",
+        "Т2",
+        "AS12389,AS42610",
+        "198.51.100.0/24",
+        "example.com",
+        "ExampleCustomOrg",
+    ] {
+        let diag = post_rpc(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 91,
+                "method": "tools/call",
+                "params": {
+                    "name": "frontier_root_cause_diagnosis",
+                    "arguments": { "target": diag_target, "hours": 24, "episode_gap_secs": 60 }
+                }
+            }),
+            false,
+        );
+        assert_eq!(diag["result"]["isError"], false);
+        if diag_target == "Ростелеком" {
+            let sc = &diag["result"]["structuredContent"];
+            assert_eq!(sc["blast_radius"], "single_ip");
+            let codes: Vec<&str> = sc["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|f| f["code"].as_str())
+                .collect();
+            assert!(codes.contains(&"ISOLATED_BLAST_RADIUS"));
+            assert!(codes.contains(&"PRE_SNI_TRANSPORT_DOMINANCE"));
+            assert!(codes.contains(&"LAST_MILE_RTT_CONGESTION"));
+            assert!(codes.contains(&"TRANSIT_SPOOFED_RST_INJECTOR"));
+            assert!(codes.contains(&"PARALLEL_SOCKET_VETO_CASCADE"));
+            assert!(codes.contains(&"NARROW_SYNACK_WINDOW_FRICTION"));
+            assert!(codes.contains(&"REGIONAL_BGP_VITERBI_DILUTION"));
+            assert!(codes.contains(&"WINDOWS_NO_TSOPT_PAWS_EXCLUSION"));
+            assert!(codes.contains(&"DECOY_TTL_OVERREACH_H14"));
+            assert!(codes.contains(&"ECH_EXTENSION_INTERFERENCE"));
+        }
+    }
+
+    for tl_args in [
+        json!({ "hours": 24, "bucket_minutes": 30 }),
+        json!({ "target": "Ростелеком", "hours": 24, "bucket_minutes": 60 }),
+    ] {
+        let tl = post_rpc(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 92,
+                "method": "tools/call",
+                "params": { "name": "frontier_timeline_anomalies", "arguments": tl_args }
+            }),
+            false,
+        );
+        assert_eq!(tl["result"]["isError"], false);
+        assert!(
+            !tl["result"]["structuredContent"]["buckets"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    for cmp_args in [
+        json!({ "hours": 24 }),
+        json!({ "target": "Т2", "hours": 24, "os_filter": "Windows" }),
+    ] {
+        let cmp = post_rpc(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 93,
+                "method": "tools/call",
+                "params": { "name": "frontier_compare_profiles", "arguments": cmp_args }
+            }),
+            false,
+        );
+        assert_eq!(cmp["result"]["isError"], false);
+    }
+
     // 7. Prompts, Resources, Ping, Logging & Batch JSON-RPC
     let pr_list = post_rpc(
         json!({"jsonrpc":"2.0","id":10,"method":"prompts/list"}),
         false,
     );
-    assert_eq!(pr_list["result"]["prompts"].as_array().unwrap().len(), 3);
+    assert_eq!(pr_list["result"]["prompts"].as_array().unwrap().len(), 4);
     for (pname, pargs) in [
         ("server-health", json!({"window_minutes": "30"})),
         (
@@ -719,6 +930,10 @@ fn test_streamable_http_mcp_full_lifecycle_all_readonly_tools_prompts_resources_
             json!({"target": "AS12389", "hours": 12}),
         ),
         ("perimeter-security-digest", json!({"hours": 6})),
+        (
+            "diagnose-carrier-incident",
+            json!({"carrier": "Ростелеком", "hours": "24"}),
+        ),
     ] {
         let pr = post_rpc(
             json!({"jsonrpc":"2.0","id":11,"method":"prompts/get","params":{"name":pname,"arguments":pargs}}),
@@ -731,12 +946,16 @@ fn test_streamable_http_mcp_full_lifecycle_all_readonly_tools_prompts_resources_
         json!({"jsonrpc":"2.0","id":12,"method":"resources/list"}),
         false,
     );
-    assert_eq!(res_list["result"]["resources"].as_array().unwrap().len(), 2);
+    assert_eq!(res_list["result"]["resources"].as_array().unwrap().len(), 3);
     let _ = post_rpc(
         json!({"jsonrpc":"2.0","id":13,"method":"resources/templates/list"}),
         false,
     );
-    for uri in ["frontier://status/live", "frontier://ml/status"] {
+    for uri in [
+        "frontier://status/live",
+        "frontier://ml/status",
+        "frontier://playbook/live",
+    ] {
         let rr = post_rpc(
             json!({"jsonrpc":"2.0","id":14,"method":"resources/read","params":{"uri":uri}}),
             false,
@@ -1101,4 +1320,33 @@ fn test_mcp_bruteforce_lockout_progressive_backoff_xff_antispoof_and_recovery() 
     mcp_h.join().unwrap();
     fr_h.join().unwrap();
     an_h.join().unwrap();
+}
+
+#[test]
+fn test_v1_3_generative_hybrid_formula_decoder_branches() {
+    use frontier_mcp::forensics::{decode_hybrid_formula, is_hybrid_profile};
+
+    for slug in [
+        "hybrid_pep_morph",
+        "hybrid_ix_guillotine",
+        "hybrid_cpe_shield",
+        "hybrid_stealth_h2",
+        "hybrid_cascade_paws",
+        "hybrid_inorder_gate",
+        "gen_cg_rg_fp_psd",
+        "gen_sh_dr_nd_ijm",
+        "gen_dh_ms_bt_jm",
+        "gen_pc_pt_fp_pc",
+        "gen_wc_dm_fp_rg",
+        "gen_jm_ir_xx_ir",
+    ] {
+        assert!(is_hybrid_profile(slug));
+        assert!(
+            decode_hybrid_formula(slug).is_some(),
+            "missing formula for {slug}"
+        );
+    }
+    assert!(!is_hybrid_profile("record_guillotine"));
+    assert!(decode_hybrid_formula("record_guillotine").is_none());
+    assert!(decode_hybrid_formula("gen_a_b_c_d_e").is_none());
 }

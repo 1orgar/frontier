@@ -124,7 +124,8 @@ pub struct CompactForensicSlot {
     pub kind: ForensicKind,
     pub client_ip: IpAddr,
     pub os_class: TcpOsClass,
-    pub strategy_idx: u8, // 0..18 = ALL_PROFILE_NAMES, 254 = hybrid_custom_repair, 255 = None
+    pub strategy_idx: u8, // 0..18 = ALL_PROFILE_NAMES, 254 = custom generative/repair, 255 = None
+    pub hybrid_raw: u32,  // Packed 4-phase HybridProfile(u32), u32::MAX = None
     pub knobs_digest: u32,
     pub syn_ttl: u8,
     pub anomaly_ttl: u8,
@@ -148,6 +149,7 @@ impl Default for CompactForensicSlot {
             client_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             os_class: TcpOsClass::Unknown,
             strategy_idx: 255,
+            hybrid_raw: u32::MAX,
             knobs_digest: 0,
             syn_ttl: 0,
             anomaly_ttl: 0,
@@ -386,6 +388,7 @@ impl ForensicRecorder {
             client_ip,
             os_class,
             strategy_idx,
+            hybrid_raw: hybrid.map(|h| h.0).unwrap_or(u32::MAX),
             knobs_digest,
             syn_ttl,
             anomaly_ttl,
@@ -710,7 +713,11 @@ pub fn spawn_forensics_worker(
             let pb = Path::new(pb_path);
             let _ = engine.heuristics.load_playbook(pb);
             let neural_path = pb.with_file_name("neural-model.json");
-            let _ = engine.neural.load_from_path(&neural_path);
+            if engine.neural.load_from_path(&neural_path) {
+                engine
+                    .metrics
+                    .sync_generative_slots(&engine.neural.generative_slots_raw());
+            }
         }
         if let Some(rf_path) = hcfg
             .persist_path
@@ -787,10 +794,12 @@ fn expand_slot_to_record(id: u64, slot: &CompactForensicSlot) -> ForensicRecord 
     let sni = std::str::from_utf8(&slot.sni_bytes[..slot.sni_len as usize])
         .unwrap_or("")
         .to_string();
-    let strategy = if (slot.strategy_idx as usize) < NUM_PROFILES {
+    let strategy = if slot.hybrid_raw != u32::MAX {
+        Some(HybridProfile(slot.hybrid_raw).to_slug_string())
+    } else if (slot.strategy_idx as usize) < NUM_PROFILES {
         Some(ALL_PROFILE_NAMES[slot.strategy_idx as usize].to_string())
     } else if slot.strategy_idx == 254 {
-        Some("hybrid_custom_repair".to_string())
+        Some("gen_custom".to_string())
     } else {
         None
     };

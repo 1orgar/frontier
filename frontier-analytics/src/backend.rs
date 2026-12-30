@@ -1,9 +1,11 @@
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use crate::correlation::detect_cross_asn_correlations;
+use crate::mmdb::MmdbEnricher;
 use crate::models::{
     ALL_PROFILES, ALL_STRATEGIES, ALL_STRATEGIES_MASK, ANTI_FREEZE_MASK, AsnFacet,
     CarrierRegimeReport, DecisionChRow, DiscoveredPattern, EnsembleSlot, FREEZE_BUCKET_LABELS,
@@ -11,8 +13,8 @@ use crate::models::{
     KindCountRow, MicroKnobsConfig, NUM_PROFILES, NUM_STRATEGIES, PlaybookConfig, PlaybookRule,
     QueryRequest, QueryResponse, QuerySummary, StrategyPerfRow, StrategyPlaybook, TimelineBucket,
     TtlClusterRow, choose_timeline_step_ms, classify_ttl_delta, freeze_bucket_index,
-    is_effective_failure_event, is_ok_kind, is_pre_3whs_scanner_probe, is_scanner_kind,
-    now_unix_ms, profile_index_from_name,
+    is_effective_failure_event, is_hybrid_profile_name, is_ok_kind, is_pre_3whs_scanner_probe,
+    is_pre_sni_failure_event, is_scanner_kind, now_unix_ms, profile_index_from_name,
 };
 
 const PLAYBOOK_RULE_TTL_MS: u64 = 48 * 3_600_000;
@@ -103,10 +105,10 @@ fn map_hybrid_to_base_strategy_idx(p_idx: usize) -> usize {
         0..=11 => p_idx,
         12 => 11, // hybrid_pep_morph -> inorder_record_step
         13 => 8,  // hybrid_ix_guillotine -> decoy_free_microslice
-        14 => 4,  // hybrid_cpe_shield -> record_guillotine
-        15 => 6,  // hybrid_cascade_paws -> paws_teardown
-        16 => 4,  // hybrid_stealth_h2 -> record_guillotine
-        _ => 11,  // hybrid_inorder_gate -> inorder_record_step
+        14 => 4,  // gen_cg_rg_fp_psd -> record_guillotine
+        15 => 4,  // gen_ms_rg_bt_psd -> record_guillotine
+        16 => 9,  // gen_wc_cg_fp_jm -> ccs_ack_gate
+        _ => 11,  // gen_wc_ir_fp_ijm -> inorder_record_step
     }
 }
 
@@ -235,18 +237,18 @@ impl ScopeAcc {
             scope_hash = scope_hash.wrapping_mul(0x0100_0000_01b3);
         }
         const TRANSPARENT_HYBRID_RING: [&str; 5] = [
-            "hybrid_stealth_h2",
-            "hybrid_cpe_shield",
-            "hybrid_cascade_paws",
-            "hybrid_inorder_gate",
+            "gen_ms_rg_bt_psd",
+            "gen_cg_rg_fp_psd",
+            "gen_wc_cg_fp_jm",
+            "gen_wc_ir_fp_ijm",
             "hybrid_ix_guillotine",
         ];
         let companion = match inferred_regime {
             "post_hs_etc_shaper" => {
                 if (scope_hash & 1) == 0 {
-                    "hybrid_cpe_shield"
+                    "gen_cg_rg_fp_psd"
                 } else {
-                    "hybrid_stealth_h2"
+                    "gen_ms_rg_bt_psd"
                 }
             }
             "split_tcp_pep" => "hybrid_pep_morph",
@@ -256,7 +258,7 @@ impl ScopeAcc {
 
         let hybrid_count_in_raw = ensemble_raw
             .iter()
-            .filter(|(n, _)| n.starts_with("hybrid_"))
+            .filter(|(n, _)| is_hybrid_profile_name(n))
             .count();
         if !ensemble_raw.is_empty() && !ensemble_raw.iter().any(|(n, _)| n == companion) {
             if hybrid_count_in_raw == 0 {
@@ -335,6 +337,8 @@ impl ScopeAcc {
 }
 
 /// Overlays decoded `HMM + Viterbi` carrier transit regimes & regime-tailored hybrid ensembles onto a synthesized Playbook.
+/// Matches exact `(ASN, BGP Supernet)` (`AS{asn}:{bgp_prefix}`) first before falling back to `AS{asn}` so healthy regional
+/// BGP supernets never overwrite or dilute impaired regional BGP supernets inside multi-region carriers.
 pub fn enrich_playbook_with_viterbi_regimes(
     pb: &mut StrategyPlaybook,
     regimes: &[CarrierRegimeReport],
@@ -343,7 +347,18 @@ pub fn enrich_playbook_with_viterbi_regimes(
     let mut by_key: HashMap<&str, &CarrierRegimeReport> = HashMap::new();
     for r in regimes {
         if r.asn > 0 {
-            by_asn.insert(r.asn, r);
+            // Prefer largest-sample or unpartitioned fallback for ASN-level fallback map
+            let replace = match by_asn.get(&r.asn) {
+                None => true,
+                Some(prev) => {
+                    (r.bgp_prefix.is_empty() && !prev.bgp_prefix.is_empty())
+                        || (r.bgp_prefix.is_empty() == prev.bgp_prefix.is_empty()
+                            && r.sample_count > prev.sample_count)
+                }
+            };
+            if replace {
+                by_asn.insert(r.asn, r);
+            }
         }
         by_key.insert(r.carrier_key.as_str(), r);
     }
@@ -352,11 +367,33 @@ pub fn enrich_playbook_with_viterbi_regimes(
         if rule.operator_pinned {
             continue;
         }
-        let matched = if rule.asn > 0 {
-            by_asn.get(&rule.asn).copied()
+        let regional_key = if rule.asn > 0 && !rule.bgp_prefix.is_empty() {
+            Some(format!("AS{}:{}", rule.asn, rule.bgp_prefix))
         } else {
-            by_key.get(rule.cidr.as_str()).copied()
+            None
         };
+        let matched = regional_key
+            .as_deref()
+            .and_then(|rk| by_key.get(rk).copied())
+            .or_else(|| {
+                if !rule.bgp_prefix.is_empty() {
+                    by_key.get(rule.bgp_prefix.as_str()).copied()
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                if rule.asn > 0 {
+                    // Only fall back to ASN-wide report when that report itself is unpartitioned
+                    // or matches this rule's BGP supernet!
+                    by_asn
+                        .get(&rule.asn)
+                        .copied()
+                        .filter(|r| r.bgp_prefix.is_empty() || r.bgp_prefix == rule.bgp_prefix)
+                } else {
+                    by_key.get(rule.cidr.as_str()).copied()
+                }
+            });
         if let Some(reg) = matched {
             rule.viterbi_regime = Some(reg.current_regime.clone());
             if reg.current_regime != "transparent" && reg.confidence_pct >= 70 {
@@ -380,7 +417,7 @@ pub fn enrich_playbook_with_viterbi_regimes(
                     if let Some(pos) = rule
                         .ensemble
                         .iter()
-                        .rposition(|e| e.profile.starts_with("hybrid_"))
+                        .rposition(|e| is_hybrid_profile_name(&e.profile))
                         && rule.ensemble.len() >= 3
                         && pos > 0
                     {
@@ -852,11 +889,33 @@ struct MemState {
 #[derive(Default)]
 pub struct MemoryBackend {
     inner: Mutex<MemState>,
+    mmdb: Option<Arc<MmdbEnricher>>,
 }
 
 impl MemoryBackend {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_mmdb(mut self, mmdb: Arc<MmdbEnricher>) -> Self {
+        self.mmdb = Some(mmdb);
+        self
+    }
+
+    fn build_bgp_map(&self, events: &[ForensicChRow]) -> HashMap<String, String> {
+        let mut map = HashMap::new();
+        let Some(ref mmdb) = self.mmdb else {
+            return map;
+        };
+        for ev in events {
+            if !ev.subnet.is_empty() && !map.contains_key(&ev.subnet) {
+                let (_, _, _, bgp) = mmdb.lookup_cidr_or_ip(&ev.subnet);
+                if !bgp.is_empty() {
+                    map.insert(ev.subnet.clone(), bgp);
+                }
+            }
+        }
+        map
     }
 }
 
@@ -947,6 +1006,7 @@ pub fn evaluate_query_on_slice(
 ) -> QueryResponse {
     let mut ok_events = 0u64;
     let mut fail_events = 0u64;
+    let mut pre_sni_fail_events = 0u64;
     let mut anomaly_events = 0u64;
     let mut scanner_events = 0u64;
     let mut ips = HashSet::new();
@@ -963,6 +1023,8 @@ pub fn evaluate_query_on_slice(
         samples: u64,
     }
     let mut strat_acc: [StratAcc; NUM_PROFILES] = std::array::from_fn(|_| StratAcc::default());
+    let mut custom_gen_acc: std::collections::BTreeMap<String, StratAcc> =
+        std::collections::BTreeMap::new();
     let mut freeze_raw: [(u64, u32, u32); 6] = [(0, 0, 0); 6];
     let mut ttl_map: HashMap<i16, (u64, String)> = HashMap::new();
 
@@ -974,6 +1036,7 @@ pub fn evaluate_query_on_slice(
         total: u64,
         ok: u64,
         fail: u64,
+        pre_sni_fail: u64,
         anomalies: u64,
         scanners: u64,
         rtt_sum: u64,
@@ -990,6 +1053,7 @@ pub fn evaluate_query_on_slice(
     for ev in matched {
         let is_scan = is_scanner_kind(&ev.kind);
         let is_fail = !is_scan && is_effective_failure_event(ev);
+        let is_pre_sni_fail = is_fail && is_pre_sni_failure_event(ev);
         let is_ok = !is_scan && is_ok_kind(&ev.kind);
 
         if is_ok {
@@ -997,6 +1061,9 @@ pub fn evaluate_query_on_slice(
         }
         if is_fail {
             fail_events += 1;
+            if is_pre_sni_fail {
+                pre_sni_fail_events += 1;
+            }
         }
         if ev.is_anomaly > 0 {
             anomaly_events += 1;
@@ -1012,18 +1079,33 @@ pub fn evaluate_query_on_slice(
         }
 
         let strat_idx = profile_index_from_name(&ev.strategy);
-        if !is_scan && let Some(si) = strat_idx {
-            let st = &mut strat_acc[si];
-            if is_ok {
-                st.ok += 1;
-            } else if is_fail {
-                st.fail += 1;
-            }
-            st.retrans_sum += ev.retransmits as u64;
-            st.samples += 1;
-            if ev.syn_rtt_ms > 0 {
-                st.rtt_sum += ev.syn_rtt_ms as u64;
-                st.rtt_cnt += 1;
+        if !is_scan {
+            if let Some(si) = strat_idx {
+                let st = &mut strat_acc[si];
+                if is_ok {
+                    st.ok += 1;
+                } else if is_fail {
+                    st.fail += 1;
+                }
+                st.retrans_sum += ev.retransmits as u64;
+                st.samples += 1;
+                if ev.syn_rtt_ms > 0 {
+                    st.rtt_sum += ev.syn_rtt_ms as u64;
+                    st.rtt_cnt += 1;
+                }
+            } else if is_hybrid_profile_name(&ev.strategy) {
+                let st = custom_gen_acc.entry(ev.strategy.clone()).or_default();
+                if is_ok {
+                    st.ok += 1;
+                } else if is_fail {
+                    st.fail += 1;
+                }
+                st.retrans_sum += ev.retransmits as u64;
+                st.samples += 1;
+                if ev.syn_rtt_ms > 0 {
+                    st.rtt_sum += ev.syn_rtt_ms as u64;
+                    st.rtt_cnt += 1;
+                }
             }
         }
 
@@ -1121,6 +1203,9 @@ pub fn evaluate_query_on_slice(
         }
         if is_fail {
             g.fail += 1;
+            if is_pre_sni_fail {
+                g.pre_sni_fail += 1;
+            }
         }
         if ev.is_anomaly > 0 {
             g.anomalies += 1;
@@ -1163,21 +1248,31 @@ pub fn evaluate_query_on_slice(
     } else {
         100.0
     };
+    let tls_sni_fail_events = fail_events.saturating_sub(pre_sni_fail_events);
+    let tls_denom = ok_events + tls_sni_fail_events;
+    let tls_sni_win_rate_pct = if tls_denom > 0 {
+        ((ok_events as f64 / tls_denom as f64) * 1000.0).round() / 10.0
+    } else {
+        100.0
+    };
 
     let summary = QuerySummary {
         total_events: matched.len() as u64,
         ok_events,
         fail_events,
+        pre_sni_fail_events,
+        tls_sni_fail_events,
         anomaly_events,
         scanner_events,
         win_rate_pct,
+        tls_sni_win_rate_pct,
         unique_ips: ips.len() as u64,
         unique_subnets: subnets.len() as u64,
         unique_asns: asns.len() as u64,
         query_elapsed_ms: elapsed_ms,
     };
 
-    let strategy_matrix: Vec<StrategyPerfRow> = ALL_PROFILES
+    let mut strategy_matrix: Vec<StrategyPerfRow> = ALL_PROFILES
         .iter()
         .enumerate()
         .map(|(idx, &name)| {
@@ -1204,6 +1299,28 @@ pub fn evaluate_query_on_slice(
             }
         })
         .collect();
+    for (name, a) in custom_gen_acc {
+        let tot = a.ok + a.fail;
+        strategy_matrix.push(StrategyPerfRow {
+            strategy: name,
+            ok: a.ok,
+            fail: a.fail,
+            win_rate_pct: if tot > 0 {
+                ((a.ok as f64 / tot as f64) * 1000.0).round() / 10.0
+            } else {
+                100.0
+            },
+            avg_retransmits: if a.samples > 0 {
+                ((a.retrans_sum as f64 / a.samples as f64) * 100.0).round() / 10.0
+            } else {
+                0.0
+            },
+            avg_rtt_ms: a
+                .rtt_sum
+                .checked_div(a.rtt_cnt)
+                .map_or(0, |v| v.min(u16::MAX as u64) as u16),
+        });
+    }
 
     let freeze_buckets: Vec<FreezeBucketRow> = freeze_raw
         .iter()
@@ -1237,6 +1354,13 @@ pub fn evaluate_query_on_slice(
             } else {
                 100.0
             };
+            let tls_fail = g.fail.saturating_sub(g.pre_sni_fail);
+            let tls_tot = g.ok + tls_fail;
+            let tls_wr = if tls_tot > 0 {
+                ((g.ok as f64 / tls_tot as f64) * 1000.0).round() / 10.0
+            } else {
+                100.0
+            };
             let best_strategy = if g.ok > 0 {
                 g.strat_ok
                     .iter()
@@ -1255,9 +1379,12 @@ pub fn evaluate_query_on_slice(
                 total: g.total,
                 ok: g.ok,
                 fail: g.fail,
+                pre_sni_fail: g.pre_sni_fail,
+                tls_sni_fail: tls_fail,
                 anomalies: g.anomalies,
                 scanners: g.scanners,
                 win_rate_pct: wr,
+                tls_sni_win_rate_pct: tls_wr,
                 avg_rtt_ms: g
                     .rtt_sum
                     .checked_div(g.rtt_cnt)
@@ -1344,6 +1471,7 @@ pub fn evaluate_query_on_slice(
     timeline.truncate(240);
 
     let viterbi_regimes = crate::viterbi::decode_carrier_regimes(matched);
+    let cross_asn_correlations = detect_cross_asn_correlations(matched, &HashMap::new(), 24).waves;
 
     QueryResponse {
         summary,
@@ -1359,6 +1487,7 @@ pub fn evaluate_query_on_slice(
         timeline,
         kind_breakdown,
         viterbi_regimes,
+        cross_asn_correlations,
     }
 }
 
@@ -1526,9 +1655,15 @@ impl AnalyticsBackend for MemoryBackend {
                 (m, g.decisions.clone())
             };
             let elapsed_ms = started.elapsed().as_millis() as u64;
-            Ok(evaluate_query_on_slice(
-                &matched, &decisions, &req, elapsed_ms,
-            ))
+            let mut resp = evaluate_query_on_slice(&matched, &decisions, &req, elapsed_ms);
+            let bgp_map = self.build_bgp_map(&matched);
+            if !bgp_map.is_empty() {
+                resp.viterbi_regimes =
+                    crate::viterbi::decode_carrier_regimes_with_bgp(&matched, &bgp_map);
+                resp.cross_asn_correlations =
+                    detect_cross_asn_correlations(&matched, &bgp_map, 24).waves;
+            }
+            Ok(resp)
         })
     }
 
@@ -1646,7 +1781,10 @@ impl AnalyticsBackend for MemoryBackend {
                     .cloned()
                     .collect()
             };
-            Ok(crate::viterbi::decode_carrier_regimes(&slice))
+            let bgp_map = self.build_bgp_map(&slice);
+            Ok(crate::viterbi::decode_carrier_regimes_with_bgp(
+                &slice, &bgp_map,
+            ))
         })
     }
 

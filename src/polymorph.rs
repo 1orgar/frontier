@@ -9,7 +9,7 @@ use crate::packet::PayloadSliceSpec;
 pub const MAX_RAW_SLICES: usize = 16;
 pub const NUM_STRATEGIES: usize = 12;
 pub const NUM_HYBRIDS: usize = 6;
-pub const NUM_PROFILES: usize = NUM_STRATEGIES + NUM_HYBRIDS; // 18 (12 classic + 6 canonical hybrids)
+pub const NUM_PROFILES: usize = NUM_STRATEGIES + NUM_HYBRIDS; // 18 (12 base + 2 topological anchors + 4 generative slots)
 pub const ALL_STRATEGIES_MASK: u16 = (1u16 << NUM_STRATEGIES) - 1; // 0x0FFF
 pub const ALL_PROFILES_MASK: u32 = (1u32 << NUM_PROFILES) - 1; // 0x0003_FFFF
 pub const ANTI_FREEZE_MASK: u16 = 0x0FF8; // S4..S12 (excludes S1..S3 simple hole strategies)
@@ -32,10 +32,10 @@ pub const ALL_PROFILE_NAMES: [&str; NUM_PROFILES] = [
     "inorder_record_step",
     "hybrid_pep_morph",
     "hybrid_ix_guillotine",
-    "hybrid_cpe_shield",
-    "hybrid_cascade_paws",
-    "hybrid_stealth_h2",
-    "hybrid_inorder_gate",
+    "gen_cg_rg_fp_psd",
+    "gen_ms_rg_bt_psd",
+    "gen_wc_cg_fp_jm",
+    "gen_wc_ir_fp_ijm",
 ];
 
 /// Compact register-resident (`8 bytes` / `u64`, `0` heap allocations) dynamic micro-parameters
@@ -245,12 +245,37 @@ pub enum DecoyMode {
     FullTtlPaws = 2,
 }
 
+impl DecoyMode {
+    #[inline]
+    pub const fn short_code(self) -> &'static str {
+        match self {
+            Self::Disabled => "nd",
+            Self::BoundedTtl => "bt",
+            Self::FullTtlPaws => "fp",
+        }
+    }
+
+    #[inline]
+    pub fn from_short_code(code: &str) -> Option<Self> {
+        match code {
+            "nd" | "no" | "disabled" => Some(Self::Disabled),
+            "bt" | "bounded" | "bounded_ttl" => Some(Self::BoundedTtl),
+            "fp" | "paws" | "full_ttl_paws" => Some(Self::FullTtlPaws),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PostHsMode {
     FollowStrategy(ConcreteStrategy),
     /// `S12 × S11` hybrid: 100% strictly ascending in-order `seq` slices cut along prime lengths
     /// (`83..521 ± 7 B`) with RTT-adaptive `MicroPacer` dispersion (survives Split-TCP PEP + defeats ETC ML).
     InorderJitterMorph,
+    /// Lossless L3/L4 Byte Budget / Packet Size Distribution (`PSD`) Histogram Shaping (`0` AEAD payload tampering):
+    /// projects post-handshake TCP segments onto a trimodal empirical CDN/HTTP-2 frame-length distribution
+    /// with `16 KiB` intra-flow epoch drift to eliminate sliding-window KS / KL-divergence & byte-counter locks.
+    PsdHistogramMorph,
 }
 
 impl PostHsMode {
@@ -259,23 +284,42 @@ impl PostHsMode {
         match self {
             Self::FollowStrategy(s) => s as u8,
             Self::InorderJitterMorph => 12,
+            Self::PsdHistogramMorph => 13,
         }
     }
 
     #[inline]
     pub const fn from_code(code: u8) -> Self {
-        if code >= 12 {
-            Self::InorderJitterMorph
-        } else {
-            Self::FollowStrategy(ConcreteStrategy::from_index(code as usize))
+        match code {
+            12 => Self::InorderJitterMorph,
+            13.. => Self::PsdHistogramMorph,
+            c => Self::FollowStrategy(ConcreteStrategy::from_index(c as usize)),
         }
     }
 
     #[inline]
     pub const fn is_anti_freeze(self) -> bool {
         match self {
-            Self::InorderJitterMorph => true,
+            Self::InorderJitterMorph | Self::PsdHistogramMorph => true,
             Self::FollowStrategy(s) => s.is_anti_freeze(),
+        }
+    }
+
+    #[inline]
+    pub const fn short_code(self) -> &'static str {
+        match self {
+            Self::FollowStrategy(s) => s.short_code(),
+            Self::InorderJitterMorph => "ijm",
+            Self::PsdHistogramMorph => "psd",
+        }
+    }
+
+    #[inline]
+    pub fn from_short_code(code: &str) -> Option<Self> {
+        match code {
+            "ijm" | "inorder_jitter_morph" => Some(Self::InorderJitterMorph),
+            "psd" | "psd_histogram_morph" => Some(Self::PsdHistogramMorph),
+            other => ConcreteStrategy::from_short_code(other).map(Self::FollowStrategy),
         }
     }
 }
@@ -285,7 +329,7 @@ impl PostHsMode {
 /// - `bits 4..8`: Phase II (`ServerHello + CCS + Cert`)
 /// - `bits 8..10`: Phase III (`Decoy / Control Plane`)
 /// - `bits 10..14`: Phase IV (`Post-Handshake 24..128 KiB Burst`)
-/// - `bits 16..24`: Canonical profile index (`0..18`, or `255` for dynamically repaired custom hybrid)
+/// - `bits 16..24`: Canonical profile index (`0..14` base + anchors, `14..18` evolved generative slots, `255` custom generative/repair)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HybridProfile(pub u32);
 
@@ -313,6 +357,16 @@ impl HybridProfile {
     }
 
     #[inline]
+    pub const fn with_preset_id(self, preset_id: u8) -> Self {
+        Self((self.0 & 0x0000_FFFF) | ((preset_id as u32) << 16))
+    }
+
+    #[inline]
+    pub const fn same_phases(self, other: Self) -> bool {
+        (self.0 & 0x3FFF) == (other.0 & 0x3FFF)
+    }
+
+    #[inline]
     pub const fn uniform(s: ConcreteStrategy) -> Self {
         let decoy = match s {
             ConcreteStrategy::DecoyFreeMicroslice | ConcreteStrategy::InorderRecordStep => {
@@ -325,10 +379,20 @@ impl HybridProfile {
     }
 
     #[inline]
+    pub const fn default_generative_seeds() -> [Self; 4] {
+        [
+            Self::from_profile_index(14),
+            Self::from_profile_index(15),
+            Self::from_profile_index(16),
+            Self::from_profile_index(17),
+        ]
+    }
+
+    #[inline]
     pub const fn from_profile_index(idx: usize) -> Self {
         match idx % NUM_PROFILES {
             0..=11 => Self::uniform(ConcreteStrategy::from_index(idx)),
-            // 12: hybrid_pep_morph — Carrier Split-TCP / LTE-PEP + Anti-ML In-Order Prime Morphing
+            // 12: hybrid_pep_morph — Topological Anchor #1: Carrier Split-TCP / LTE-PEP + Anti-ML In-Order Prime Morphing
             12 => Self::compose(
                 ConcreteStrategy::InorderRecordStep,
                 ConcreteStrategy::InorderRecordStep,
@@ -336,7 +400,7 @@ impl HybridProfile {
                 PostHsMode::InorderJitterMorph,
                 12,
             ),
-            // 13: hybrid_ix_guillotine — Short 4ms IX hop (0 TTL decoys) + Guillotine + JitterMorph
+            // 13: hybrid_ix_guillotine — Topological Anchor #2: Short 4ms IX hop (0 TTL decoys) + Guillotine + JitterMorph
             13 => Self::compose(
                 ConcreteStrategy::WindowCascade,
                 ConcreteStrategy::RecordGuillotine,
@@ -344,31 +408,31 @@ impl HybridProfile {
                 PostHsMode::FollowStrategy(ConcreteStrategy::JitterFrameMorph),
                 13,
             ),
-            // 14: hybrid_cpe_shield — Wide CPE-safe SYN+ACK + Guillotine + Full-TTL PAWS + JitterMorph
+            // 14: gen_cg_rg_fp_psd — Generative Seed #1: Wide CPE-safe SYN+ACK + Guillotine + Full-TTL PAWS + PSD Histogram Shaping
             14 => Self::compose(
                 ConcreteStrategy::CcsAckGate,
                 ConcreteStrategy::RecordGuillotine,
                 DecoyMode::FullTtlPaws,
-                PostHsMode::FollowStrategy(ConcreteStrategy::JitterFrameMorph),
+                PostHsMode::PsdHistogramMorph,
                 14,
             ),
-            // 15: hybrid_cascade_paws — Zero-loss WindowCascade + RTT-gated CCS + PAWS + Checkerboard
+            // 15: gen_ms_rg_bt_psd — Generative Seed #2: TSopt-free MultiSlice + Guillotine + BoundedTtl + PSD Histogram Shaping
             15 => Self::compose(
-                ConcreteStrategy::WindowCascade,
-                ConcreteStrategy::CcsAckGate,
-                DecoyMode::FullTtlPaws,
-                PostHsMode::FollowStrategy(ConcreteStrategy::PacedCheckerboard),
-                15,
-            ),
-            // 16: hybrid_stealth_h2 — MultiSlice + Guillotine + BoundedTtl + Checkerboard
-            16 => Self::compose(
                 ConcreteStrategy::MultiSlice,
                 ConcreteStrategy::RecordGuillotine,
                 DecoyMode::BoundedTtl,
-                PostHsMode::FollowStrategy(ConcreteStrategy::PacedCheckerboard),
+                PostHsMode::PsdHistogramMorph,
+                15,
+            ),
+            // 16: gen_wc_cg_fp_jm — Generative Seed #3: Zero-loss WindowCascade + RTT-gated CCS + PAWS + Prime JitterMorph
+            16 => Self::compose(
+                ConcreteStrategy::WindowCascade,
+                ConcreteStrategy::CcsAckGate,
+                DecoyMode::FullTtlPaws,
+                PostHsMode::FollowStrategy(ConcreteStrategy::JitterFrameMorph),
                 16,
             ),
-            // 17: hybrid_inorder_gate — WindowCascade + InorderStep + Full-TTL PAWS + InorderJitterMorph
+            // 17: gen_wc_ir_fp_ijm — Generative Seed #4: WindowCascade + InorderStep + Full-TTL PAWS + InorderJitterMorph
             _ => Self::compose(
                 ConcreteStrategy::WindowCascade,
                 ConcreteStrategy::InorderRecordStep,
@@ -384,12 +448,35 @@ impl HybridProfile {
         if let Some(s) = ConcreteStrategy::from_name(trimmed) {
             return Some(Self::uniform(s));
         }
+        if let Some(rest) = trimmed
+            .strip_prefix("gen_")
+            .or_else(|| trimmed.strip_prefix("gen-"))
+        {
+            let mut parts = rest.split(['_', '-']);
+            let p1 = ConcreteStrategy::from_short_code(parts.next()?)?;
+            let p2 = ConcreteStrategy::from_short_code(parts.next()?)?;
+            let dcy = DecoyMode::from_short_code(parts.next()?)?;
+            let p4 = PostHsMode::from_short_code(parts.next()?)?;
+            if parts.next().is_some() {
+                return None;
+            }
+            let raw_cand = Self::compose(p1, p2, dcy, p4, 255);
+            for canonical_idx in NUM_STRATEGIES..NUM_PROFILES {
+                let canon = Self::from_profile_index(canonical_idx);
+                if raw_cand.same_phases(canon) {
+                    return Some(canon);
+                }
+            }
+            return Some(raw_cand);
+        }
         match trimmed {
             "hybrid_pep_morph" | "hybrid-pep-morph" => Some(Self::from_profile_index(12)),
             "hybrid_ix_guillotine" | "hybrid-ix-guillotine" => Some(Self::from_profile_index(13)),
+            // Backward-compatible legacy static hybrid aliases mapped onto generative seeds
+            // so existing persisted `playbook.json` / historical ClickHouse rows upgrade seamlessly:
             "hybrid_cpe_shield" | "hybrid-cpe-shield" => Some(Self::from_profile_index(14)),
-            "hybrid_cascade_paws" | "hybrid-cascade-paws" => Some(Self::from_profile_index(15)),
-            "hybrid_stealth_h2" | "hybrid-stealth-h2" => Some(Self::from_profile_index(16)),
+            "hybrid_stealth_h2" | "hybrid-stealth-h2" => Some(Self::from_profile_index(15)),
+            "hybrid_cascade_paws" | "hybrid-cascade-paws" => Some(Self::from_profile_index(16)),
             "hybrid_inorder_gate" | "hybrid-inorder-gate" => Some(Self::from_profile_index(17)),
             _ => None,
         }
@@ -430,6 +517,11 @@ impl HybridProfile {
     }
 
     #[inline]
+    pub const fn is_generative(self) -> bool {
+        self.preset_id() >= 14
+    }
+
+    #[inline]
     pub const fn primary_strategy(self) -> ConcreteStrategy {
         let pid = self.preset_id() as usize;
         if pid < NUM_STRATEGIES {
@@ -445,12 +537,90 @@ impl HybridProfile {
         if pid < NUM_PROFILES {
             ALL_PROFILE_NAMES[pid]
         } else {
-            "hybrid_custom_repair"
+            "gen_custom"
         }
     }
 
-    /// Maps any `HybridProfile` (`0..12` base, `12..18` canonical 4-phase hybrid, or `255` repaired hybrid)
-    /// onto its canonical `0..NUM_PROFILES` (`0..18`) telemetry slot (`0` heap allocations).
+    /// Zero-allocation canonical slug formatter (`0 B` heap allocations on hot path):
+    /// - `0..12`: classic base strategy name (`single_hole..inorder_record_step`)
+    /// - `12..14`: topological static anchors (`hybrid_pep_morph`, `hybrid_ix_guillotine`)
+    /// - `14..`: exact 4-phase generative slug `gen_<p1>_<p2>_<d>_<p4>` (`<= 19` ASCII bytes)
+    #[inline]
+    pub fn write_slug(self, buf: &mut [u8; 32]) -> &str {
+        let pid = self.preset_id() as usize;
+        if pid < 14 {
+            let s = ALL_PROFILE_NAMES[pid].as_bytes();
+            buf[..s.len()].copy_from_slice(s);
+            return std::str::from_utf8(&buf[..s.len()]).unwrap_or("record_guillotine");
+        }
+        // Check if this generative/repaired hybrid actually matches one of the 2 topological anchors
+        if self.same_phases(Self::from_profile_index(12)) {
+            let s = b"hybrid_pep_morph";
+            buf[..s.len()].copy_from_slice(s);
+            return std::str::from_utf8(&buf[..s.len()]).unwrap_or("hybrid_pep_morph");
+        }
+        if self.same_phases(Self::from_profile_index(13)) {
+            let s = b"hybrid_ix_guillotine";
+            buf[..s.len()].copy_from_slice(s);
+            return std::str::from_utf8(&buf[..s.len()]).unwrap_or("hybrid_ix_guillotine");
+        }
+        let p1 = self.inbound_strategy().short_code().as_bytes();
+        let p2 = self.server_hello_strategy().short_code().as_bytes();
+        let dcy = self.decoy_mode().short_code().as_bytes();
+        let p4 = self.post_hs_mode().short_code().as_bytes();
+        let mut pos = 0usize;
+        buf[pos..pos + 4].copy_from_slice(b"gen_");
+        pos += 4;
+        buf[pos..pos + p1.len()].copy_from_slice(p1);
+        pos += p1.len();
+        buf[pos] = b'_';
+        pos += 1;
+        buf[pos..pos + p2.len()].copy_from_slice(p2);
+        pos += p2.len();
+        buf[pos] = b'_';
+        pos += 1;
+        buf[pos..pos + dcy.len()].copy_from_slice(dcy);
+        pos += dcy.len();
+        buf[pos] = b'_';
+        pos += 1;
+        buf[pos..pos + p4.len()].copy_from_slice(p4);
+        pos += p4.len();
+        std::str::from_utf8(&buf[..pos]).unwrap_or("gen_cg_rg_fp_psd")
+    }
+
+    #[inline]
+    pub fn to_slug_string(self) -> String {
+        let mut buf = [0u8; 32];
+        self.write_slug(&mut buf).to_string()
+    }
+
+    /// Maps any `HybridProfile` onto its `0..NUM_PROFILES` (`0..18`) telemetry slot against live `gen_slots` (`0` heap allocs).
+    #[inline]
+    pub fn metrics_slot_with_generative(self, gen_slots: &[u32; 4]) -> usize {
+        let pid = self.preset_id() as usize;
+        if pid < 14 {
+            return pid;
+        }
+        if self.same_phases(Self::from_profile_index(12)) {
+            return 12;
+        }
+        if self.same_phases(Self::from_profile_index(13)) {
+            return 13;
+        }
+        for (k, &raw) in gen_slots.iter().enumerate() {
+            if self.same_phases(Self(raw)) {
+                return 14 + k;
+            }
+        }
+        if pid < NUM_PROFILES {
+            pid
+        } else {
+            14 + (((self.0 as usize) ^ ((self.0 >> 7) as usize)) & 3)
+        }
+    }
+
+    /// Maps any `HybridProfile` (`0..12` base, `12..14` anchor, `14..18` generative, or `255` custom)
+    /// onto a `0..NUM_PROFILES` (`0..18`) slot (`0` heap allocations).
     #[inline]
     pub const fn metrics_profile_index(self) -> usize {
         let pid = self.preset_id() as usize;
@@ -458,18 +628,18 @@ impl HybridProfile {
             pid
         } else if matches!(self.post_hs_mode(), PostHsMode::InorderJitterMorph) {
             if matches!(self.decoy_mode(), DecoyMode::FullTtlPaws) {
-                17 // hybrid_inorder_gate
+                17
             } else {
-                12 // hybrid_pep_morph
+                12
             }
         } else if matches!(self.decoy_mode(), DecoyMode::Disabled) {
-            13 // hybrid_ix_guillotine
+            13
         } else if matches!(self.inbound_strategy(), ConcreteStrategy::CcsAckGate) {
-            14 // hybrid_cpe_shield
-        } else if matches!(self.server_hello_strategy(), ConcreteStrategy::CcsAckGate) {
-            15 // hybrid_cascade_paws
+            14
+        } else if matches!(self.decoy_mode(), DecoyMode::BoundedTtl) {
+            15
         } else {
-            16 // hybrid_stealth_h2
+            16
         }
     }
 
@@ -481,6 +651,35 @@ impl HybridProfile {
     #[inline]
     pub const fn uses_paws_teardown(self) -> bool {
         matches!(self.decoy_mode(), DecoyMode::FullTtlPaws)
+    }
+
+    /// Returns `true` when ANY of the 4 phases requires client `TCP TSopt` (`PAWS` sequence rejection).
+    #[inline]
+    pub const fn requires_tsopt(self) -> bool {
+        self.uses_paws_teardown()
+            || matches!(self.inbound_strategy(), ConcreteStrategy::PawsTeardown)
+            || matches!(self.server_hello_strategy(), ConcreteStrategy::PawsTeardown)
+            || matches!(
+                self.post_hs_mode(),
+                PostHsMode::FollowStrategy(ConcreteStrategy::PawsTeardown)
+            )
+    }
+
+    /// Returns `true` when all 4 phases satisfy Carrier Split-TCP / LTE-PEP strict in-order constraints.
+    #[inline]
+    pub const fn is_pep_compatible(self) -> bool {
+        let inb_ok = matches!(
+            self.inbound_strategy(),
+            ConcreteStrategy::InorderRecordStep | ConcreteStrategy::WindowCascade
+        );
+        let sh_ok = self.server_hello_strategy().is_strictly_inorder();
+        let dcy_ok = !matches!(self.decoy_mode(), DecoyMode::BoundedTtl);
+        let post_ok = match self.post_hs_mode() {
+            PostHsMode::InorderJitterMorph => true,
+            PostHsMode::PsdHistogramMorph => sh_ok,
+            PostHsMode::FollowStrategy(s) => s.is_strictly_inorder(),
+        };
+        inb_ok && sh_ok && dcy_ok && post_ok
     }
 
     /// Bitmask of all `ConcreteStrategy` arms participating across all 4 phases of this hybrid profile
@@ -501,6 +700,13 @@ impl HybridProfile {
             PostHsMode::InorderJitterMorph => {
                 mask |= (1u16 << (ConcreteStrategy::InorderRecordStep as u8))
                     | (1u16 << (ConcreteStrategy::JitterFrameMorph as u8));
+            }
+            PostHsMode::PsdHistogramMorph => {
+                if self.server_hello_strategy().is_strictly_inorder() {
+                    mask |= 1u16 << (ConcreteStrategy::InorderRecordStep as u8);
+                } else {
+                    mask |= 1u16 << (ConcreteStrategy::JitterFrameMorph as u8);
+                }
             }
         }
         mask
@@ -546,6 +752,18 @@ impl HybridProfile {
                     pid = 255;
                 }
             }
+            if matches!(inb, ConcreteStrategy::PawsTeardown) {
+                inb = ConcreteStrategy::MultiSlice;
+                if pid >= 14 {
+                    pid = 255;
+                }
+            }
+            if matches!(sh, ConcreteStrategy::PawsTeardown) {
+                sh = ConcreteStrategy::RecordGuillotine;
+                if pid >= 14 {
+                    pid = 255;
+                }
+            }
             if matches!(
                 post,
                 PostHsMode::FollowStrategy(ConcreteStrategy::PawsTeardown)
@@ -553,7 +771,7 @@ impl HybridProfile {
                 post = if pep_mode {
                     PostHsMode::InorderJitterMorph
                 } else {
-                    PostHsMode::FollowStrategy(ConcreteStrategy::JitterFrameMorph)
+                    PostHsMode::PsdHistogramMorph
                 };
             }
         }
@@ -562,6 +780,8 @@ impl HybridProfile {
             dcy = DecoyMode::Disabled;
             if (pid as usize) < NUM_STRATEGIES && inb.uses_decoys() {
                 pid = 13; // hybrid_ix_guillotine semantics
+            } else if pid >= 14 {
+                pid = 255;
             }
         }
 
@@ -603,12 +823,12 @@ impl HybridProfile {
             3 => {
                 dcy = DecoyMode::Disabled;
             }
-            // Phase 4: Post-handshake 16-24 KiB freeze (H7) or rwnd clamp (H15) -> upgrade ONLY Post-HS!
+            // Phase 4: Post-handshake 16-24 KiB freeze (H7) or rwnd clamp (H15) -> upgrade ONLY Post-HS to PSD / InorderMorph!
             _ => {
                 post = if pep_mode || sh.is_strictly_inorder() {
                     PostHsMode::InorderJitterMorph
                 } else {
-                    PostHsMode::FollowStrategy(ConcreteStrategy::JitterFrameMorph)
+                    PostHsMode::PsdHistogramMorph
                 };
             }
         }
@@ -683,6 +903,43 @@ impl ConcreteStrategy {
             Self::CcsAckGate => "ccs_ack_gate",
             Self::JitterFrameMorph => "jitter_frame_morph",
             Self::InorderRecordStep => "inorder_record_step",
+        }
+    }
+
+    #[inline]
+    pub const fn short_code(self) -> &'static str {
+        match self {
+            Self::SingleHole => "sh",
+            Self::DisorderReverse => "dr",
+            Self::DualHole => "dh",
+            Self::MultiSlice => "ms",
+            Self::RecordGuillotine => "rg",
+            Self::PacedCheckerboard => "pc",
+            Self::PawsTeardown => "pt",
+            Self::WindowCascade => "wc",
+            Self::DecoyFreeMicroslice => "df",
+            Self::CcsAckGate => "cg",
+            Self::JitterFrameMorph => "jm",
+            Self::InorderRecordStep => "ir",
+        }
+    }
+
+    #[inline]
+    pub fn from_short_code(code: &str) -> Option<Self> {
+        match code {
+            "sh" => Some(Self::SingleHole),
+            "dr" => Some(Self::DisorderReverse),
+            "dh" => Some(Self::DualHole),
+            "ms" => Some(Self::MultiSlice),
+            "rg" => Some(Self::RecordGuillotine),
+            "pc" => Some(Self::PacedCheckerboard),
+            "pt" => Some(Self::PawsTeardown),
+            "wc" => Some(Self::WindowCascade),
+            "df" => Some(Self::DecoyFreeMicroslice),
+            "cg" => Some(Self::CcsAckGate),
+            "jm" => Some(Self::JitterFrameMorph),
+            "ir" => Some(Self::InorderRecordStep),
+            other => Self::from_name(other),
         }
     }
 
@@ -1256,6 +1513,83 @@ fn partition_range_into_chunks(
             ((eff_min + eff_max) / 2)
                 .min(rem.saturating_sub(12))
                 .max(12)
+        };
+        let next = cursor + take;
+        out[n] = PayloadSliceSpec {
+            start: cursor,
+            end: next,
+            ip_id_delta: id_base.wrapping_add(n as u16),
+            keep_psh: next == end,
+        };
+        cursor = next;
+        n += 1;
+    }
+    if cursor < end {
+        if n > 0 && end - out[n - 1].start <= MAX_RAW_SEGMENT_PAYLOAD {
+            out[n - 1].end = end;
+            out[n - 1].keep_psh = true;
+        } else {
+            return None;
+        }
+    }
+    Some(n)
+}
+
+/// Lossless L3/L4 Byte Budget / Packet Size Distribution (`PSD`) Histogram Shaping (`0` heap allocations):
+/// partitions `[start..end)` into gapless TCP sub-MSS slices drawn from a trimodal empirical CDN/HTTP-2
+/// encrypted frame distribution (`[61..137 B]`, `[223..509 B]`, `[643..1187 B]`) shifted every `16 KiB`
+/// (`epoch = shaped_outbound_bytes >> 14`) so sliding-window KS / KL-divergence & byte-budget trackers
+/// observe natural high-entropy multi-modal web traffic with `0` AEAD payload tampering.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn partition_range_psd_histogram(
+    start: usize,
+    end: usize,
+    frame_profile: u8,
+    epoch_16k: usize,
+    randomize: bool,
+    id_base: u16,
+    rng: &FastRng,
+    out: &mut [PayloadSliceSpec; MAX_RAW_SLICES],
+) -> Option<usize> {
+    // 0 = H2 framing/header block (61..137 B), 1 = Web API/asset chunk (223..509 B), 2 = Media sub-MSS (643..1187 B)
+    const MODAL_SCHEDULE: [u8; 8] = [0, 1, 2, 1, 0, 2, 1, 1];
+    const DETERMINISTIC_TARGETS: [usize; 3] = [97, 349, 829];
+
+    let rot = if randomize {
+        (rng.range_usize(0, MODAL_SCHEDULE.len() - 1) + epoch_16k.wrapping_mul(3))
+            % MODAL_SCHEDULE.len()
+    } else {
+        epoch_16k.wrapping_mul(3) % MODAL_SCHEDULE.len()
+    };
+
+    let mut cursor = start;
+    let mut n = 0usize;
+    while cursor < end && n < MAX_RAW_SLICES {
+        let rem = end - cursor;
+        let mut mode = MODAL_SCHEDULE[(rot + n) % MODAL_SCHEDULE.len()] as usize;
+        if frame_profile == 0 && mode == 2 {
+            // Compact frame profile shifts bulk sub-MSS down to mid-tier CDN chunks
+            mode = 1;
+        } else if frame_profile == 2 && mode == 0 && n > 0 {
+            mode = 1;
+        }
+        // Subtle 16 KiB epoch drift shifts modal centers smoothly without breaking trimodal realism
+        let epoch_shift = (epoch_16k.wrapping_mul(11) % 29) as isize - 14;
+        let raw_target = if randomize {
+            match mode {
+                0 => rng.range_usize(61, 137),
+                1 => rng.range_usize(223, 509),
+                _ => rng.range_usize(643, 1187),
+            }
+        } else {
+            DETERMINISTIC_TARGETS[mode]
+        };
+        let target = (raw_target as isize + epoch_shift).clamp(47, 1240) as usize;
+        let take = if n + 1 == MAX_RAW_SLICES || rem <= target + 24 {
+            rem.min(MAX_RAW_SEGMENT_PAYLOAD)
+        } else {
+            target.min(rem.saturating_sub(18)).max(23)
         };
         let next = cursor + take;
         out[n] = PayloadSliceSpec {
@@ -2210,14 +2544,29 @@ pub fn plan_outbound_burst_shaping_payload(
     plan_outbound_burst_shaping(payload_len, cfg, strategy, rng)
 }
 
-/// Hybrid Phase-IV (`PostHsMode` + `MicroKnobs`) zero-allocation post-handshake burst planner:
-/// supports both `InorderJitterMorph` (`100%` strictly ascending in-order prime-length slices for Split-TCP PEP + Anti-ETC ML)
-/// and `MicroKnobs.frame_profile` distribution morphing (`0=Compact`, `1=BrowserH2Mimic`, `2=HighThroughput`).
+/// Hybrid Phase-IV (`PostHsMode` + `MicroKnobs`) zero-allocation post-handshake burst planner.
+#[inline]
 pub fn plan_outbound_burst_shaping_hybrid(
     payload: &[u8],
     cfg: &DesyncConfig,
     hybrid: HybridProfile,
     knobs: MicroKnobs,
+    rng: &FastRng,
+) -> Option<SlicingPlan> {
+    plan_outbound_burst_shaping_hybrid_drift(payload, cfg, hybrid, knobs, 0, rng)
+}
+
+/// Hybrid Phase-IV (`PostHsMode` + `MicroKnobs` + `16 KiB` Intra-Flow Temporal Drift) zero-allocation burst planner:
+/// supports `PsdHistogramMorph` (lossless L3/L4 trimodal empirical CDN/H2 packet-size distribution shaping),
+/// `InorderJitterMorph` (`100%` strictly ascending in-order prime-length slices for Split-TCP PEP + Anti-ETC ML),
+/// and `MicroKnobs.frame_profile` distribution morphing (`0=Compact`, `1=BrowserH2Mimic`, `2=HighThroughput`),
+/// with smooth `16 KiB` (`shaped_outbound_bytes >> 14`) intra-flow boundary & modal epoch drift.
+pub fn plan_outbound_burst_shaping_hybrid_drift(
+    payload: &[u8],
+    cfg: &DesyncConfig,
+    hybrid: HybridProfile,
+    knobs: MicroKnobs,
+    shaped_outbound_bytes: u32,
     rng: &FastRng,
 ) -> Option<SlicingPlan> {
     let payload_len = payload.len();
@@ -2226,14 +2575,79 @@ pub fn plan_outbound_burst_shaping_hybrid(
         return None;
     }
 
+    let epoch_16k = (shaped_outbound_bytes >> 14) as usize;
+    let intra_drift = (epoch_16k.wrapping_mul(7)) % 19;
+
     match hybrid.post_hs_mode() {
-        PostHsMode::InorderJitterMorph => {
-            let drift = (knobs.sni_cut_offset().clamp(-4, 12) + 4) as usize;
+        PostHsMode::PsdHistogramMorph => {
+            let strictly_inorder = hybrid.server_hello_strategy().is_strictly_inorder();
+            let knob_drift = (knobs.sni_cut_offset().clamp(-4, 12) + 4) as usize;
+            let base_cut = 31 + knob_drift + intra_drift;
             let cut1 = if cfg.randomize {
-                rng.range_usize(29 + drift, (73 + drift).min(payload_len / 2))
-                    .min(payload_len - 24)
+                rng.range_usize(
+                    base_cut.min(payload_len / 2),
+                    (base_cut + 52).min(payload_len / 2),
+                )
+                .clamp(19, payload_len - 24)
             } else {
-                (47 + drift).min(payload_len - 24)
+                (base_cut + 12).clamp(19, payload_len - 24)
+            };
+            let dummy_spec = PayloadSliceSpec {
+                start: 0,
+                end: 0,
+                ip_id_delta: 0,
+                keep_psh: false,
+            };
+            let mut temp = [dummy_spec; MAX_RAW_SLICES];
+            let id_base = if cfg.randomize {
+                rng.range_u16(1, 9)
+            } else {
+                1
+            };
+            let n = partition_range_psd_histogram(
+                cut1,
+                payload_len,
+                knobs.frame_profile(),
+                epoch_16k,
+                cfg.randomize,
+                id_base,
+                rng,
+                &mut temp,
+            )?;
+            let mut raw_slices = [dummy_spec; MAX_RAW_SLICES];
+            let raw_count = if strictly_inorder {
+                raw_slices[..n].copy_from_slice(&temp[..n]);
+                n
+            } else {
+                order_slices_checkerboard(&temp[..n], &mut raw_slices)
+            };
+            Some(SlicingPlan {
+                strategy: if strictly_inorder {
+                    ConcreteStrategy::InorderRecordStep
+                } else {
+                    ConcreteStrategy::JitterFrameMorph
+                },
+                seg1_len: cut1,
+                seg1_clear_psh: true,
+                inject_before_accept: !strictly_inorder,
+                pace_slices: true,
+                emit_paws_alert: hybrid.uses_paws_teardown(),
+                gate_after_slice: 0,
+                raw_slices,
+                raw_slice_count: raw_count,
+                primary_hole_start: cut1 as u16,
+            })
+        }
+        PostHsMode::InorderJitterMorph => {
+            let drift = (knobs.sni_cut_offset().clamp(-4, 12) + 4) as usize + intra_drift;
+            let cut1 = if cfg.randomize {
+                rng.range_usize(
+                    (29 + drift).min(payload_len / 2),
+                    (73 + drift).min(payload_len / 2),
+                )
+                .clamp(19, payload_len - 24)
+            } else {
+                (47 + drift).clamp(19, payload_len - 24)
             };
             let dummy_spec = PayloadSliceSpec {
                 start: 0,
@@ -2271,7 +2685,8 @@ pub fn plan_outbound_burst_shaping_hybrid(
             })
         }
         PostHsMode::FollowStrategy(strat) => {
-            let mut plan = if knobs.frame_profile() == 0 && payload_len >= 180 {
+            let eff_profile = ((knobs.frame_profile() as usize + epoch_16k) % 3) as u8;
+            let mut plan = if eff_profile == 0 && payload_len >= 180 {
                 let mut compact_cfg = cfg.clone();
                 compact_cfg.multi_slice_min = compact_cfg.multi_slice_min.clamp(24, 42);
                 compact_cfg.multi_slice_max = compact_cfg.multi_slice_max.clamp(56, 88);
@@ -2812,9 +3227,55 @@ mod tests {
         let repaired_p4 = HybridProfile::uniform(ConcreteStrategy::SingleHole)
             .repair_phase(4, true, false, false);
         assert_eq!(repaired_p4.inbound_strategy(), ConcreteStrategy::SingleHole);
+        assert_eq!(repaired_p4.post_hs_mode(), PostHsMode::PsdHistogramMorph);
+        assert_eq!(repaired_p4.to_slug_string(), "gen_sh_sh_bt_psd");
+
+        // Arbitrary generative 4-phase hybrid slug roundtrip + legacy alias compatibility + 16 KiB PSD epoch drift
+        let custom_gen = HybridProfile::from_name("gen_wc_rg_bt_psd").expect("parse custom gen_*");
+        assert_eq!(custom_gen.preset_id(), 255);
+        assert_eq!(custom_gen.to_slug_string(), "gen_wc_rg_bt_psd");
         assert_eq!(
-            repaired_p4.post_hs_mode(),
-            PostHsMode::FollowStrategy(ConcreteStrategy::JitterFrameMorph)
+            HybridProfile::from_name("hybrid_cpe_shield"),
+            Some(HybridProfile::from_profile_index(14))
+        );
+        assert_eq!(
+            HybridProfile::from_name("hybrid_stealth_h2"),
+            Some(HybridProfile::from_profile_index(15))
+        );
+        assert_eq!(
+            HybridProfile::from_name("hybrid_cascade_paws"),
+            Some(HybridProfile::from_profile_index(16))
+        );
+        assert_eq!(
+            HybridProfile::from_name("hybrid_inorder_gate"),
+            Some(HybridProfile::from_profile_index(17))
+        );
+
+        let det_cfg = DesyncConfig {
+            randomize: false,
+            ..Default::default()
+        };
+        let psd_ep0 = plan_outbound_burst_shaping_hybrid_drift(
+            &sample_payload,
+            &det_cfg,
+            custom_gen,
+            knobs,
+            0,
+            &rng,
+        )
+        .expect("PSD epoch 0");
+        let psd_ep2 = plan_outbound_burst_shaping_hybrid_drift(
+            &sample_payload,
+            &det_cfg,
+            custom_gen,
+            knobs,
+            32_768,
+            &rng,
+        )
+        .expect("PSD epoch 2 (32 KiB)");
+        assert_ne!(
+            psd_ep0.seg1_len, psd_ep2.seg1_len,
+            "16 KiB intra-flow epoch drift must shift PSD segmentation boundaries across epochs"
         );
     }
 }

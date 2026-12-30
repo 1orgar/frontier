@@ -25,7 +25,7 @@ use crate::polymorph::{
     ConcreteStrategy, FastRng, HybridProfile, MicroKnobs, choose_cascade_ack_window_with_offset,
     choose_clamped_ack_window, choose_stage2_ack_window_with_offset,
     choose_synack_window_for_strategy, choose_synack_window_with_knobs,
-    plan_client_hello_slicing_with_offset, plan_outbound_burst_shaping_hybrid,
+    plan_client_hello_slicing_with_offset, plan_outbound_burst_shaping_hybrid_drift,
     plan_server_hello_slicing_payload, resolve_strategy,
 };
 use crate::proxy_proto::{PP2_SIGNATURE, parse_proxy_protocol};
@@ -1653,11 +1653,12 @@ impl FrontierEngine {
 
         if self.outbound_raw_enabled()
             && meta.payload_len >= cfg.desync.outbound_split_min_payload
-            && let Some(plan) = plan_outbound_burst_shaping_hybrid(
+            && let Some(plan) = plan_outbound_burst_shaping_hybrid_drift(
                 &pkt[meta.payload_offset..meta.total_len],
                 &cfg.desync,
                 eff_hybrid,
                 state.knobs,
+                state.shaped_outbound_bytes,
                 &self.rng,
             )
         {
@@ -3588,6 +3589,8 @@ impl FrontierEngine {
                     len: meta.payload_len.min(u16::MAX as usize) as u16,
                     delay_us: 0,
                 };
+                let mut strat_slug_buf = [0u8; 32];
+                let strat_slug = chosen_hybrid.write_slug(&mut strat_slug_buf);
                 self.xray.record(XRayRecordInput {
                     client_ip: effective_client_ip,
                     client_os: state.client_os,
@@ -3596,7 +3599,7 @@ impl FrontierEngine {
                     action: XRayAction::Desync4Stage,
                     sni,
                     ja4_tag,
-                    strategy_name: chosen_hybrid.as_str().as_bytes(),
+                    strategy_name: strat_slug.as_bytes(),
                     client_ttl: eff_ttl,
                     estimated_hops: est_hops,
                     decoy_ttl: 0,
@@ -3687,6 +3690,8 @@ impl FrontierEngine {
             };
             xsc += 1;
         }
+        let mut strat_slug_buf = [0u8; 32];
+        let strat_slug = chosen_hybrid.write_slug(&mut strat_slug_buf);
         self.xray.record(XRayRecordInput {
             client_ip: effective_client_ip,
             client_os: state.client_os,
@@ -3695,7 +3700,7 @@ impl FrontierEngine {
             action: XRayAction::Desync4Stage,
             sni,
             ja4_tag,
-            strategy_name: chosen_hybrid.as_str().as_bytes(),
+            strategy_name: strat_slug.as_bytes(),
             client_ttl: eff_ttl,
             estimated_hops: est_hops,
             decoy_ttl: 0,

@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
@@ -8,15 +10,15 @@ use crate::backend::{
     AnalyticsBackend, BoxFut, PlaybookStatInput, build_playbook_from_stats,
     synthesize_slice_patterns,
 };
+use crate::correlation::detect_cross_asn_correlations;
+use crate::mmdb::MmdbEnricher;
 use crate::models::{
     ALL_PROFILES, AsnFacet, DecisionChRow, FREEZE_BUCKET_LABELS, FacetsResponse, ForensicChRow,
     FreezeBucketRow, GroupByDim, GroupedRow, HwmChRow, HwmState, KindCountRow, PlaybookConfig,
     QueryRequest, QueryResponse, QuerySummary, StrategyPerfRow, StrategyPlaybook, TimelineBucket,
     TtlClusterRow, choose_timeline_step_ms, classify_ttl_delta, now_unix_ms,
 };
-use crate::viterbi::{
-    CarrierFrameInput, decode_carrier_regimes, decode_carrier_regimes_from_frames,
-};
+use crate::viterbi::{CarrierFrameInput, decode_carrier_regimes_from_frames};
 
 pub const DDL_MIGRATIONS: &[&str] = &[
     r#"CREATE TABLE IF NOT EXISTS forensic_events (
@@ -437,6 +439,7 @@ struct SummaryChRow {
     total_events: u64,
     ok_events: u64,
     fail_events: u64,
+    pre_sni_fail_events: u64,
     anomaly_events: u64,
     scanner_events: u64,
     unique_ips: u64,
@@ -494,6 +497,7 @@ struct GroupedAggChRow {
     total: u64,
     ok: u64,
     fail: u64,
+    pre_sni_fail: u64,
     anomalies: u64,
     scanners: u64,
     rtt_sum: u64,
@@ -548,6 +552,7 @@ pub fn build_summary_sql(where_ev: &str) -> String {
         "SELECT count() AS total_events, \
          countIf({SQL_IS_OK}) AS ok_events, \
          countIf({SQL_IS_FAIL}) AS fail_events, \
+         countIf(({SQL_IS_FAIL}) AND sni = '') AS pre_sni_fail_events, \
          countIf(is_anomaly > 0) AS anomaly_events, \
          countIf({SQL_IS_SCAN}) AS scanner_events, \
          uniqExact(client_ip) AS unique_ips, \
@@ -624,6 +629,7 @@ pub fn build_grouped_sql(where_ev: &str, group_by: GroupByDim) -> String {
          count() AS total, \
          countIf({SQL_IS_OK}) AS ok, \
          countIf({SQL_IS_FAIL}) AS fail, \
+         countIf(({SQL_IS_FAIL}) AND sni = '') AS pre_sni_fail, \
          countIf(is_anomaly > 0) AS anomalies, \
          countIf({SQL_IS_SCAN}) AS scanners, \
          sumIf(toUInt64(syn_rtt_ms), syn_rtt_ms > 0) AS rtt_sum, \
@@ -643,10 +649,10 @@ pub fn build_grouped_sql(where_ev: &str, group_by: GroupByDim) -> String {
          countIf({SQL_IS_OK} AND strategy = 'inorder_record_step') AS s11, \
          countIf({SQL_IS_OK} AND strategy = 'hybrid_pep_morph') AS s12, \
          countIf({SQL_IS_OK} AND strategy = 'hybrid_ix_guillotine') AS s13, \
-         countIf({SQL_IS_OK} AND strategy = 'hybrid_cpe_shield') AS s14, \
-         countIf({SQL_IS_OK} AND strategy = 'hybrid_cascade_paws') AS s15, \
-         countIf({SQL_IS_OK} AND strategy = 'hybrid_stealth_h2') AS s16, \
-         countIf({SQL_IS_OK} AND strategy = 'hybrid_inorder_gate') AS s17, \
+         countIf({SQL_IS_OK} AND strategy IN ('gen_cg_rg_fp_psd', 'hybrid_cpe_shield')) AS s14, \
+         countIf({SQL_IS_OK} AND strategy IN ('gen_ms_rg_bt_psd', 'hybrid_stealth_h2')) AS s15, \
+         countIf({SQL_IS_OK} AND strategy IN ('gen_wc_cg_fp_jm', 'hybrid_cascade_paws')) AS s16, \
+         countIf({SQL_IS_OK} AND strategy IN ('gen_wc_ir_fp_ijm', 'hybrid_inorder_gate')) AS s17, \
          uniqExactIf(subnet, subnet != '') AS subnets_cnt, \
          arraySlice(groupUniqArray(subnet), 1, 16) AS top_subnets \
          FROM forensic_events \
@@ -680,6 +686,7 @@ pub fn build_rollup_grouped_sql(where_ru: &str, group_by: GroupByDim) -> Option<
          sum(events) AS total, \
          sumIf(events, {SQL_IS_OK}) AS ok, \
          sumIf(events, {SQL_ROLLUP_IS_FAIL}) AS fail, \
+         sumIf(events, ({SQL_ROLLUP_IS_FAIL}) AND sni = '') AS pre_sni_fail, \
          sumIf(events, {SQL_ROLLUP_IS_ANOMALY}) AS anomalies, \
          sumIf(events, {SQL_IS_SCAN}) AS scanners, \
          sum(rtt_sum) AS rtt_sum, \
@@ -699,10 +706,10 @@ pub fn build_rollup_grouped_sql(where_ru: &str, group_by: GroupByDim) -> Option<
          sumIf(events, {SQL_IS_OK} AND strategy = 'inorder_record_step') AS s11, \
          sumIf(events, {SQL_IS_OK} AND strategy = 'hybrid_pep_morph') AS s12, \
          sumIf(events, {SQL_IS_OK} AND strategy = 'hybrid_ix_guillotine') AS s13, \
-         sumIf(events, {SQL_IS_OK} AND strategy = 'hybrid_cpe_shield') AS s14, \
-         sumIf(events, {SQL_IS_OK} AND strategy = 'hybrid_cascade_paws') AS s15, \
-         sumIf(events, {SQL_IS_OK} AND strategy = 'hybrid_stealth_h2') AS s16, \
-         sumIf(events, {SQL_IS_OK} AND strategy = 'hybrid_inorder_gate') AS s17, \
+         sumIf(events, {SQL_IS_OK} AND strategy IN ('gen_cg_rg_fp_psd', 'hybrid_cpe_shield')) AS s14, \
+         sumIf(events, {SQL_IS_OK} AND strategy IN ('gen_ms_rg_bt_psd', 'hybrid_stealth_h2')) AS s15, \
+         sumIf(events, {SQL_IS_OK} AND strategy IN ('gen_wc_cg_fp_jm', 'hybrid_cascade_paws')) AS s16, \
+         sumIf(events, {SQL_IS_OK} AND strategy IN ('gen_wc_ir_fp_ijm', 'hybrid_inorder_gate')) AS s17, \
          uniqExactIf(subnet, subnet != '') AS subnets_cnt, \
          arraySlice(groupUniqArray(subnet), 1, 16) AS top_subnets \
          FROM hourly_strategy_rollup \
@@ -714,20 +721,20 @@ pub fn build_rollup_grouped_sql(where_ru: &str, group_by: GroupByDim) -> Option<
 }
 
 pub fn build_viterbi_frames_sql(where_ev: &str) -> String {
-    let sql_pep = "(syn_ttl > 200 OR has(flags, 'pep') OR kind = 'hole_stall' OR (syn_ttl > 190 AND strategy IN ('hybrid_pep_morph', 'inorder_record_step') AND kind IN ('handshake_ok', 'quic_protected', 'burst_shaped_ok')))";
+    let sql_pep = "(syn_ttl > 200 OR has(flags, 'pep') OR kind = 'hole_stall' OR (syn_ttl > 190 AND (strategy IN ('hybrid_pep_morph', 'inorder_record_step') OR endsWith(toString(strategy), '_ijm')) AND kind IN ('handshake_ok', 'quic_protected', 'burst_shaped_ok')))";
     let sql_clean_ok = format!("(({SQL_IS_OK}) AND NOT {sql_pep})");
     format!(
         "SELECT asn, \
          max(toString(as_org)) AS aux_org, \
          max(toString(country)) AS sample_country, \
-         if(asn > 0, '', subnet) AS carrier_subnet, \
+         subnet AS carrier_subnet, \
          (intDiv(ts_ms, 300000) * 300000) AS frame_ms, \
          countIf({sql_clean_ok}) AS ok_total, \
          countIf({sql_clean_ok} AND strategy != '' AND strategy != 'single_hole') AS parser_mit_ok, \
-         countIf({sql_clean_ok} AND strategy IN ('paws_teardown', 'ccs_ack_gate', 'hybrid_cpe_shield', 'hybrid_cascade_paws', 'hybrid_inorder_gate')) AS inj_mit_ok, \
-         countIf({sql_clean_ok} AND (shaped_bytes >= 32768 OR has(flags, 'boost128k') OR strategy IN ('jitter_frame_morph', 'paced_checkerboard', 'hybrid_pep_morph', 'hybrid_ix_guillotine', 'hybrid_cpe_shield', 'hybrid_cascade_paws', 'hybrid_stealth_h2', 'hybrid_inorder_gate'))) AS etc_mit_ok, \
-         countIf({sql_clean_ok} AND strategy IN ('inorder_record_step', 'hybrid_pep_morph', 'hybrid_inorder_gate')) AS pep_mit_ok, \
-         countIf({sql_clean_ok} AND (has(flags, 'decoy_off') OR strategy IN ('decoy_free_microslice', 'inorder_record_step', 'hybrid_pep_morph', 'hybrid_ix_guillotine'))) AS ix_mit_ok, \
+         countIf({sql_clean_ok} AND (strategy IN ('paws_teardown', 'ccs_ack_gate', 'hybrid_cpe_shield', 'hybrid_cascade_paws', 'hybrid_inorder_gate') OR position(toString(strategy), '_fp_') > 0 OR startsWith(toString(strategy), 'gen_cg_'))) AS inj_mit_ok, \
+         countIf({sql_clean_ok} AND (shaped_bytes >= 32768 OR has(flags, 'boost128k') OR startsWith(toString(strategy), 'gen_') OR strategy IN ('jitter_frame_morph', 'paced_checkerboard', 'hybrid_pep_morph', 'hybrid_ix_guillotine', 'hybrid_cpe_shield', 'hybrid_cascade_paws', 'hybrid_stealth_h2', 'hybrid_inorder_gate'))) AS etc_mit_ok, \
+         countIf({sql_clean_ok} AND (strategy IN ('inorder_record_step', 'hybrid_pep_morph', 'hybrid_inorder_gate') OR endsWith(toString(strategy), '_ijm'))) AS pep_mit_ok, \
+         countIf({sql_clean_ok} AND (has(flags, 'decoy_off') OR position(toString(strategy), '_nd_') > 0 OR strategy IN ('decoy_free_microslice', 'inorder_record_step', 'hybrid_pep_morph', 'hybrid_ix_guillotine'))) AS ix_mit_ok, \
          countIf(NOT {sql_pep} AND ({SQL_IS_FAIL}) AND kind = 'synack_blackhole') AS synack_bh, \
          countIf(NOT {sql_pep} AND ({SQL_IS_FAIL}) AND kind = 'post_ch_blackhole') AS post_ch_bh, \
          countIf(NOT {sql_pep} AND NOT (kind IN ('spoofed_rst', 'spoofed_fin') AND {SQL_CARRIER_SPLICE}) AND kind IN ('spoofed_rst', 'spoofed_fin', 'ack_ahead_of_snd_nxt', 'transit_tls_alert_tamper')) AS injector_ev, \
@@ -739,7 +746,7 @@ pub fn build_viterbi_frames_sql(where_ev: &str) -> String {
          WHERE ({where_ev}) AND NOT ({SQL_IS_SCAN}) AND (asn > 0 OR subnet != '') \
          GROUP BY asn, carrier_subnet, frame_ms \
          ORDER BY frame_ms ASC \
-         LIMIT 8192"
+         LIMIT 16384"
     )
 }
 
@@ -748,14 +755,14 @@ pub fn build_rollup_viterbi_frames_sql(where_ru: &str) -> String {
         "SELECT asn, \
          max(toString(as_org)) AS aux_org, \
          max(toString(country)) AS sample_country, \
-         if(asn > 0, '', subnet) AS carrier_subnet, \
+         subnet AS carrier_subnet, \
          hour_ms AS frame_ms, \
          sumIf(events, {SQL_IS_OK}) AS ok_total, \
          sumIf(events, ({SQL_IS_OK}) AND strategy != '' AND strategy != 'single_hole') AS parser_mit_ok, \
-         sumIf(events, ({SQL_IS_OK}) AND strategy IN ('paws_teardown', 'ccs_ack_gate', 'hybrid_cpe_shield', 'hybrid_cascade_paws', 'hybrid_inorder_gate')) AS inj_mit_ok, \
-         sumIf(events, ({SQL_IS_OK}) AND strategy IN ('jitter_frame_morph', 'paced_checkerboard', 'hybrid_pep_morph', 'hybrid_ix_guillotine', 'hybrid_cpe_shield', 'hybrid_cascade_paws', 'hybrid_stealth_h2', 'hybrid_inorder_gate')) AS etc_mit_ok, \
-         sumIf(events, ({SQL_IS_OK}) AND strategy IN ('inorder_record_step', 'hybrid_pep_morph', 'hybrid_inorder_gate')) AS pep_mit_ok, \
-         sumIf(events, ({SQL_IS_OK}) AND strategy IN ('decoy_free_microslice', 'inorder_record_step', 'hybrid_pep_morph', 'hybrid_ix_guillotine')) AS ix_mit_ok, \
+         sumIf(events, ({SQL_IS_OK}) AND (strategy IN ('paws_teardown', 'ccs_ack_gate', 'hybrid_cpe_shield', 'hybrid_cascade_paws', 'hybrid_inorder_gate') OR position(toString(strategy), '_fp_') > 0 OR startsWith(toString(strategy), 'gen_cg_'))) AS inj_mit_ok, \
+         sumIf(events, ({SQL_IS_OK}) AND (startsWith(toString(strategy), 'gen_') OR strategy IN ('jitter_frame_morph', 'paced_checkerboard', 'hybrid_pep_morph', 'hybrid_ix_guillotine', 'hybrid_cpe_shield', 'hybrid_cascade_paws', 'hybrid_stealth_h2', 'hybrid_inorder_gate'))) AS etc_mit_ok, \
+         sumIf(events, ({SQL_IS_OK}) AND (strategy IN ('inorder_record_step', 'hybrid_pep_morph', 'hybrid_inorder_gate') OR endsWith(toString(strategy), '_ijm'))) AS pep_mit_ok, \
+         sumIf(events, ({SQL_IS_OK}) AND (position(toString(strategy), '_nd_') > 0 OR strategy IN ('decoy_free_microslice', 'inorder_record_step', 'hybrid_pep_morph', 'hybrid_ix_guillotine'))) AS ix_mit_ok, \
          sumIf(events, kind = 'synack_blackhole') AS synack_bh, \
          sumIf(events, kind = 'post_ch_blackhole') AS post_ch_bh, \
          sumIf(events, kind IN ('spoofed_rst', 'spoofed_fin', 'ack_ahead_of_snd_nxt', 'transit_tls_alert_tamper')) AS injector_ev, \
@@ -767,7 +774,7 @@ pub fn build_rollup_viterbi_frames_sql(where_ru: &str) -> String {
          WHERE ({where_ru}) AND NOT ({SQL_IS_SCAN}) AND (asn > 0 OR subnet != '') \
          GROUP BY asn, carrier_subnet, frame_ms \
          ORDER BY frame_ms ASC \
-         LIMIT 8192"
+         LIMIT 16384"
     )
 }
 
@@ -868,27 +875,44 @@ pub fn build_decisions_select_sql(where_dec: &str) -> String {
     )
 }
 
-fn map_viterbi_frame_rows(rows: Vec<ViterbiFrameChRow>) -> Vec<CarrierFrameInput> {
+fn map_viterbi_frame_rows(
+    rows: Vec<ViterbiFrameChRow>,
+    mmdb: Option<&MmdbEnricher>,
+) -> Vec<CarrierFrameInput> {
+    let mut bgp_cache: HashMap<String, String> = HashMap::new();
     rows.into_iter()
-        .map(|r| CarrierFrameInput {
-            asn: r.asn,
-            as_org: r.aux_org,
-            country: r.sample_country,
-            carrier_subnet: r.carrier_subnet,
-            frame_ms: r.frame_ms,
-            ok_total: r.ok_total.min(u32::MAX as u64) as u32,
-            parser_mit_ok: r.parser_mit_ok.min(u32::MAX as u64) as u32,
-            inj_mit_ok: r.inj_mit_ok.min(u32::MAX as u64) as u32,
-            etc_mit_ok: r.etc_mit_ok.min(u32::MAX as u64) as u32,
-            pep_mit_ok: r.pep_mit_ok.min(u32::MAX as u64) as u32,
-            ix_mit_ok: r.ix_mit_ok.min(u32::MAX as u64) as u32,
-            synack_bh: r.synack_bh.min(u32::MAX as u64) as u32,
-            post_ch_bh: r.post_ch_bh.min(u32::MAX as u64) as u32,
-            injector_ev: r.injector_ev.min(u32::MAX as u64) as u32,
-            etc_freeze_ev: r.etc_freeze_ev.min(u32::MAX as u64) as u32,
-            pep_ev: r.pep_ev.min(u32::MAX as u64) as u32,
-            short_ix_ev: r.short_ix_ev.min(u32::MAX as u64) as u32,
-            sample_count: r.sample_count,
+        .map(|r| {
+            let bgp_prefix = if let Some(enricher) = mmdb
+                && !r.carrier_subnet.is_empty()
+            {
+                bgp_cache
+                    .entry(r.carrier_subnet.clone())
+                    .or_insert_with(|| enricher.lookup_cidr_or_ip(&r.carrier_subnet).3)
+                    .clone()
+            } else {
+                String::new()
+            };
+            CarrierFrameInput {
+                asn: r.asn,
+                as_org: r.aux_org,
+                country: r.sample_country,
+                bgp_prefix,
+                carrier_subnet: r.carrier_subnet,
+                frame_ms: r.frame_ms,
+                ok_total: r.ok_total.min(u32::MAX as u64) as u32,
+                parser_mit_ok: r.parser_mit_ok.min(u32::MAX as u64) as u32,
+                inj_mit_ok: r.inj_mit_ok.min(u32::MAX as u64) as u32,
+                etc_mit_ok: r.etc_mit_ok.min(u32::MAX as u64) as u32,
+                pep_mit_ok: r.pep_mit_ok.min(u32::MAX as u64) as u32,
+                ix_mit_ok: r.ix_mit_ok.min(u32::MAX as u64) as u32,
+                synack_bh: r.synack_bh.min(u32::MAX as u64) as u32,
+                post_ch_bh: r.post_ch_bh.min(u32::MAX as u64) as u32,
+                injector_ev: r.injector_ev.min(u32::MAX as u64) as u32,
+                etc_freeze_ev: r.etc_freeze_ev.min(u32::MAX as u64) as u32,
+                pep_ev: r.pep_ev.min(u32::MAX as u64) as u32,
+                short_ix_ev: r.short_ix_ev.min(u32::MAX as u64) as u32,
+                sample_count: r.sample_count,
+            }
         })
         .collect()
 }
@@ -908,6 +932,7 @@ fn assemble_query_response(
     viterbi_frames: Option<Vec<ViterbiFrameChRow>>,
     decisions: Vec<DecisionChRow>,
     events: Vec<ForensicChRow>,
+    mmdb: Option<&MmdbEnricher>,
 ) -> QueryResponse {
     let summary = map_summary_row(sum_row, elapsed_ms);
     let strategy_matrix = map_strategy_matrix_rows(strat_rows);
@@ -940,12 +965,24 @@ fn assemble_query_response(
             scanners: r.scanners,
         })
         .collect();
+    let mut bgp_map: HashMap<String, String> = HashMap::new();
+    if let Some(enricher) = mmdb {
+        for ev in &events {
+            if !ev.subnet.is_empty() && !bgp_map.contains_key(&ev.subnet) {
+                let bgp = enricher.lookup_cidr_or_ip(&ev.subnet).3;
+                if !bgp.is_empty() {
+                    bgp_map.insert(ev.subnet.clone(), bgp);
+                }
+            }
+        }
+    }
     let viterbi_regimes = match viterbi_frames {
         Some(f_rows) if !f_rows.is_empty() => {
-            decode_carrier_regimes_from_frames(&map_viterbi_frame_rows(f_rows))
+            decode_carrier_regimes_from_frames(&map_viterbi_frame_rows(f_rows, mmdb))
         }
-        _ => decode_carrier_regimes(&events),
+        _ => crate::viterbi::decode_carrier_regimes_with_bgp(&events, &bgp_map),
     };
+    let cross_asn_correlations = detect_cross_asn_correlations(&events, &bgp_map, 24).waves;
     QueryResponse {
         summary,
         group_by,
@@ -960,6 +997,7 @@ fn assemble_query_response(
         timeline,
         kind_breakdown,
         viterbi_regimes,
+        cross_asn_correlations,
     }
 }
 
@@ -974,6 +1012,7 @@ pub struct ClickHouseBackend {
     readers: [Mutex<Option<Client>>; CH_READER_POOL_SIZE],
     reader_rr: AtomicUsize,
     writer: Mutex<Option<Client>>,
+    mmdb: Option<Arc<MmdbEnricher>>,
 }
 
 impl ClickHouseBackend {
@@ -995,7 +1034,13 @@ impl ClickHouseBackend {
             readers: std::array::from_fn(|_| Mutex::new(None)),
             reader_rr: AtomicUsize::new(0),
             writer: Mutex::new(None),
+            mmdb: None,
         }
+    }
+
+    pub fn with_mmdb(mut self, mmdb: Arc<MmdbEnricher>) -> Self {
+        self.mmdb = Some(mmdb);
+        self
     }
 
     async fn get_slot_client(&self, slot: &Mutex<Option<Client>>) -> Result<Client, String> {
@@ -1116,13 +1161,23 @@ fn map_summary_row(row: Option<SummaryChRow>, elapsed_ms: u64) -> QuerySummary {
     } else {
         100.0
     };
+    let tls_sni_fail_events = r.fail_events.saturating_sub(r.pre_sni_fail_events);
+    let tls_denom = r.ok_events + tls_sni_fail_events;
+    let tls_sni_win_rate_pct = if tls_denom > 0 {
+        ((r.ok_events as f64 / tls_denom as f64) * 1000.0).round() / 10.0
+    } else {
+        100.0
+    };
     QuerySummary {
         total_events: r.total_events,
         ok_events: r.ok_events,
         fail_events: r.fail_events,
+        pre_sni_fail_events: r.pre_sni_fail_events,
+        tls_sni_fail_events,
         anomaly_events: r.anomaly_events,
         scanner_events: r.scanner_events,
         win_rate_pct,
+        tls_sni_win_rate_pct,
         unique_ips: r.unique_ips,
         unique_subnets: r.unique_subnets,
         unique_asns: r.unique_asns,
@@ -1131,35 +1186,71 @@ fn map_summary_row(row: Option<SummaryChRow>, elapsed_ms: u64) -> QuerySummary {
 }
 
 fn map_strategy_matrix_rows(rows: Vec<StrategyMatrixChRow>) -> Vec<StrategyPerfRow> {
-    ALL_PROFILES
+    #[derive(Default, Clone, Copy)]
+    struct MatAcc {
+        ok: u64,
+        fail: u64,
+        samples: u64,
+        retrans_sum: u64,
+        rtt_sum: u64,
+        rtt_cnt: u64,
+    }
+    let mut canonical = [MatAcc::default(); ALL_PROFILES.len()];
+    let mut custom_gen: std::collections::BTreeMap<String, MatAcc> =
+        std::collections::BTreeMap::new();
+
+    for r in rows {
+        if let Some(idx) = crate::models::profile_index_from_name(&r.strat_name) {
+            let acc = &mut canonical[idx];
+            acc.ok = acc.ok.saturating_add(r.ok);
+            acc.fail = acc.fail.saturating_add(r.fail);
+            acc.samples = acc.samples.saturating_add(r.samples);
+            acc.retrans_sum = acc.retrans_sum.saturating_add(r.retrans_sum);
+            acc.rtt_sum = acc.rtt_sum.saturating_add(r.rtt_sum);
+            acc.rtt_cnt = acc.rtt_cnt.saturating_add(r.rtt_cnt);
+        } else if crate::models::is_hybrid_profile_name(&r.strat_name) {
+            let acc = custom_gen.entry(r.strat_name).or_default();
+            acc.ok = acc.ok.saturating_add(r.ok);
+            acc.fail = acc.fail.saturating_add(r.fail);
+            acc.samples = acc.samples.saturating_add(r.samples);
+            acc.retrans_sum = acc.retrans_sum.saturating_add(r.retrans_sum);
+            acc.rtt_sum = acc.rtt_sum.saturating_add(r.rtt_sum);
+            acc.rtt_cnt = acc.rtt_cnt.saturating_add(r.rtt_cnt);
+        }
+    }
+
+    let to_perf = |name: String, a: MatAcc| {
+        let tot = a.ok + a.fail;
+        StrategyPerfRow {
+            strategy: name,
+            ok: a.ok,
+            fail: a.fail,
+            win_rate_pct: if tot > 0 {
+                ((a.ok as f64 / tot as f64) * 1000.0).round() / 10.0
+            } else {
+                100.0
+            },
+            avg_retransmits: if a.samples > 0 {
+                ((a.retrans_sum as f64 / a.samples as f64) * 100.0).round() / 100.0
+            } else {
+                0.0
+            },
+            avg_rtt_ms: a
+                .rtt_sum
+                .checked_div(a.rtt_cnt)
+                .map_or(0, |v| v.min(u16::MAX as u64) as u16),
+        }
+    };
+
+    let mut out: Vec<StrategyPerfRow> = ALL_PROFILES
         .iter()
-        .map(|&name| {
-            let found = rows.iter().find(|r| r.strat_name == name);
-            let (ok, fail, samples, retrans_sum, rtt_sum, rtt_cnt) = found
-                .map_or((0, 0, 0, 0, 0, 0), |r| {
-                    (r.ok, r.fail, r.samples, r.retrans_sum, r.rtt_sum, r.rtt_cnt)
-                });
-            let tot = ok + fail;
-            StrategyPerfRow {
-                strategy: name.to_string(),
-                ok,
-                fail,
-                win_rate_pct: if tot > 0 {
-                    ((ok as f64 / tot as f64) * 1000.0).round() / 10.0
-                } else {
-                    100.0
-                },
-                avg_retransmits: if samples > 0 {
-                    ((retrans_sum as f64 / samples as f64) * 100.0).round() / 100.0
-                } else {
-                    0.0
-                },
-                avg_rtt_ms: rtt_sum
-                    .checked_div(rtt_cnt)
-                    .map_or(0, |v| v.min(u16::MAX as u64) as u16),
-            }
-        })
-        .collect()
+        .enumerate()
+        .map(|(idx, &name)| to_perf(name.to_string(), canonical[idx]))
+        .collect();
+    for (name, acc) in custom_gen {
+        out.push(to_perf(name, acc));
+    }
+    out
 }
 
 fn map_freeze_bucket_rows(rows: Vec<FreezeBucketChRow>) -> Vec<FreezeBucketRow> {
@@ -1248,6 +1339,13 @@ fn map_grouped_rows(rows: Vec<GroupedAggChRow>, group_by: GroupByDim) -> Vec<Gro
             } else {
                 100.0
             };
+            let tls_sni_fail = r.fail.saturating_sub(r.pre_sni_fail);
+            let tls_denom = r.ok + tls_sni_fail;
+            let tls_sni_win_rate_pct = if tls_denom > 0 {
+                ((r.ok as f64 / tls_denom as f64) * 1000.0).round() / 10.0
+            } else {
+                100.0
+            };
             let strat_counts = [
                 r.s0, r.s1, r.s2, r.s3, r.s4, r.s5, r.s6, r.s7, r.s8, r.s9, r.s10, r.s11, r.s12,
                 r.s13, r.s14, r.s15, r.s16, r.s17,
@@ -1271,9 +1369,12 @@ fn map_grouped_rows(rows: Vec<GroupedAggChRow>, group_by: GroupByDim) -> Vec<Gro
                 total: r.total,
                 ok: r.ok,
                 fail: r.fail,
+                pre_sni_fail: r.pre_sni_fail,
+                tls_sni_fail,
                 anomalies: r.anomalies,
                 scanners: r.scanners,
                 win_rate_pct,
+                tls_sni_win_rate_pct,
                 avg_rtt_ms: r
                     .rtt_sum
                     .checked_div(r.rtt_cnt)
@@ -1502,6 +1603,7 @@ impl AnalyticsBackend for ClickHouseBackend {
                 vit_res.ok(),
                 dec_res.unwrap_or_default(),
                 events,
+                self.mmdb.as_deref(),
             ))
         })
     }
@@ -1561,6 +1663,7 @@ impl AnalyticsBackend for ClickHouseBackend {
             let rows = self.select_all::<ViterbiFrameChRow>(sql).await?;
             Ok(decode_carrier_regimes_from_frames(&map_viterbi_frame_rows(
                 rows,
+                self.mmdb.as_deref(),
             )))
         })
     }
@@ -1864,6 +1967,7 @@ mod tests {
                 total_events: 100,
                 ok_events: 90,
                 fail_events: 5,
+                pre_sni_fail_events: 2,
                 anomaly_events: 8,
                 scanner_events: 5,
                 unique_ips: 42,
@@ -1874,6 +1978,7 @@ mod tests {
                 ("total_events", Type::UInt64),
                 ("ok_events", Type::UInt64),
                 ("fail_events", Type::UInt64),
+                ("pre_sni_fail_events", Type::UInt64),
                 ("anomaly_events", Type::UInt64),
                 ("scanner_events", Type::UInt64),
                 ("unique_ips", Type::UInt64),
@@ -1883,7 +1988,10 @@ mod tests {
         );
         let mapped_sum = map_summary_row(Some(sum_rt), 7);
         assert_eq!(mapped_sum.total_events, 100);
+        assert_eq!(mapped_sum.pre_sni_fail_events, 2);
+        assert_eq!(mapped_sum.tls_sni_fail_events, 3);
         assert!(mapped_sum.win_rate_pct > 94.0);
+        assert!(mapped_sum.tls_sni_win_rate_pct > mapped_sum.win_rate_pct);
         assert_eq!(map_summary_row(None, 1).win_rate_pct, 100.0);
 
         let sm_rt = roundtrip_ch_row(
@@ -1909,7 +2017,7 @@ mod tests {
         let mat = map_strategy_matrix_rows(vec![sm_rt]);
         assert_eq!(mat.len(), 18);
         assert_eq!(mat[4].strategy, "record_guillotine");
-        assert_eq!(mat[14].strategy, "hybrid_cpe_shield");
+        assert_eq!(mat[14].strategy, "gen_cg_rg_fp_psd");
         assert_eq!(mat[4].win_rate_pct, 90.0);
         assert_eq!(mat[4].avg_rtt_ms, 20);
 
@@ -1957,6 +2065,7 @@ mod tests {
                 total: 25,
                 ok: 20,
                 fail: 4,
+                pre_sni_fail: 1,
                 anomalies: 4,
                 scanners: 1,
                 rtt_sum: 400,
@@ -1991,6 +2100,7 @@ mod tests {
                 ("total", Type::UInt64),
                 ("ok", Type::UInt64),
                 ("fail", Type::UInt64),
+                ("pre_sni_fail", Type::UInt64),
                 ("anomalies", Type::UInt64),
                 ("scanners", Type::UInt64),
                 ("rtt_sum", Type::UInt64),
@@ -2136,9 +2246,10 @@ mod tests {
             ]),
             vec![d_row],
             vec![f_row],
+            None,
         );
         assert_eq!(qr.grouped_rows[0].label, "AS64513");
-        assert_eq!(qr.grouped_rows[0].best_strategy, "hybrid_cpe_shield");
+        assert_eq!(qr.grouped_rows[0].best_strategy, "gen_cg_rg_fp_psd");
         assert_eq!(qr.viterbi_regimes[0].current_regime, "post_hs_etc_shaper");
         assert_eq!(qr.timeline.len(), 1);
         assert_eq!(qr.kind_breakdown.len(), 1);

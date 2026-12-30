@@ -1,7 +1,7 @@
 use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
@@ -46,6 +46,7 @@ struct CompactLogSlot {
     sni_bytes: [u8; 40],
     sni_len: u8,
     strategy_idx: u8,
+    hybrid_raw: u32,
     aux1: u16,
     aux2: u16,
 }
@@ -60,6 +61,7 @@ impl Default for CompactLogSlot {
             sni_bytes: [0; 40],
             sni_len: 0,
             strategy_idx: 0,
+            hybrid_raw: u32::MAX,
             aux1: 0,
             aux2: 0,
         }
@@ -91,7 +93,7 @@ pub struct LiveLogEntry {
     pub subnet: String,
     pub client_ip: Option<String>,
     pub sni: Option<String>,
-    pub strategy: Option<&'static str>,
+    pub strategy: Option<String>,
     pub message: String,
 }
 
@@ -99,6 +101,7 @@ pub struct LiveLogEntry {
 pub struct MetricsRegistry {
     boot_instant: Option<Instant>,
     log_ring: Mutex<LogRingInner>,
+    generative_slots: [AtomicU32; 4],
     // Packet verdicts by direction
     pub in_accept: AtomicU64,
     pub in_altered: AtomicU64,
@@ -227,7 +230,7 @@ pub struct RawInjectSnapshot {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct StrategyCounterSnapshot {
-    pub strategy: &'static str,
+    pub strategy: String,
     pub selected: u64,
     pub completed: u64,
 }
@@ -294,13 +297,54 @@ impl MetricsRegistry {
     }
 
     #[inline]
+    pub fn sync_generative_slots(&self, slots: &[u32; 4]) {
+        for (k, &raw) in slots.iter().enumerate() {
+            self.generative_slots[k].store(raw, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    fn effective_generative_slots(&self) -> [u32; 4] {
+        let mut out = [0u32; 4];
+        for (k, slot) in out.iter_mut().enumerate() {
+            let raw = self.generative_slots[k].load(Ordering::Relaxed);
+            *slot = if raw == 0 {
+                HybridProfile::from_profile_index(14 + k).0
+            } else {
+                raw
+            };
+        }
+        out
+    }
+
+    #[inline]
+    pub fn slot_profile_name(&self, idx: usize) -> String {
+        if idx < 14 {
+            ALL_PROFILE_NAMES[idx].to_string()
+        } else if idx < NUM_PROFILES {
+            let raw = self.generative_slots[idx - 14].load(Ordering::Relaxed);
+            if raw == 0 {
+                ALL_PROFILE_NAMES[idx].to_string()
+            } else {
+                HybridProfile(raw).to_slug_string()
+            }
+        } else {
+            "gen_custom".to_string()
+        }
+    }
+
+    #[inline]
     pub fn inc_profile_selected(&self, h: HybridProfile) {
-        self.strategy_selected[h.metrics_profile_index()].fetch_add(1, Ordering::Relaxed);
+        let slots = self.effective_generative_slots();
+        self.strategy_selected[h.metrics_slot_with_generative(&slots)]
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     #[inline]
     pub fn inc_profile_completed(&self, h: HybridProfile) {
-        self.strategy_completed[h.metrics_profile_index()].fetch_add(1, Ordering::Relaxed);
+        let slots = self.effective_generative_slots();
+        self.strategy_completed[h.metrics_slot_with_generative(&slots)]
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     #[inline]
@@ -480,12 +524,13 @@ impl MetricsRegistry {
             client_ip,
             sni,
             strategy.map(|s| s as u8).unwrap_or(255),
+            u32::MAX,
             aux1,
             aux2,
         );
     }
 
-    /// Appends a structured telemetry entry tagged with a full 18-profile `HybridProfile` index (`0` heap allocations).
+    /// Appends a structured telemetry entry tagged with a full 18-profile `HybridProfile` (`0` heap allocations).
     pub fn record_log_profile<I: Into<IpAddr>>(
         &self,
         kind: TrafficLogKind,
@@ -495,24 +540,28 @@ impl MetricsRegistry {
         aux1: u16,
         aux2: u16,
     ) {
+        let slots = self.effective_generative_slots();
         self.record_log_idx(
             kind,
             client_ip,
             sni,
             profile
-                .map(|h| h.metrics_profile_index() as u8)
+                .map(|h| h.metrics_slot_with_generative(&slots) as u8)
                 .unwrap_or(255),
+            profile.map(|h| h.0).unwrap_or(u32::MAX),
             aux1,
             aux2,
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn record_log_idx<I: Into<IpAddr>>(
         &self,
         kind: TrafficLogKind,
         client_ip: I,
         sni: Option<&str>,
         strategy_idx: u8,
+        hybrid_raw: u32,
         aux1: u16,
         aux2: u16,
     ) {
@@ -546,6 +595,7 @@ impl MetricsRegistry {
             sni_bytes,
             sni_len,
             strategy_idx,
+            hybrid_raw,
             aux1,
             aux2,
         };
@@ -602,8 +652,13 @@ impl MetricsRegistry {
                 let sni = (s.sni_len > 0).then(|| {
                     String::from_utf8_lossy(&s.sni_bytes[..s.sni_len as usize]).into_owned()
                 });
-                let strategy = (s.strategy_idx < NUM_PROFILES as u8)
-                    .then(|| ALL_PROFILE_NAMES[s.strategy_idx as usize]);
+                let strategy = if s.hybrid_raw != u32::MAX {
+                    Some(HybridProfile(s.hybrid_raw).to_slug_string())
+                } else if (s.strategy_idx as usize) < NUM_PROFILES {
+                    Some(self.slot_profile_name(s.strategy_idx as usize))
+                } else {
+                    None
+                };
 
                 let (level, category, message) = match s.kind {
                     TrafficLogKind::DesyncApplied => (
@@ -611,7 +666,7 @@ impl MetricsRegistry {
                         "DESYNC",
                         format!(
                             "ClientHello desynced ({}, seg1={}B, raw_slices={}) -> {}",
-                            strategy.unwrap_or("single_hole"),
+                            strategy.as_deref().unwrap_or("single_hole"),
                             s.aux1,
                             s.aux2,
                             sni.as_deref().unwrap_or("-")
@@ -622,7 +677,7 @@ impl MetricsRegistry {
                         "SH_DESYNC",
                         format!(
                             "Outbound ServerHello sliced across DPI ({}, seg1={}B, raw_slices={})",
-                            strategy.unwrap_or("single_hole"),
+                            strategy.as_deref().unwrap_or("single_hole"),
                             s.aux1,
                             s.aux2
                         ),
@@ -632,7 +687,7 @@ impl MetricsRegistry {
                         "WS_SHAPING",
                         format!(
                             "Outbound post-handshake burst shaped ({}, pkts={}, KiB={}) -> ct_bypass",
-                            strategy.unwrap_or("multi_slice"),
+                            strategy.as_deref().unwrap_or("multi_slice"),
                             s.aux1,
                             s.aux2
                         ),
@@ -642,7 +697,7 @@ impl MetricsRegistry {
                         "COMPLETED",
                         format!(
                             "Handshake complete ({}, acked={}B) -> ct_bypass fast-path",
-                            strategy.unwrap_or("single_hole"),
+                            strategy.as_deref().unwrap_or("single_hole"),
                             s.aux1
                         ),
                     ),
@@ -852,7 +907,7 @@ impl MetricsRegistry {
         ban_drops_kernel: u64,
     ) -> StatsSnapshot {
         let strategies = std::array::from_fn(|i| StrategyCounterSnapshot {
-            strategy: ALL_PROFILE_NAMES[i],
+            strategy: self.slot_profile_name(i),
             selected: self.strategy_selected[i].load(Ordering::Relaxed),
             completed: self.strategy_completed[i].load(Ordering::Relaxed),
         });

@@ -38,17 +38,221 @@ pub const ALL_PROFILES: [&str; NUM_PROFILES] = [
     "inorder_record_step",
     "hybrid_pep_morph",
     "hybrid_ix_guillotine",
-    "hybrid_cpe_shield",
-    "hybrid_cascade_paws",
-    "hybrid_stealth_h2",
-    "hybrid_inorder_gate",
+    "gen_cg_rg_fp_psd",
+    "gen_ms_rg_bt_psd",
+    "gen_wc_cg_fp_jm",
+    "gen_wc_ir_fp_ijm",
 ];
+
+pub const STRATEGY_SHORT_CODES: [&str; NUM_STRATEGIES] = [
+    "sh", "dr", "dh", "ms", "rg", "pc", "pt", "wc", "df", "cg", "jm", "ir",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParsedHybrid4Phase {
+    pub inbound: usize,
+    pub server_hello: usize,
+    /// `0 = Disabled (nd)`, `1 = BoundedTtl (bt)`, `2 = FullTtlPaws (fp)`
+    pub decoy: u8,
+    /// `0..12 = FollowStrategy`, `12 = InorderJitterMorph (ijm)`, `13 = PsdHistogramMorph (psd)`
+    pub post_hs: u8,
+}
+
+impl ParsedHybrid4Phase {
+    #[inline]
+    pub const fn pack_u32(self, preset_id: u8) -> u32 {
+        ((self.inbound as u32) & 0x0F)
+            | (((self.server_hello as u32) & 0x0F) << 4)
+            | (((self.decoy as u32) & 0x03) << 8)
+            | (((self.post_hs as u32) & 0x0F) << 10)
+            | ((preset_id as u32) << 16)
+    }
+
+    pub fn from_packed_u32(raw: u32) -> Self {
+        Self {
+            inbound: ((raw & 0x0F) as usize) % NUM_STRATEGIES,
+            server_hello: (((raw >> 4) & 0x0F) as usize) % NUM_STRATEGIES,
+            decoy: ((raw >> 8) & 0x03) as u8,
+            post_hs: ((raw >> 10) & 0x0F) as u8,
+        }
+    }
+
+    pub fn format_slug(self) -> String {
+        if self.inbound == 11 && self.server_hello == 11 && self.decoy == 0 && self.post_hs == 12 {
+            return "hybrid_pep_morph".to_string();
+        }
+        if self.inbound == 7 && self.server_hello == 4 && self.decoy == 0 && self.post_hs == 10 {
+            return "hybrid_ix_guillotine".to_string();
+        }
+        let d_code = match self.decoy {
+            0 => "nd",
+            2 => "fp",
+            _ => "bt",
+        };
+        let p4_code = match self.post_hs {
+            12 => "ijm",
+            13.. => "psd",
+            s => STRATEGY_SHORT_CODES[(s as usize) % NUM_STRATEGIES],
+        };
+        format!(
+            "gen_{}_{}_{}_{}",
+            STRATEGY_SHORT_CODES[self.inbound % NUM_STRATEGIES],
+            STRATEGY_SHORT_CODES[self.server_hello % NUM_STRATEGIES],
+            d_code,
+            p4_code
+        )
+    }
+}
+
+#[inline]
+pub fn strategy_index_from_code(code: &str) -> Option<usize> {
+    let c = code.trim();
+    STRATEGY_SHORT_CODES
+        .iter()
+        .position(|&s| s.eq_ignore_ascii_case(c))
+        .or_else(|| {
+            ALL_STRATEGIES
+                .iter()
+                .position(|&s| s.eq_ignore_ascii_case(c))
+        })
+}
+
+pub fn parse_hybrid_4phase(name: &str) -> Option<ParsedHybrid4Phase> {
+    let trimmed = name.trim();
+    if let Some(s_idx) = ALL_STRATEGIES
+        .iter()
+        .position(|&s| s.eq_ignore_ascii_case(trimmed))
+    {
+        let decoy = match s_idx {
+            8 | 11 => 0,
+            6 => 2,
+            _ => 1,
+        };
+        return Some(ParsedHybrid4Phase {
+            inbound: s_idx,
+            server_hello: s_idx,
+            decoy,
+            post_hs: s_idx as u8,
+        });
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("gen_")
+        .or_else(|| trimmed.strip_prefix("gen-"))
+    {
+        let mut parts = rest.split(['_', '-']);
+        let inbound = strategy_index_from_code(parts.next()?)?;
+        let server_hello = strategy_index_from_code(parts.next()?)?;
+        let decoy = match parts.next()?.to_ascii_lowercase().as_str() {
+            "nd" | "no" | "disabled" => 0,
+            "bt" | "bounded" | "bounded_ttl" => 1,
+            "fp" | "paws" | "full_ttl_paws" => 2,
+            _ => return None,
+        };
+        let p4_str = parts.next()?.to_ascii_lowercase();
+        let post_hs = match p4_str.as_str() {
+            "ijm" | "inorder_jitter_morph" => 12,
+            "psd" | "psd_histogram_morph" => 13,
+            other => strategy_index_from_code(other)? as u8,
+        };
+        if parts.next().is_some() {
+            return None;
+        }
+        return Some(ParsedHybrid4Phase {
+            inbound,
+            server_hello,
+            decoy,
+            post_hs,
+        });
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "hybrid_pep_morph" | "hybrid-pep-morph" => Some(ParsedHybrid4Phase {
+            inbound: 11,
+            server_hello: 11,
+            decoy: 0,
+            post_hs: 12,
+        }),
+        "hybrid_ix_guillotine" | "hybrid-ix-guillotine" => Some(ParsedHybrid4Phase {
+            inbound: 7,
+            server_hello: 4,
+            decoy: 0,
+            post_hs: 10,
+        }),
+        "hybrid_cpe_shield" | "hybrid-cpe-shield" => Some(ParsedHybrid4Phase {
+            inbound: 9,
+            server_hello: 4,
+            decoy: 2,
+            post_hs: 13,
+        }),
+        "hybrid_stealth_h2" | "hybrid-stealth-h2" => Some(ParsedHybrid4Phase {
+            inbound: 3,
+            server_hello: 4,
+            decoy: 1,
+            post_hs: 13,
+        }),
+        "hybrid_cascade_paws" | "hybrid-cascade-paws" => Some(ParsedHybrid4Phase {
+            inbound: 7,
+            server_hello: 9,
+            decoy: 2,
+            post_hs: 10,
+        }),
+        "hybrid_inorder_gate" | "hybrid-inorder-gate" => Some(ParsedHybrid4Phase {
+            inbound: 7,
+            server_hello: 11,
+            decoy: 2,
+            post_hs: 12,
+        }),
+        _ => None,
+    }
+}
+
+#[inline]
+pub fn is_hybrid_profile_name(name: &str) -> bool {
+    let t = name.trim();
+    t.starts_with("hybrid_") || t.starts_with("gen_")
+}
+
+#[inline]
+pub fn default_generative_slots_u32() -> [u32; 4] {
+    [
+        parse_hybrid_4phase(ALL_PROFILES[14]).unwrap().pack_u32(14),
+        parse_hybrid_4phase(ALL_PROFILES[15]).unwrap().pack_u32(15),
+        parse_hybrid_4phase(ALL_PROFILES[16]).unwrap().pack_u32(16),
+        parse_hybrid_4phase(ALL_PROFILES[17]).unwrap().pack_u32(17),
+    ]
+}
 
 #[inline]
 pub fn profile_index_from_name(name: &str) -> Option<usize> {
-    ALL_PROFILES
+    let trimmed = name.trim();
+    if let Some(pos) = ALL_PROFILES
         .iter()
-        .position(|&p| p.eq_ignore_ascii_case(name.trim()))
+        .position(|&p| p.eq_ignore_ascii_case(trimmed))
+    {
+        return Some(pos);
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "hybrid_cpe_shield" | "hybrid-cpe-shield" => return Some(14),
+        "hybrid_stealth_h2" | "hybrid-stealth-h2" => return Some(15),
+        "hybrid_cascade_paws" | "hybrid-cascade-paws" => return Some(16),
+        "hybrid_inorder_gate" | "hybrid-inorder-gate" => return Some(17),
+        _ => {}
+    }
+    let parsed = parse_hybrid_4phase(trimmed)?;
+    if parsed.server_hello == 11 && parsed.post_hs == 12 {
+        if parsed.decoy == 0 {
+            Some(12)
+        } else {
+            Some(17)
+        }
+    } else if parsed.decoy == 0 {
+        Some(13)
+    } else if parsed.decoy == 1 {
+        Some(15)
+    } else if parsed.inbound == 9 {
+        Some(14)
+    } else {
+        Some(16)
+    }
 }
 
 #[inline]
@@ -141,6 +345,14 @@ pub fn is_effective_failure_event(ev: &ForensicChRow) -> bool {
 #[inline]
 pub fn is_ok_kind(kind: &str) -> bool {
     matches!(kind, "handshake_ok" | "quic_protected" | "burst_shaped_ok")
+}
+
+/// Identifies pre-SNI L3/L4 transport failures (`synack_blackhole` or pre-ClientHello `spoofed_rst`
+/// where `sni` is still empty) so UI, Playbook, and MCP distinguish last-mile / pre-TLS transport drops
+/// from Target-SNI TLS handshake & post-handshake session Win-Rate.
+#[inline]
+pub fn is_pre_sni_failure_event(ev: &ForensicChRow) -> bool {
+    is_effective_failure_event(ev) && ev.sni.trim().is_empty()
 }
 
 /// Identifies pre-3WHS scanner probes (`syn_rtt_ms == 0`, empty `sni`, `shaped_bytes == 0`,
@@ -424,9 +636,15 @@ pub struct QuerySummary {
     pub total_events: u64,
     pub ok_events: u64,
     pub fail_events: u64,
+    #[serde(default)]
+    pub pre_sni_fail_events: u64,
+    #[serde(default)]
+    pub tls_sni_fail_events: u64,
     pub anomaly_events: u64,
     pub scanner_events: u64,
     pub win_rate_pct: f64,
+    #[serde(default)]
+    pub tls_sni_win_rate_pct: f64,
     pub unique_ips: u64,
     pub unique_subnets: u64,
     pub unique_asns: u64,
@@ -442,9 +660,15 @@ pub struct GroupedRow {
     pub total: u64,
     pub ok: u64,
     pub fail: u64,
+    #[serde(default)]
+    pub pre_sni_fail: u64,
+    #[serde(default)]
+    pub tls_sni_fail: u64,
     pub anomalies: u64,
     pub scanners: u64,
     pub win_rate_pct: f64,
+    #[serde(default)]
+    pub tls_sni_win_rate_pct: f64,
     pub avg_rtt_ms: u16,
     pub avg_retransmits: f64,
     pub best_strategy: String,
@@ -586,6 +810,8 @@ pub struct CarrierRegimeReport {
     pub asn: u32,
     pub as_org: String,
     pub country: String,
+    #[serde(default)]
+    pub bgp_prefix: String,
     pub carrier_key: String,
     pub current_regime: String,
     pub confidence_pct: u8,
@@ -593,6 +819,59 @@ pub struct CarrierRegimeReport {
     pub transitions_count: u32,
     pub sample_count: u64,
     pub recommended_ensemble: Vec<EnsembleSlot>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CrossAsnCorrelationWave {
+    pub wave_id: String,
+    pub signature_kind: String,
+    pub signature_key: String,
+    pub severity: String,
+    pub window_start_ms: u64,
+    pub window_end_ms: u64,
+    pub affected_asns: Vec<u32>,
+    pub affected_bgp_prefixes: Vec<String>,
+    pub affected_carriers: Vec<String>,
+    pub total_events: u64,
+    pub recommended_profile: String,
+    pub force_128k_boost: bool,
+    pub min_synack_win: u8,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CrossAsnCorrelationReport {
+    pub generated_unix_ms: u64,
+    pub lookback_hours: u64,
+    pub evaluated_events: u64,
+    pub waves: Vec<CrossAsnCorrelationWave>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AdversarialProfileAudit {
+    pub profile: String,
+    pub samples: u64,
+    pub share_pct: f64,
+    pub evasion_score_pct: u8,
+    pub leakage_risk_pct: u8,
+    pub psd_entropy_pct: u8,
+    pub window_friction_risk_pct: u8,
+    pub temporal_autocorr_risk_pct: u8,
+    pub decoy_exposure_risk_pct: u8,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AdversarialSimulationReport {
+    pub generated_unix_ms: u64,
+    pub evaluated_events: u64,
+    pub overall_evasion_score_pct: u8,
+    pub overall_leakage_risk_pct: u8,
+    pub psd_entropy_score_pct: u8,
+    pub window_friction_risk_pct: u8,
+    pub temporal_autocorr_risk_pct: u8,
+    pub decoy_exposure_risk_pct: u8,
+    pub profiles: Vec<AdversarialProfileAudit>,
+    pub recommendations: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -614,6 +893,8 @@ pub struct QueryResponse {
     pub kind_breakdown: Vec<KindCountRow>,
     #[serde(default)]
     pub viterbi_regimes: Vec<CarrierRegimeReport>,
+    #[serde(default)]
+    pub cross_asn_correlations: Vec<CrossAsnCorrelationWave>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

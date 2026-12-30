@@ -1,4 +1,4 @@
-# Пошаговое руководство: Установка Frontier v1.2.1 в связке с HAProxy 3.2, ClickHouse, MCP и Docker Compose
+# Пошаговое руководство: Установка Frontier v1.3.0 в связке с HAProxy 3.2, ClickHouse, MCP и Docker Compose
 
 > **Язык:** [English](INSTALL_HAPROXY_DOCKER.md) · **Русский**
 
@@ -11,7 +11,7 @@
 - **`frontier`** запускается в общем сетевом неймспейсе с HAProxy (`network_mode: "service:haproxy"`), управляет изолированной таблицей `nftables` (`table ip frontier`, **не затрагивая глобальный `ruleset` хоста**), отсекает сканеры до `conntrack`, управляет **18 профилями шейпинга трафика L3/L4 (`S1–S12` + 6 4-фазных гибридов)** с каузальным графом эскалации, **4-уровневой стратификацией QUIC**, **Zero-Alloc `Int8 Residual NeuralEngine`** и **24 детекторами (`H1–H24`)**, переводит проверенные потоки в прямой ядерный fast-path (`ct mark |= 0x40000`) и пишет сегментированные логи `seg-*.jsonl` / `dec-*.jsonl`.
 - **`frontier-analytics`** (`172.28.0.13:9910`, опционально) регламентно загружает запечатанные сегменты по `HWM` в **ClickHouse Native TCP (`:9000`)**, обогащает IP оффлайн-базами `.mmdb` (`ASN`, страна, родительский `BGP`-префикс), декодирует транзитные режимы **`HMM + Viterbi`**, синтезирует **3-уровневый ансамблевый Playbook** и автоматически дообучает `Int8`-нейросеть.
 - **`frontier-web`** (`172.28.0.12`, порт `127.0.0.1:9900`) предоставляет защищённую **OIDC (PKCE S256) / HS256 JWT + 4-уровневый RBAC (`admin` / `editor` / `viewer` / `none`)** веб-консоль (осциллограммы через `SSE`, Packet X-Ray, ретроспективный раздел «Аналитика» + Playbook + ML, управление ядерным щитом и горячую RAM-калибровку) со 100% оффлайн `.mmdb` GeoIP и автовыбором локали **`EN` / `RU`** по региону браузера (`EN` по умолчанию).
-- **`frontier-mcp`** (`172.28.0.14`, порт `127.0.0.1:9920`, опционально) предоставляет **Read-Only сервер Model Context Protocol (`Streamable HTTP` `POST /mcp` + `--stdio`)** для LLM-клиентов (6 `readOnlyHint: true` инструментов, 3 промпта, 2 ресурса) с автоотделением абонентского `Win-Rate` от сканеров, расчётом дельт между проверками и прогрессивной блокировкой IP при подборе токена (`HTTP 429` + `Retry-After`).
+- **`frontier-mcp`** (`172.28.0.14`, порт `127.0.0.1:9920`, опционально) предоставляет **Read-Only сервер Model Context Protocol (`Streamable HTTP` `POST /mcp` + `--stdio`)** для LLM-клиентов (9 `readOnlyHint: true` инструментов, 4 промпта, 3 ресурса) с автоотделением абонентского `Win-Rate` от сканеров, автоматическим root-cause разбором инцидентов, расчётом дельт между проверками и прогрессивной блокировкой IP при подборе токена (`HTTP 429` + `Retry-After`).
 
 ---
 
@@ -158,4 +158,4 @@ docker compose up -d --build
   docker exec haproxy haproxy -c -f /usr/local/etc/haproxy/haproxy.cfg && \
   docker kill -s USR2 haproxy
   ```
-- **Prometheus & Grafana**: добавьте scrape-таргет `:9104/metrics` с `Authorization: Bearer <FRONTIER_API_TOKEN>` и импортируйте дашборд [`deploy/grafana/frontier-dashboard.json`](../deploy/grafana/frontier-dashboard.json) (`v1.2.1`, все 18 профилей `S1–S12 + 6 гибридов`, 4 уровня QUIC и 24 детектора `H1–H24`).
+- **Prometheus & Grafana**: добавьте scrape-таргет `:9104/metrics` с `Authorization: Bearer <FRONTIER_API_TOKEN>` и импортируйте дашборд [`deploy/grafana/frontier-dashboard.json`](../deploy/grafana/frontier-dashboard.json) (`v1.3.0`, все 18 профилей `S1–S12 + 2 якоря + 4 генеративных гибрида`, 4 уровня QUIC и 24 детектора `H1–H24`).

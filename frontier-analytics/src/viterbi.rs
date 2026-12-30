@@ -1,8 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::models::{
     CarrierRegimeReport, EnsembleSlot, ForensicChRow, is_effective_failure_event,
-    is_effective_failure_row, is_ok_kind, is_scanner_kind,
+    is_effective_failure_row, is_ok_kind, is_scanner_kind, parse_hybrid_4phase,
 };
 
 pub const NUM_REGIMES: usize = 6;
@@ -39,23 +39,23 @@ pub fn recommended_ensemble_for_regime(regime_idx: usize) -> Vec<EnsembleSlot> {
             ("window_cascade", 35),
             ("paced_checkerboard", 20),
         ],
-        // 2: active_injector — PAWS teardown + ACK-gated record guillotine
+        // 2: active_injector — PAWS teardown + ACK-gated record guillotine generative hybrids
         2 => &[
-            ("hybrid_cascade_paws", 45),
+            ("gen_wc_cg_fp_jm", 45),
             ("paws_teardown", 35),
-            ("hybrid_inorder_gate", 20),
+            ("gen_wc_ir_fp_ijm", 20),
         ],
-        // 3: post_hs_etc_shaper — 128 KiB post-handshake morphing against statistical flow shapers
+        // 3: post_hs_etc_shaper — 128 KiB PSD histogram morphing against statistical flow shapers
         3 => &[
-            ("hybrid_cpe_shield", 45),
-            ("hybrid_stealth_h2", 35),
+            ("gen_cg_rg_fp_psd", 45),
+            ("gen_ms_rg_bt_psd", 35),
             ("jitter_frame_morph", 20),
         ],
         // 4: split_tcp_pep — 100% strictly ascending in-order sequence profiles for carrier PEP gateways
         4 => &[
             ("hybrid_pep_morph", 55),
             ("inorder_record_step", 25),
-            ("hybrid_inorder_gate", 20),
+            ("gen_wc_ir_fp_ijm", 20),
         ],
         // 5: short_ix_no_decoy — zero fake TTL decoys to prevent H14 self-poisoning on short IX hops
         _ => &[
@@ -78,6 +78,7 @@ pub struct CarrierFrameInput {
     pub asn: u32,
     pub as_org: String,
     pub country: String,
+    pub bgp_prefix: String,
     pub carrier_subnet: String,
     pub frame_ms: u64,
     pub ok_total: u32,
@@ -116,39 +117,13 @@ fn strategy_mitigates_regime(
 ) -> [bool; NUM_REGIMES] {
     let has_boost = shaped_bytes >= 32_768 || flags.iter().any(|f| f == "boost128k");
     let has_decoy_off = flags.iter().any(|f| f == "decoy_off");
+    let parsed = parse_hybrid_4phase(strategy);
     let parser = !strategy.is_empty() && strategy != "single_hole";
-    let inj = matches!(
-        strategy,
-        "paws_teardown"
-            | "ccs_ack_gate"
-            | "hybrid_cpe_shield"
-            | "hybrid_cascade_paws"
-            | "hybrid_inorder_gate"
-    );
-    let etc = has_boost
-        || matches!(
-            strategy,
-            "jitter_frame_morph"
-                | "paced_checkerboard"
-                | "hybrid_pep_morph"
-                | "hybrid_ix_guillotine"
-                | "hybrid_cpe_shield"
-                | "hybrid_cascade_paws"
-                | "hybrid_stealth_h2"
-                | "hybrid_inorder_gate"
-        );
-    let pep = matches!(
-        strategy,
-        "inorder_record_step" | "hybrid_pep_morph" | "hybrid_inorder_gate"
-    );
-    let ix = has_decoy_off
-        || matches!(
-            strategy,
-            "decoy_free_microslice"
-                | "inorder_record_step"
-                | "hybrid_pep_morph"
-                | "hybrid_ix_guillotine"
-        );
+    let inj = parsed.is_some_and(|p| p.decoy == 2 || p.inbound == 9 || p.server_hello == 9);
+    let etc = has_boost || parsed.is_some_and(|p| matches!(p.post_hs, 5 | 10 | 12 | 13));
+    let pep = parsed
+        .is_some_and(|p| p.server_hello == 11 && (11..=13).contains(&p.post_hs) && p.decoy != 1);
+    let ix = has_decoy_off || parsed.is_some_and(|p| p.decoy == 0);
     [false, parser, inj, etc, pep, ix]
 }
 
@@ -261,11 +236,21 @@ impl ObsStep {
 /// Decodes hidden carrier transit regimes and policy change-point timestamps across all active ASNs / subnets
 /// using a 6-state log-space `Hidden Markov Model + Viterbi` dynamic programming trellis.
 pub fn decode_carrier_regimes(events: &[ForensicChRow]) -> Vec<CarrierRegimeReport> {
+    decode_carrier_regimes_with_bgp(events, &HashMap::new())
+}
+
+/// Regional `(ASN, BGP Supernet)`-partitioned `HMM + Viterbi` decoder preventing healthy regional BGP blocks
+/// (e.g. `AS12389:89.109.0.0/18`) from diluting impaired regional blocks (`AS12389:82.208.64.0/18`) inside nationwide ASNs.
+pub fn decode_carrier_regimes_with_bgp(
+    events: &[ForensicChRow],
+    subnet_to_bgp: &HashMap<String, String>,
+) -> Vec<CarrierRegimeReport> {
     #[derive(Default)]
     struct CarrierBucket {
         asn: u32,
         as_org: String,
         country: String,
+        bgp_prefix: String,
         rows: Vec<usize>,
     }
 
@@ -274,8 +259,19 @@ pub fn decode_carrier_regimes(events: &[ForensicChRow]) -> Vec<CarrierRegimeRepo
         if is_scanner_kind(&ev.kind) {
             continue;
         }
+        let bgp = subnet_to_bgp
+            .get(&ev.subnet)
+            .map(String::as_str)
+            .unwrap_or("")
+            .trim();
         let key = if ev.asn > 0 {
-            format!("AS{}", ev.asn)
+            if !bgp.is_empty() {
+                format!("AS{}:{bgp}", ev.asn)
+            } else {
+                format!("AS{}", ev.asn)
+            }
+        } else if !bgp.is_empty() {
+            bgp.to_string()
         } else if !ev.subnet.is_empty() {
             ev.subnet.clone()
         } else {
@@ -290,6 +286,9 @@ pub fn decode_carrier_regimes(events: &[ForensicChRow]) -> Vec<CarrierRegimeRepo
         }
         if entry.country.is_empty() && !ev.country.is_empty() {
             entry.country = ev.country.clone();
+        }
+        if entry.bgp_prefix.is_empty() && !bgp.is_empty() {
+            entry.bgp_prefix = bgp.to_string();
         }
         entry.rows.push(idx);
     }
@@ -379,6 +378,7 @@ pub fn decode_carrier_regimes(events: &[ForensicChRow]) -> Vec<CarrierRegimeRepo
             bucket.asn,
             bucket.as_org,
             bucket.country,
+            bucket.bgp_prefix,
             sample_count,
             &steps,
             log_stay,
@@ -394,12 +394,13 @@ pub fn decode_carrier_regimes(events: &[ForensicChRow]) -> Vec<CarrierRegimeRepo
             .cmp(&a.sample_count)
             .then_with(|| a.carrier_key.cmp(&b.carrier_key))
     });
-    reports.truncate(64);
+    reports.truncate(96);
     reports
 }
 
 /// Decodes hidden carrier transit regimes directly from ClickHouse pre-aggregated 5-minute / hourly frames,
-/// covering the full multi-day query window without raw-event `LIMIT` truncation.
+/// partitioning by `(ASN, BGP Supernet)` when `f.bgp_prefix` is populated and merging multiple `/24` subnets
+/// inside the same `(carrier_key, frame_ms)` time slice cleanly.
 pub fn decode_carrier_regimes_from_frames(
     frames: &[CarrierFrameInput],
 ) -> Vec<CarrierRegimeReport> {
@@ -408,14 +409,22 @@ pub fn decode_carrier_regimes_from_frames(
         asn: u32,
         as_org: String,
         country: String,
+        bgp_prefix: String,
         sample_count: u64,
-        steps: Vec<ObsStep>,
+        steps_by_ts: BTreeMap<u64, ObsStep>,
     }
 
     let mut carriers: HashMap<String, FrameBucket> = HashMap::new();
     for f in frames {
+        let bgp = f.bgp_prefix.trim();
         let key = if f.asn > 0 {
-            format!("AS{}", f.asn)
+            if !bgp.is_empty() {
+                format!("AS{}:{bgp}", f.asn)
+            } else {
+                format!("AS{}", f.asn)
+            }
+        } else if !bgp.is_empty() {
+            bgp.to_string()
         } else if !f.carrier_subnet.is_empty() {
             f.carrier_subnet.clone()
         } else {
@@ -431,25 +440,29 @@ pub fn decode_carrier_regimes_from_frames(
         if entry.country.is_empty() && !f.country.is_empty() {
             entry.country = f.country.clone();
         }
+        if entry.bgp_prefix.is_empty() && !bgp.is_empty() {
+            entry.bgp_prefix = bgp.to_string();
+        }
         entry.sample_count = entry.sample_count.saturating_add(f.sample_count);
-        entry.steps.push(ObsStep {
-            ts_ms: f.frame_ms,
-            ok: f.ok_total,
-            mit_ok: [
-                0,
-                f.parser_mit_ok,
-                f.inj_mit_ok,
-                f.etc_mit_ok,
-                f.pep_mit_ok,
-                f.ix_mit_ok,
-            ],
-            synack_bh: f.synack_bh,
-            post_ch_bh: f.post_ch_bh,
-            injector_ev: f.injector_ev,
-            etc_freeze_ev: f.etc_freeze_ev,
-            pep_ev: f.pep_ev,
-            short_ix_ev: f.short_ix_ev,
-        });
+        let step = entry
+            .steps_by_ts
+            .entry(f.frame_ms)
+            .or_insert_with(|| ObsStep {
+                ts_ms: f.frame_ms,
+                ..Default::default()
+            });
+        step.ok = step.ok.saturating_add(f.ok_total);
+        step.mit_ok[1] = step.mit_ok[1].saturating_add(f.parser_mit_ok);
+        step.mit_ok[2] = step.mit_ok[2].saturating_add(f.inj_mit_ok);
+        step.mit_ok[3] = step.mit_ok[3].saturating_add(f.etc_mit_ok);
+        step.mit_ok[4] = step.mit_ok[4].saturating_add(f.pep_mit_ok);
+        step.mit_ok[5] = step.mit_ok[5].saturating_add(f.ix_mit_ok);
+        step.synack_bh = step.synack_bh.saturating_add(f.synack_bh);
+        step.post_ch_bh = step.post_ch_bh.saturating_add(f.post_ch_bh);
+        step.injector_ev = step.injector_ev.saturating_add(f.injector_ev);
+        step.etc_freeze_ev = step.etc_freeze_ev.saturating_add(f.etc_freeze_ev);
+        step.pep_ev = step.pep_ev.saturating_add(f.pep_ev);
+        step.short_ix_ev = step.short_ix_ev.saturating_add(f.short_ix_ev);
     }
 
     let log_stay = 0.95_f64.ln();
@@ -464,15 +477,16 @@ pub fn decode_carrier_regimes_from_frames(
     ];
 
     let mut reports = Vec::with_capacity(carriers.len());
-    for (carrier_key, mut bucket) in carriers {
-        bucket.steps.sort_by_key(|s| s.ts_ms);
+    for (carrier_key, bucket) in carriers {
+        let steps: Vec<ObsStep> = bucket.steps_by_ts.into_values().collect();
         if let Some(rep) = run_viterbi_trellis(
             carrier_key,
             bucket.asn,
             bucket.as_org,
             bucket.country,
+            bucket.bgp_prefix,
             bucket.sample_count,
-            &bucket.steps,
+            &steps,
             log_stay,
             log_switch,
             &log_prior,
@@ -485,7 +499,7 @@ pub fn decode_carrier_regimes_from_frames(
             .cmp(&a.sample_count)
             .then_with(|| a.carrier_key.cmp(&b.carrier_key))
     });
-    reports.truncate(64);
+    reports.truncate(96);
     reports
 }
 
@@ -495,6 +509,7 @@ fn run_viterbi_trellis(
     asn: u32,
     as_org: String,
     country: String,
+    bgp_prefix: String,
     sample_count: u64,
     steps: &[ObsStep],
     log_stay: f64,
@@ -560,6 +575,7 @@ fn run_viterbi_trellis(
         asn,
         as_org,
         country,
+        bgp_prefix,
         carrier_key,
         current_regime: REGIME_NAMES[best_final_state].to_string(),
         confidence_pct,
@@ -638,13 +654,13 @@ mod tests {
         assert_eq!(r2.current_regime, "post_hs_etc_shaper");
         assert!(r2.transitions_count >= 1);
         assert_eq!(r2.last_change_point_ms, cp_ts);
-        assert_eq!(r2.recommended_ensemble[0].profile, "hybrid_cpe_shield");
+        assert_eq!(r2.recommended_ensemble[0].profile, "gen_cg_rg_fp_psd");
 
         let r3 = reports.iter().find(|r| r.asn == 64503).unwrap();
         assert_eq!(r3.current_regime, "short_ix_no_decoy");
         assert_eq!(r3.recommended_ensemble[0].profile, "hybrid_ix_guillotine");
 
-        // Post-healing memory check: after Carrier 64502 switches to `hybrid_cpe_shield` and delivers
+        // Post-healing memory check: after Carrier 64502 switches to `gen_cg_rg_fp_psd` and delivers
         // 30 consecutive clean handshakes (`0` freezes), Viterbi MUST retain `post_hs_etc_shaper`!
         for i in 0..30u64 {
             let mut healed = mk_ev(
@@ -654,7 +670,7 @@ mod tests {
                 "handshake_ok",
                 54,
             );
-            healed.strategy = "hybrid_cpe_shield".to_string();
+            healed.strategy = "gen_cg_rg_fp_psd".to_string();
             healed.shaped_bytes = 65_536;
             events.push(healed);
         }
@@ -673,5 +689,34 @@ mod tests {
         let cleared_reports = decode_carrier_regimes(&events);
         let r2_cleared = cleared_reports.iter().find(|r| r.asn == 64502).unwrap();
         assert_eq!(r2_cleared.current_regime, "transparent");
+
+        // Fix #3: Regional Per-(ASN, BGP Supernet) isolation prevents healthy regional supernets
+        // from diluting active middlebox injectors in another regional supernet of the same ASN!
+        let mut rtk_events = Vec::new();
+        for i in 0..40u64 {
+            let mut ok_reg = mk_ev(base + i * 15_000, 800 + i, 12389, "handshake_ok", 56);
+            ok_reg.subnet = "89.109.10.0/24".into();
+            rtk_events.push(ok_reg);
+        }
+        for i in 0..5u64 {
+            let mut inj_reg = mk_ev(base + i * 10_000, 900 + i, 12389, "spoofed_rst", 53);
+            inj_reg.subnet = "82.208.125.0/24".into();
+            inj_reg.anomaly_ttl = 120;
+            rtk_events.push(inj_reg);
+        }
+        let mut bgp_map = HashMap::new();
+        bgp_map.insert("89.109.10.0/24".into(), "89.109.0.0/18".into());
+        bgp_map.insert("82.208.125.0/24".into(), "82.208.64.0/18".into());
+        let reg_reports = decode_carrier_regimes_with_bgp(&rtk_events, &bgp_map);
+        let r_healthy = reg_reports
+            .iter()
+            .find(|r| r.carrier_key == "AS12389:89.109.0.0/18")
+            .unwrap();
+        let r_impaired = reg_reports
+            .iter()
+            .find(|r| r.carrier_key == "AS12389:82.208.64.0/18")
+            .unwrap();
+        assert_eq!(r_healthy.current_regime, "transparent");
+        assert_eq!(r_impaired.current_regime, "active_injector");
     }
 }

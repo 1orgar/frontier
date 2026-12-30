@@ -475,6 +475,9 @@ fn handle_http_connection(
                 .map(|p| std::path::Path::new(p).with_file_name("neural-model.json"));
             match engine.neural.apply_bundle(bundle, neural_path.as_deref()) {
                 Ok(applied) => {
+                    engine
+                        .metrics
+                        .sync_generative_slots(&applied.generative_slots);
                     let body = serde_json::to_vec(&applied).unwrap_or_default();
                     write_http_response(&mut stream, 200, "application/json", &cors_origin, &body)
                 }

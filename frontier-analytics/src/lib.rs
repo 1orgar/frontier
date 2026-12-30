@@ -1,5 +1,7 @@
+pub mod adversarial;
 pub mod backend;
 pub mod ch_backend;
+pub mod correlation;
 pub mod ingestor;
 pub mod ml;
 pub mod mmdb;
@@ -141,19 +143,21 @@ pub fn run_analytics_daemon(
     };
 
     rt.block_on(async move {
+        let mmdb = Arc::new(MmdbEnricher::new(cli.asn_mmdb_path, cli.country_mmdb_path));
         let backend: Arc<dyn AnalyticsBackend> =
             if cli.clickhouse_addr.trim().eq_ignore_ascii_case("memory") {
-                Arc::new(MemoryBackend::new())
+                Arc::new(MemoryBackend::new().with_mmdb(Arc::clone(&mmdb)))
             } else {
-                Arc::new(ClickHouseBackend::new(
-                    cli.clickhouse_addr.trim(),
-                    cli.clickhouse_db.trim(),
-                    cli.clickhouse_user.trim(),
-                    cli.clickhouse_password.clone(),
-                ))
+                Arc::new(
+                    ClickHouseBackend::new(
+                        cli.clickhouse_addr.trim(),
+                        cli.clickhouse_db.trim(),
+                        cli.clickhouse_user.trim(),
+                        cli.clickhouse_password.clone(),
+                    )
+                    .with_mmdb(Arc::clone(&mmdb)),
+                )
             };
-
-        let mmdb = Arc::new(MmdbEnricher::new(cli.asn_mmdb_path, cli.country_mmdb_path));
         let engine = AnalyticsEngine::new(
             backend,
             mmdb,

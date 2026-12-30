@@ -3,6 +3,10 @@ use std::fmt::Write as _;
 
 use serde_json::{Value, json};
 
+use crate::forensics::{
+    ResolvedTarget, decode_veto_mask, extract_kernel_decisions, resolve_target_spec,
+    tool_compare_profiles, tool_root_cause_diagnosis, tool_timeline_anomalies,
+};
 use crate::upstream::{BriefingCheckpoint, ReadOnlyUpstream, now_unix_ms};
 
 pub struct ToolExecutionOutput {
@@ -120,15 +124,15 @@ pub fn list_tool_definitions() -> Value {
         },
         {
             "name": "frontier_investigate_target",
-            "title": "Deep Forensic Target Investigation (ASN / CIDR / IP / SNI)",
-            "description": "Performs a read-only forensic drill-down on an ASN ('AS12389' or '12389'), subnet/IP ('203.0.113.0/24' or '203.0.113.5'), or SNI domain ('example.com'): combines live kernel subnet state, matching Playbook rules, recent causal reflex transitions (dec), ClickHouse strategy matrix, TTL delta clusters, freeze buckets, and sample anomaly passports.",
+            "title": "Deep Forensic Target Investigation (Carrier Brand / ASN / CIDR / IP / SNI)",
+            "description": "Performs a read-only forensic drill-down on a carrier name ('Т2', 'Tele2', 'Ростелеком', 'Rostelecom', 'МТС'), ASN ('AS12389' or 'AS12389,AS42610'), subnet/IP ('203.0.113.0/24' or '203.0.113.5'), or SNI domain ('example.com'): combines live kernel subnet state, matching Playbook rules, decoded causal reflex transitions (dec + local_veto_mask), ClickHouse strategy matrix, subnet breakdown, TTL delta clusters, freeze buckets, and anomaly passports.",
             "annotations": ro_annotations("Deep Forensic Target Investigation"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "target": {
                         "type": "string",
-                        "description": "ASN ('AS12389'), IPv4/IPv6 address or CIDR ('198.51.100.0/24'), or TLS SNI domain ('example.com')."
+                        "description": "Carrier name ('Т2', 'Ростелеком', 'МТС'), ASN ('AS12389' or 'AS12389,AS42610'), IPv4/IPv6 address or CIDR ('198.51.100.0/24'), or TLS SNI domain ('example.com')."
                     },
                     "hours": {
                         "type": "integer",
@@ -136,6 +140,11 @@ pub fn list_tool_definitions() -> Value {
                         "minimum": 1,
                         "maximum": 720,
                         "default": 24
+                    },
+                    "only_failures": {
+                        "type": "boolean",
+                        "description": "Request anomaly/failure passports in sample_events instead of recent OK handshakes (default: true).",
+                        "default": true
                     },
                     "limit": {
                         "type": "integer",
@@ -213,6 +222,115 @@ pub fn list_tool_definitions() -> Value {
                 },
                 "additionalProperties": false
             }
+        },
+        {
+            "name": "frontier_root_cause_diagnosis",
+            "title": "Automated Carrier / Subnet Incident Root-Cause Diagnosis",
+            "description": "Performs deep root-cause forensics for a carrier brand ('Т2', 'Tele2', 'Ростелеком', 'Rostelecom', 'МТС', 'Билайн'), ASN(s), CIDR/IP, or SNI: separates Pre-SNI radio/3WHS packet losses from Target-SNI TLS shaping failures, isolates BGP supernet vs /24 vs single-IP blast radius, clusters chronological failure episodes with RTT spikes & ΔTTL middlebox signatures, decodes kernel local_veto_mask cascades, and outputs ranked diagnostic findings.",
+            "annotations": ro_annotations("Automated Carrier Incident Root-Cause Diagnosis"),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": {
+                        "type": "string",
+                        "description": "Carrier brand/org ('Т2', 'Tele2', 'Ростелеком', 'Rostelecom', 'МТС'), ASN ('AS12958' or 'AS12389,AS42610'), CIDR/IP, or TLS SNI."
+                    },
+                    "hours": {
+                        "type": "integer",
+                        "description": "Lookback window in hours (default: 24, range: 1..720).",
+                        "minimum": 1,
+                        "maximum": 720,
+                        "default": 24
+                    },
+                    "episode_gap_secs": {
+                        "type": "integer",
+                        "description": "Maximum gap in seconds between events inside a single incident episode (default: 60, range: 10..1800).",
+                        "minimum": 10,
+                        "maximum": 1800,
+                        "default": 60
+                    },
+                    "max_events": {
+                        "type": "integer",
+                        "description": "Maximum raw forensic rows to stream from ClickHouse (default: 2500, range: 100..5000).",
+                        "minimum": 100,
+                        "maximum": 5000,
+                        "default": 2500
+                    }
+                },
+                "required": ["target"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "frontier_timeline_anomalies",
+            "title": "Bucketed Degradation & RTT Spike Timeline",
+            "description": "Builds a chronological bucketed timeline (15..360 minute intervals) globally or for a specific carrier/ASN/subnet/SNI, contrasting Pre-SNI losses vs Target-SNI TLS Win-Rate, median/p95 SYN RTT, winning vs failing profiles, and automatic [DEGRADATION SPIKE] flags.",
+            "annotations": ro_annotations("Bucketed Degradation & RTT Spike Timeline"),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": {
+                        "type": "string",
+                        "description": "Optional carrier name ('Т2', 'Ростелеком'), ASN, CIDR/IP, or SNI (omit for all traffic)."
+                    },
+                    "hours": {
+                        "type": "integer",
+                        "description": "Lookback window in hours (default: 24, range: 1..168).",
+                        "minimum": 1,
+                        "maximum": 168,
+                        "default": 24
+                    },
+                    "bucket_minutes": {
+                        "type": "integer",
+                        "description": "Bucket width in minutes (default: 60, range: 5..360).",
+                        "minimum": 5,
+                        "maximum": 360,
+                        "default": 60
+                    },
+                    "max_events": {
+                        "type": "integer",
+                        "description": "Maximum raw forensic rows to analyze (default: 3500, range: 100..5000).",
+                        "minimum": 100,
+                        "maximum": 5000,
+                        "default": 3500
+                    }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "frontier_compare_profiles",
+            "title": "18-Profile Physics, SYN+ACK Window, Retransmit & OS Comparison",
+            "description": "Cross-tabulates all active profiles (S1-S12 + 6 4-phase hybrids) globally or for a specific carrier/ASN/subnet/SNI against client OS/TSopt compatibility (Windows no-TSopt vs iOS/Android), average SYN+ACK window bytes, narrow-window share, TCP retransmission rate, RTT, and TLS ECH flags.",
+            "annotations": ro_annotations("18-Profile Physics & OS Comparison"),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": {
+                        "type": "string",
+                        "description": "Optional carrier name ('Т2', 'Ростелеком'), ASN, CIDR/IP, or SNI (omit for all traffic)."
+                    },
+                    "hours": {
+                        "type": "integer",
+                        "description": "Lookback window in hours (default: 24, range: 1..720).",
+                        "minimum": 1,
+                        "maximum": 720,
+                        "default": 24
+                    },
+                    "os_filter": {
+                        "type": "string",
+                        "description": "Optional case-insensitive OS filter (e.g. 'Windows', 'iOS', 'Android')."
+                    },
+                    "max_events": {
+                        "type": "integer",
+                        "description": "Maximum raw forensic rows to analyze (default: 3500, range: 100..5000).",
+                        "minimum": 100,
+                        "maximum": 5000,
+                        "default": 3500
+                    }
+                },
+                "additionalProperties": false
+            }
         }
     ])
 }
@@ -256,6 +374,23 @@ pub fn list_prompts() -> Value {
                 {
                     "name": "hours",
                     "description": "Lookback window in hours (default: 6).",
+                    "required": false
+                }
+            ]
+        },
+        {
+            "name": "diagnose-carrier-incident",
+            "title": "Deep Multi-Tool Incident Diagnosis for Carrier (e.g. T2 / Rostelecom / MTS)",
+            "description": "Runs automated root-cause diagnosis, bucketed degradation timeline, and 18-profile physics comparison for a carrier brand or ASN.",
+            "arguments": [
+                {
+                    "name": "carrier",
+                    "description": "Carrier brand or ASN (e.g. 'Т2', 'Ростелеком', 'МТС', 'AS12389').",
+                    "required": true
+                },
+                {
+                    "name": "hours",
+                    "description": "Lookback window in hours (default: 24).",
                     "required": false
                 }
             ]
@@ -340,6 +475,36 @@ pub fn get_prompt(name: &str, args: &Value) -> Result<Value, String> {
                 ]
             }))
         }
+        "diagnose-carrier-incident" => {
+            let carrier = args
+                .get("carrier")
+                .or_else(|| args.get("target"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "missing required prompt argument `carrier`".to_string())?;
+            let hours = args
+                .get("hours")
+                .and_then(|v| {
+                    v.as_u64()
+                        .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                })
+                .unwrap_or(24);
+            Ok(json!({
+                "description": format!("Full root-cause incident postmortem for {carrier}"),
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": {
+                            "type": "text",
+                            "text": format!(
+                                "Run `frontier_root_cause_diagnosis`, `frontier_timeline_anomalies`, and `frontier_compare_profiles` for `target=\"{carrier}\"` and `hours={hours}`. Provide an executive engineering postmortem in Russian covering: 1) true Target-SNI TLS Win-Rate vs Pre-SNI last-mile/radio losses, 2) blast radius (single IP vs /24 vs regional BGP supernet), 3) exact chronological failure episodes & RTT/ΔTTL signatures, 4) kernel reflex `dec_seq` transitions & decoded `local_veto_mask` cascades, and 5) best vs worst profiles by SYN+ACK window, retransmits, and OS/TSopt."
+                            )
+                        }
+                    }
+                ]
+            }))
+        }
         other => Err(format!("unknown prompt `{other}`")),
     }
 }
@@ -356,6 +521,12 @@ pub fn list_resources() -> Value {
             "uri": "frontier://ml/status",
             "name": "Frontier Int8 NeuralEngine & Analytics Health",
             "description": "Read-only JSON snapshot of online Int8 Residual NeuralEngine weights metadata, ETC mimicry, HHI dispersion, and ClickHouse HWM state.",
+            "mimeType": "application/json"
+        },
+        {
+            "uri": "frontier://playbook/live",
+            "name": "Frontier Active StrategyPlaybook & Decoded Reflex Journal",
+            "description": "Read-only JSON snapshot of active 3-Level StrategyPlaybook ensembles and recent kernel reflex causal transitions with decoded local_veto_mask strategy lists.",
             "mimeType": "application/json"
         }
     ])
@@ -404,6 +575,38 @@ pub fn read_resource(upstream: &ReadOnlyUpstream, uri: &str) -> Result<Value, St
                 ]
             }))
         }
+        "frontier://playbook/live" => {
+            let pb = upstream.frontier_get("/api/v1/playbook")?;
+            let decs_raw = upstream.frontier_get("/api/v1/decisions")?;
+            let decoded_decs: Vec<Value> = extract_kernel_decisions(&decs_raw)
+                .iter()
+                .take(50)
+                .map(|d| {
+                    let mask = d
+                        .get("local_veto_mask")
+                        .or_else(|| d.get("veto_mask"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    json!({
+                        "decision": d,
+                        "vetoed_strategies": decode_veto_mask(mask)
+                    })
+                })
+                .collect();
+            let payload = json!({
+                "playbook": pb,
+                "recent_decisions_decoded": decoded_decs
+            });
+            Ok(json!({
+                "contents": [
+                    {
+                        "uri": uri,
+                        "mimeType": "application/json",
+                        "text": serde_json::to_string_pretty(&payload).unwrap_or_default()
+                    }
+                ]
+            }))
+        }
         other => Err(format!("unknown resource URI `{other}`")),
     }
 }
@@ -420,6 +623,9 @@ pub fn execute_tool(
         "frontier_ml_and_playbook" => tool_ml_and_playbook(upstream),
         "frontier_perimeter_shield" => tool_perimeter_shield(upstream, args),
         "frontier_packet_xray" => tool_packet_xray(upstream, args),
+        "frontier_root_cause_diagnosis" => tool_root_cause_diagnosis(upstream, args),
+        "frontier_timeline_anomalies" => tool_timeline_anomalies(upstream, args),
+        "frontier_compare_profiles" => tool_compare_profiles(upstream, args),
         other => Err(format!("unknown read-only tool `{other}`")),
     }
 }
@@ -504,7 +710,7 @@ fn tool_status_briefing(
             let cmp = p.get("completed").and_then(Value::as_u64).unwrap_or(0);
             total_selected += sel;
             total_completed += cmp;
-            let is_hyb = s_name.starts_with("hybrid_");
+            let is_hyb = crate::forensics::is_hybrid_profile(s_name);
             if is_hyb {
                 hybrid_completed += cmp;
             }
@@ -513,6 +719,7 @@ fn tool_status_briefing(
                 active_profiles.push(json!({
                     "profile": s_name,
                     "is_hybrid": is_hyb,
+                    "hybrid_formula": crate::forensics::decode_hybrid_formula(s_name),
                     "selected": sel,
                     "completed": cmp,
                     "win_rate_pct": (wr * 100.0).round() / 100.0
@@ -627,7 +834,11 @@ fn tool_status_briefing(
                 std::cmp::Reverse(b.get("ok").and_then(Value::as_u64).unwrap_or(0))
             });
 
-            if let Some(vlist) = q.get("viterbi_regimes").and_then(Value::as_array) {
+            if let Some(vlist) = q
+                .get("carrier_regimes")
+                .or_else(|| q.get("viterbi_regimes"))
+                .and_then(Value::as_array)
+            {
                 for v in vlist {
                     let reg = v
                         .get("current_regime")
@@ -697,7 +908,7 @@ fn tool_status_briefing(
         health
             .get("version")
             .and_then(Value::as_str)
-            .unwrap_or("1.2.1"),
+            .unwrap_or("1.3.0"),
         uptime_secs as f64 / 3600.0
     );
     let _ = writeln!(
@@ -894,7 +1105,11 @@ fn tool_carrier_sla(
 
     let q = upstream.analytics_query(&q_body)?;
     let mut vit_by_asn: HashMap<u64, Value> = HashMap::new();
-    if let Some(vlist) = q.get("viterbi_regimes").and_then(Value::as_array) {
+    if let Some(vlist) = q
+        .get("carrier_regimes")
+        .or_else(|| q.get("viterbi_regimes"))
+        .and_then(Value::as_array)
+    {
         for v in vlist {
             if let Some(asn) = v.get("asn").and_then(Value::as_u64) {
                 vit_by_asn.insert(asn, v.clone());
@@ -970,32 +1185,6 @@ fn tool_carrier_sla(
     })
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TargetKind {
-    Asn(u32),
-    SubnetOrIp,
-    Sni,
-}
-
-fn classify_target(raw: &str) -> TargetKind {
-    let t = raw.trim();
-    if let Some(num_str) = t.strip_prefix("AS").or_else(|| t.strip_prefix("as"))
-        && let Ok(n) = num_str.trim().parse::<u32>()
-    {
-        return TargetKind::Asn(n);
-    }
-    if let Ok(n) = t.parse::<u32>() {
-        return TargetKind::Asn(n);
-    }
-    let is_ip_like =
-        t.contains(':') || t.contains('/') || t.chars().all(|c| c.is_ascii_digit() || c == '.');
-    if is_ip_like {
-        TargetKind::SubnetOrIp
-    } else {
-        TargetKind::Sni
-    }
-}
-
 fn tool_investigate_target(
     upstream: &ReadOnlyUpstream,
     args: &Value,
@@ -1011,18 +1200,126 @@ fn tool_investigate_target(
         .and_then(Value::as_u64)
         .unwrap_or(24)
         .clamp(1, 720);
+    let only_failures = args
+        .get("only_failures")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
     let limit = args
         .get("limit")
         .and_then(Value::as_u64)
         .unwrap_or(20)
         .clamp(1, 100);
 
-    let kind = classify_target(target);
+    let resolved = resolve_target_spec(upstream, target);
     let heur = upstream.frontier_get("/api/v1/heuristics")?;
     let pb = upstream.frontier_get("/api/v1/playbook")?;
     let decs = upstream.frontier_get("/api/v1/decisions")?;
 
     let target_prefix = target.split('/').next().unwrap_or(target);
+    let matching_pb_rules: Vec<Value> = pb
+        .get("rules")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter(|r| match &resolved {
+                    ResolvedTarget::Asns { asns, .. } => r
+                        .get("asn")
+                        .and_then(Value::as_u64)
+                        .is_some_and(|a| asns.contains(&(a as u32))),
+                    ResolvedTarget::SubnetOrIp(_) => {
+                        r.get("cidr").and_then(Value::as_str).is_some_and(|c| {
+                            c.contains(target_prefix)
+                                || target.contains(c.split('/').next().unwrap_or(c))
+                        })
+                    }
+                    ResolvedTarget::Sni(_) => false,
+                })
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut known_cidrs: Vec<String> = matching_pb_rules
+        .iter()
+        .filter_map(|r| r.get("cidr").and_then(Value::as_str).map(String::from))
+        .collect();
+
+    let mut ch_slice = Value::Null;
+    if upstream.analytics_configured() {
+        let now_ms = now_unix_ms();
+        let from_ms = now_ms.saturating_sub(hours * 3_600_000);
+        let primary_asn = match &resolved {
+            ResolvedTarget::Asns { asns, .. } => asns.first().copied(),
+            _ => None,
+        };
+        let mut q_req = json!({
+            "from_ms": from_ms,
+            "to_ms": now_ms,
+            "group_by": "subnet",
+            "exclude_scanners": false,
+            "limit": limit
+        });
+        match &resolved {
+            ResolvedTarget::Asns { .. } => {
+                if let Some(asn) = primary_asn {
+                    q_req["asn"] = json!(asn);
+                }
+            }
+            ResolvedTarget::SubnetOrIp(s) => q_req["subnet_or_ip"] = json!(s),
+            ResolvedTarget::Sni(s) => q_req["sni"] = json!(s),
+        }
+        if let Ok(res) = upstream.analytics_query(&q_req) {
+            if let Some(gr) = res.get("grouped_rows").and_then(Value::as_array) {
+                for g in gr {
+                    if let Some(sub) = g.get("key").and_then(Value::as_str)
+                        && !known_cidrs.iter().any(|c| c == sub)
+                    {
+                        known_cidrs.push(sub.to_string());
+                    }
+                }
+            }
+            let mut sample_events = res
+                .get("recent_passports")
+                .or_else(|| res.get("events"))
+                .cloned()
+                .unwrap_or_else(|| json!([]));
+            if only_failures {
+                let mut fail_req = q_req.clone();
+                fail_req["anomalies_only"] = json!(true);
+                if let Ok(f_res) = upstream.analytics_query(&fail_req)
+                    && let Some(fp) = f_res
+                        .get("recent_passports")
+                        .or_else(|| f_res.get("events"))
+                        .and_then(Value::as_array)
+                    && !fp.is_empty()
+                {
+                    sample_events = Value::Array(fp.clone());
+                }
+            }
+            ch_slice = json!({
+                "summary": res.get("summary"),
+                "kind_breakdown": res.get("kind_breakdown"),
+                "subnets": res.get("grouped_rows"),
+                "strategy_matrix": res.get("strategy_matrix"),
+                "ttl_clusters": res.get("ttl_clusters"),
+                "freeze_buckets": res.get("freeze_buckets"),
+                "discovered_patterns": res.get("discovered_patterns"),
+                "viterbi_regimes": res.get("carrier_regimes").or_else(|| res.get("viterbi_regimes")),
+                "decisions": res.get("recent_decisions").or_else(|| res.get("decisions")),
+                "sample_events": sample_events
+            });
+        }
+    }
+
+    let matches_known_cidr = |sub: &str| {
+        sub.contains(target_prefix)
+            || known_cidrs.iter().any(|c| {
+                c == sub
+                    || sub.starts_with(c.split('.').take(2).collect::<Vec<_>>().join(".").as_str())
+                        && c.ends_with("/17")
+            })
+    };
+
     let matching_subnets: Vec<Value> = heur
         .get("top_subnets")
         .and_then(Value::as_array)
@@ -1030,7 +1327,8 @@ fn tool_investigate_target(
             arr.iter()
                 .filter(|s| {
                     let sub = s.get("subnet").and_then(Value::as_str).unwrap_or("");
-                    sub.contains(target_prefix)
+                    known_cidrs.iter().any(|c| c == sub)
+                        || matches!(&resolved, ResolvedTarget::SubnetOrIp(_) if sub.contains(target_prefix))
                         || s.get("client_ips")
                             .and_then(Value::as_array)
                             .is_some_and(|ips| {
@@ -1047,78 +1345,29 @@ fn tool_investigate_target(
         })
         .unwrap_or_default();
 
-    let matching_pb_rules: Vec<Value> = pb
-        .get("rules")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter(|r| match kind {
-                    TargetKind::Asn(asn) => {
-                        r.get("asn").and_then(Value::as_u64) == Some(asn as u64)
-                    }
-                    TargetKind::SubnetOrIp => {
-                        r.get("cidr").and_then(Value::as_str).is_some_and(|c| {
-                            c.contains(target_prefix)
-                                || target.contains(c.split('/').next().unwrap_or(c))
-                        })
-                    }
-                    TargetKind::Sni => false,
-                })
-                .cloned()
-                .collect()
+    let matching_decisions: Vec<Value> = extract_kernel_decisions(&decs)
+        .iter()
+        .filter(|d| {
+            d.get("subnet")
+                .and_then(Value::as_str)
+                .is_some_and(|s| known_cidrs.iter().any(|c| c == s) || matches_known_cidr(s))
         })
-        .unwrap_or_default();
-
-    let matching_decisions: Vec<Value> = decs
-        .get("decisions")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter(|d| {
-                    d.get("subnet")
-                        .and_then(Value::as_str)
-                        .is_some_and(|s| s.contains(target_prefix))
-                })
-                .take(15)
-                .cloned()
-                .collect()
+        .take(20)
+        .map(|d| {
+            let mask = d
+                .get("local_veto_mask")
+                .or_else(|| d.get("veto_mask"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let mut obj = d.clone();
+            if let Some(m) = obj.as_object_mut() {
+                m.insert("vetoed_strategies".into(), json!(decode_veto_mask(mask)));
+            }
+            obj
         })
-        .unwrap_or_default();
+        .collect();
 
-    let mut ch_slice = Value::Null;
-    if upstream.analytics_configured() {
-        let now_ms = now_unix_ms();
-        let from_ms = now_ms.saturating_sub(hours * 3_600_000);
-        let mut q_req = json!({
-            "from_ms": from_ms,
-            "to_ms": now_ms,
-            "group_by": "strategy",
-            "limit": limit
-        });
-        match kind {
-            TargetKind::Asn(asn) => q_req["asn"] = json!(asn),
-            TargetKind::SubnetOrIp => q_req["subnet_or_ip"] = json!(target),
-            TargetKind::Sni => q_req["sni"] = json!(target),
-        }
-        if let Ok(res) = upstream.analytics_query(&q_req) {
-            ch_slice = json!({
-                "summary": res.get("summary"),
-                "strategy_matrix": res.get("strategy_matrix"),
-                "ttl_clusters": res.get("ttl_clusters"),
-                "freeze_buckets": res.get("freeze_buckets"),
-                "discovered_patterns": res.get("discovered_patterns"),
-                "viterbi_regimes": res.get("viterbi_regimes"),
-                "decisions": res.get("decisions"),
-                "sample_events": res.get("events")
-            });
-        }
-    }
-
-    let kind_label = match kind {
-        TargetKind::Asn(n) => format!("ASN AS{n}"),
-        TargetKind::SubnetOrIp => format!("Subnet/IP `{target}`"),
-        TargetKind::Sni => format!("SNI `{target}`"),
-    };
+    let kind_label = resolved.display_label();
 
     let mut md = String::with_capacity(1536);
     let _ = writeln!(
@@ -1193,6 +1442,8 @@ fn tool_ml_and_playbook(upstream: &ReadOnlyUpstream) -> Result<ToolExecutionOutp
     let kernel_pb = upstream.frontier_get("/api/v1/playbook")?;
 
     let an_ml = upstream.analytics_get("/api/v1/ml/status").ok();
+    let an_adv = upstream.analytics_get("/api/v1/ml/adversarial").ok();
+    let an_corr = upstream.analytics_get("/api/v1/correlations").ok();
     let rec_pb = upstream
         .analytics_get("/api/v1/playbook/recommendations")
         .ok();
@@ -1284,6 +1535,55 @@ fn tool_ml_and_playbook(upstream: &ReadOnlyUpstream) -> Result<ToolExecutionOutp
             ml["last_push_error"].as_str()
         );
     }
+    let gen_hybrids_decoded: Vec<Value> = kernel_neural
+        .get("generative_slot_names")
+        .and_then(Value::as_array)
+        .or_else(|| {
+            an_ml
+                .as_ref()
+                .and_then(|m| m.get("generative_hybrids"))
+                .and_then(Value::as_array)
+        })
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(|slug| {
+                    json!({
+                        "profile": slug,
+                        "formula": crate::forensics::decode_hybrid_formula(slug)
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if !gen_hybrids_decoded.is_empty() {
+        let slugs: Vec<&str> = gen_hybrids_decoded
+            .iter()
+            .filter_map(|v| v.get("profile").and_then(Value::as_str))
+            .collect();
+        let _ = writeln!(md, "- **Active Generative 4-Phase Hybrids:** `{slugs:?}`");
+    }
+    if let Some(ref adv) = an_adv {
+        let _ = writeln!(
+            md,
+            "- **Adversarial Censor Simulation:** `evasion={}%`, `PSD entropy={}%`, `temporal_drift={}%`, `monoculture_risk={}%`",
+            adv["overall_evasion_score_pct"],
+            adv["psd_entropy_score_pct"],
+            adv["temporal_drift_score_pct"],
+            adv["monoculture_risk_pct"]
+        );
+    }
+    if let Some(ref corr) = an_corr
+        && let Some(waves) = corr.get("waves").and_then(Value::as_array)
+        && !waves.is_empty()
+    {
+        let _ = writeln!(
+            md,
+            "- **Cross-ASN & Per-BGP Correlation Waves:** `{}` synchronized wave(s) detected",
+            waves.len()
+        );
+    }
     let _ = writeln!(
         md,
         "- **StrategyPlaybook:** kernel rules=`{}` (`pinned={pinned_count}`), ClickHouse recommended=`{rec_count}`, `in_sync={in_sync}` (`new_unapplied={}`, `policy_diffs={}`)",
@@ -1299,11 +1599,15 @@ fn tool_ml_and_playbook(upstream: &ReadOnlyUpstream) -> Result<ToolExecutionOutp
                 "version": k_ver,
                 "trained_samples": k_samples,
                 "etc_mimicry_score_pct": k_mimicry,
+                "adversarial_risk_pct": kernel_neural.get("adversarial_risk_pct"),
                 "temperature_q6": kernel_neural.get("temperature_q6"),
                 "source": kernel_neural.get("source"),
-                "profile_mimicry_pct": kernel_neural.get("profile_mimicry_pct")
+                "profile_mimicry_pct": kernel_neural.get("profile_mimicry_pct"),
+                "generative_hybrids": gen_hybrids_decoded
             },
             "analytics_ml_status": an_ml,
+            "adversarial_simulation": an_adv,
+            "cross_asn_correlations": an_corr,
             "playbook_config": pb_cfg,
             "playbook_audit": {
                 "in_sync": in_sync,

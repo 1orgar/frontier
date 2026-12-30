@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-const MAX_UPSTREAM_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_UPSTREAM_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 static FALLBACK_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 pub fn now_unix_ms() -> u64 {
@@ -161,6 +161,40 @@ impl ReadOnlyUpstream {
             self.timeout,
         )
     }
+
+    /// Streams strictly read-only raw forensic passport rows (`POST /api/v1/export` with `format: "jsonl"`)
+    /// from `frontier-analytics` for episode clustering, phase separation, and profile cross-tabulation.
+    pub fn analytics_export_jsonl(&self, export_payload: &Value) -> Result<Vec<Value>, String> {
+        let Some(ref base) = self.analytics_base else {
+            return Err("frontier-analytics URL is not configured".into());
+        };
+        let mut req_obj = export_payload.clone();
+        if let Some(map) = req_obj.as_object_mut() {
+            map.insert("format".into(), Value::String("jsonl".into()));
+        }
+        let body = serde_json::to_vec(&req_obj)
+            .map_err(|e| format!("failed to serialize analytics export query: {e}"))?;
+        let raw_bytes = http_exchange_bytes(
+            "POST",
+            base,
+            "/api/v1/export",
+            self.analytics_token.as_deref(),
+            Some(&body),
+            self.timeout,
+        )?;
+        let text = String::from_utf8_lossy(&raw_bytes);
+        let mut rows = Vec::new();
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+                rows.push(v);
+            }
+        }
+        Ok(rows)
+    }
 }
 
 fn parse_http_host_port(base_url: &str, default_port: u16) -> Result<(String, u16), String> {
@@ -245,6 +279,19 @@ fn http_exchange_json(
     body: Option<&[u8]>,
     timeout: Duration,
 ) -> Result<Value, String> {
+    let body_bytes = http_exchange_bytes(method, base_url, path, bearer_token, body, timeout)?;
+    serde_json::from_slice::<Value>(&body_bytes)
+        .map_err(|e| format!("invalid JSON from `{path}`: {e}"))
+}
+
+fn http_exchange_bytes(
+    method: &str,
+    base_url: &str,
+    path: &str,
+    bearer_token: Option<&str>,
+    body: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<Vec<u8>, String> {
     let (host, port) = parse_http_host_port(base_url, 9104)?;
     let addr = (host.as_str(), port)
         .to_socket_addrs()
@@ -343,6 +390,5 @@ fn http_exchange_json(
         ));
     }
 
-    serde_json::from_slice::<Value>(&body_bytes)
-        .map_err(|e| format!("invalid JSON from `{path}`: {e}"))
+    Ok(body_bytes)
 }
