@@ -498,12 +498,25 @@ fn spawn_mock_frontier_and_analytics(
                                         "asn": 12389,
                                         "as_org": "Example Telecom PJSC",
                                         "country": "RU",
+                                        "bgp_prefix": "198.51.0.0/17",
                                         "current_regime": "active_injector",
                                         "confidence_pct": 99,
+                                        "sample_count": 40,
                                         "transitions_count": 1,
                                         "recommended_ensemble": [
                                             { "profile": "hybrid_cascade_paws", "weight_pct": 45 }
                                         ]
+                                    },
+                                    {
+                                        "asn": 12389,
+                                        "as_org": "Example Telecom PJSC",
+                                        "country": "RU",
+                                        "bgp_prefix": "198.51.128.0/17",
+                                        "current_regime": "transparent",
+                                        "confidence_pct": 100,
+                                        "sample_count": 120,
+                                        "transitions_count": 0,
+                                        "recommended_ensemble": []
                                     }
                                 ],
                                 "discovered_patterns": [
@@ -822,6 +835,14 @@ fn test_streamable_http_mcp_full_lifecycle_all_readonly_tools_prompts_resources_
     assert_eq!(
         shield["result"]["structuredContent"]["ban_drops_kernel"],
         140
+    );
+    assert_eq!(
+        shield["result"]["structuredContent"]["scanner_asns"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1,
+        "Subscriber ISP AS12389 (`scanners=0`) must never appear in `scanner_asns`"
     );
 
     let xray = post_rpc(

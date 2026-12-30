@@ -573,6 +573,7 @@ pub fn build_strategy_matrix_sql(where_ev: &str) -> String {
          countIf(syn_rtt_ms > 0) AS rtt_cnt \
          FROM forensic_events \
          WHERE ({where_ev}) AND strategy != '' AND NOT ({SQL_IS_SCAN}) \
+           AND NOT (kind IN ('spoofed_rst', 'spoofed_fin') AND syn_rtt_ms = 0 AND sni = '') \
          GROUP BY strat_name"
     )
 }
@@ -810,6 +811,7 @@ pub fn build_rollup_strategy_matrix_sql(where_ru: &str) -> String {
          sumIf(events, rtt_sum > 0) AS rtt_cnt \
          FROM hourly_strategy_rollup \
          WHERE ({where_ru}) AND strategy != '' AND NOT ({SQL_IS_SCAN}) \
+           AND NOT (kind IN ('spoofed_rst', 'spoofed_fin') AND rtt_sum = 0 AND sni = '') \
          GROUP BY strat_name"
     )
 }
@@ -846,7 +848,8 @@ pub fn build_playbook_rollup_sql(cutoff_hour_ms: u64) -> String {
          FROM hourly_strategy_rollup \
          WHERE hour_ms >= {cutoff_hour_ms} AND strategy != '' \
            AND NOT ({SQL_IS_SCAN}) \
-           AND NOT (kind IN ('synack_blackhole', 'spoofed_rst', 'spoofed_fin') AND rtt_sum = 0 AND sni = '' \
+           AND NOT (kind IN ('spoofed_rst', 'spoofed_fin') AND rtt_sum = 0 AND sni = '') \
+           AND NOT (kind = 'synack_blackhole' AND rtt_sum = 0 AND sni = '' \
                     AND subnet NOT IN ({verified_subq})) \
          GROUP BY hour_ms, subnet, strat_name"
     )

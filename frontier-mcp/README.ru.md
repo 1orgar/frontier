@@ -1,4 +1,4 @@
-# `frontier-mcp` — Read-Only MCP-сервер телеметрии и аналитики (`v1.3.0`)
+# `frontier-mcp` — Read-Only MCP-сервер телеметрии и аналитики (`v1.3.1`)
 
 [English](README.md) | **Русский**
 

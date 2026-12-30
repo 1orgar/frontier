@@ -12,7 +12,9 @@ use tracing::{info, warn};
 
 use crate::adversarial::run_adversarial_simulation;
 use crate::backend::AnalyticsBackend;
-use crate::correlation::{detect_cross_asn_correlations, immunize_playbook_with_correlations};
+use crate::correlation::{
+    detect_cross_asn_correlations, immunize_playbook_with_correlations_and_slots,
+};
 use crate::ml::{MlStatusReport, QuantizedModelBundle, train_quantized_neural_model};
 use crate::mmdb::MmdbEnricher;
 use crate::models::{
@@ -453,7 +455,8 @@ impl AnalyticsEngine {
         if let Ok(corr_rep) = self.cross_asn_correlations(Some(cfg.lookback_hours)).await
             && !corr_rep.waves.is_empty()
         {
-            immunize_playbook_with_correlations(&mut pb, &corr_rep);
+            let active_gen = self.ml_status.lock().unwrap().generative_hybrids.clone();
+            immunize_playbook_with_correlations_and_slots(&mut pb, &corr_rep, &active_gen);
         }
         Ok(pb)
     }

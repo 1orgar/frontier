@@ -214,11 +214,19 @@ impl FrontierEngine {
                         // Handshake already succeeded; preserve post-handshake RST guard without blackhole penalty
                         self.promote_to_rst_guard(key, &st, now_ms);
                     } else if !self.bans.is_banned_readonly(st.real_client_ip, unix_ms) {
+                        let verified_ip =
+                            self.heuristics.is_verified_subscriber_ip(st.real_client_ip);
+                        let browser_stage_stall = Self::is_stalled_browser_client_hello_stage(
+                            &st.prefix_buf,
+                            st.prefix_len,
+                            verified_ip,
+                        );
                         // Heuristic H18: incomplete TLS ClientHello drip scanner (sent partial bytes < synack_win or stalled after Stage-2)
                         let is_drip_scanner = !st.desynced
                             && st.client_ack_seen
                             && st.prefix_len > 0
                             && st.tls_next_ext_offset == 0
+                            && !browser_stage_stall
                             && (st.prefix_len < st.synack_win
                                 || (st.two_stage_done && st.prefix_len <= 96));
                         if is_drip_scanner {
@@ -279,15 +287,21 @@ impl FrontierEngine {
                             // client completed 3WHS, never transmitted a single ClientHello byte, and
                             // allowed the spare socket to expire idle. Evict without logging a false PostChBlackhole.
                         } else {
+                            let eff_desynced = st.desynced || browser_stage_stall;
+                            let eff_strat = if !st.desynced {
+                                st.hybrid.inbound_strategy()
+                            } else {
+                                st.strategy
+                            };
                             let kind = self.heuristics.observe_expired_handshake(
                                 st.real_client_ip,
                                 st.client_ack_seen,
-                                st.desynced,
-                                st.strategy,
+                                eff_desynced,
+                                eff_strat,
                                 &cfg.heuristics,
                                 now_ms,
                             );
-                            if st.desynced {
+                            if eff_desynced {
                                 self.heuristics.record_anomaly_sni_trace(
                                     st.real_client_ip,
                                     st.sni_str(),
@@ -306,8 +320,8 @@ impl FrontierEngine {
                                 f_kind,
                                 st.real_client_ip,
                                 st.client_os,
-                                st.desynced.then_some(st.hybrid),
-                                if st.desynced {
+                                eff_desynced.then_some(st.hybrid),
+                                if eff_desynced {
                                     st.knobs.digest_u32()
                                 } else {
                                     0
@@ -343,6 +357,39 @@ impl FrontierEngine {
         });
         self.heuristics.decay_idle_scores(now_ms);
         swept
+    }
+
+    /// Recognizes an authentic TLS 1.2/1.3 / Post-Quantum browser `ClientHello` stalled mid-Stage-1/2
+    /// (`480..=4096 B` well-formed record/handshake length header or previously verified subscriber IP
+    /// sending a valid `0x16 0x03 0x01|0x03` TLS record header) so packet loss / middlebox Stage-1
+    /// clamping never trips H18 `IncompleteChDrip` or applies a `SuspectStrike` to a real browser.
+    #[inline]
+    fn is_stalled_browser_client_hello_stage(
+        buf: &[u8],
+        prefix_len: u16,
+        verified_subscriber_ip: bool,
+    ) -> bool {
+        if verified_subscriber_ip
+            && prefix_len >= 4
+            && buf[0] == 0x16
+            && buf[1] == 0x03
+            && matches!(buf[2], 0x01 | 0x03)
+        {
+            return true;
+        }
+        if prefix_len >= 11
+            && buf[0] == 0x16
+            && buf[1] == 0x03
+            && matches!(buf[2], 0x01 | 0x03)
+            && buf[5] == 0x01
+            && buf[9] == 0x03
+            && matches!(buf[10], 0x01 | 0x03)
+        {
+            let rec_len = u16::from_be_bytes([buf[3], buf[4]]);
+            let ch_len = ((buf[6] as u32) << 16) | ((buf[7] as u32) << 8) | (buf[8] as u32);
+            return (480..=4096).contains(&rec_len) && ch_len + 4 == rec_len as u32;
+        }
+        false
     }
 
     #[inline]
@@ -924,10 +971,24 @@ impl FrontierEngine {
 
         // Server SYN+ACK -> extract WSopt (unmodified!), select 4-phase HybridProfile + MicroKnobs, clamp TCP.Window
         if meta.is_syn_ack() {
+            let prev = self.flows.get(&key);
+            // Idempotency on retransmitted SYN+ACK: preserve buffered Stage-1 ClientHello,
+            // synack_sent_ms RTT anchor, and initial synack_win across HAProxy SYN+ACK retries.
+            if let Some(existing) = prev.filter(|s| s.server_seq_tracked && s.ack0 == meta.ack) {
+                let adv_win = if existing.two_stage_done || existing.desynced {
+                    u16::MAX
+                } else {
+                    existing.synack_win
+                };
+                set_tcp_window_and_rechecksum_ip(pkt, meta, adv_win);
+                self.metrics.out_altered.fetch_add(1, Ordering::Relaxed);
+                return NfVerdict::AcceptAltered {
+                    new_len: meta.total_len,
+                };
+            }
             let wscale = extract_tcp_wscale(&pkt[meta.l3_header_len..meta.payload_offset]);
             let threat = self.heuristics.threat_level();
             let strat_mask = cfg.desync.enabled_strategy_mask();
-            let prev = self.flows.get(&key);
             let prev_ttl = prev.map(|s| s.client_ttl).unwrap_or(0);
             let prev_client_wscale = prev.map(|s| s.client_syn_wscale).unwrap_or(0);
             let prev_os = prev.map(|s| s.client_os).unwrap_or(TcpOsClass::Unknown);
@@ -2088,13 +2149,18 @@ impl FrontierEngine {
                         .annotate_spoofed_rst(state.real_client_ip, meta.ttl);
                     self.metrics.inc_anomaly(DpiAnomalyKind::SpoofedRstDropped);
                     self.metrics.in_drop_rst.fetch_add(1, Ordering::Relaxed);
+                    let has_tls_stage = state.desynced || state.sni_len > 0;
                     self.forensics.record_hot_hybrid(
                         &cfg.forensics,
                         ForensicKind::SpoofedRst,
                         state.real_client_ip,
                         state.client_os,
-                        Some(state.hybrid),
-                        state.knobs.digest_u32(),
+                        has_tls_stage.then_some(state.hybrid),
+                        if has_tls_stage {
+                            state.knobs.digest_u32()
+                        } else {
+                            0
+                        },
                         state.client_ttl,
                         meta.ttl,
                         state.syn_rtt_ms,
@@ -2110,7 +2176,7 @@ impl FrontierEngine {
                         TrafficLogKind::SpoofedRstDropped,
                         state.real_client_ip,
                         state.sni_str(),
-                        Some(state.strategy),
+                        has_tls_stage.then_some(state.strategy),
                         state.client_ttl as u16,
                         meta.ttl as u16,
                     );
@@ -2255,13 +2321,18 @@ impl FrontierEngine {
                         .annotate_spoofed_rst(state.real_client_ip, meta.ttl);
                     self.metrics.inc_anomaly(DpiAnomalyKind::SpoofedFinDropped);
                     self.metrics.in_drop_rst.fetch_add(1, Ordering::Relaxed);
+                    let has_tls_stage = state.desynced || state.sni_len > 0;
                     self.forensics.record_hot_hybrid(
                         &cfg.forensics,
                         ForensicKind::SpoofedFin,
                         state.real_client_ip,
                         state.client_os,
-                        Some(state.hybrid),
-                        state.knobs.digest_u32(),
+                        has_tls_stage.then_some(state.hybrid),
+                        if has_tls_stage {
+                            state.knobs.digest_u32()
+                        } else {
+                            0
+                        },
                         state.client_ttl,
                         meta.ttl,
                         state.syn_rtt_ms,
@@ -2278,7 +2349,7 @@ impl FrontierEngine {
                         TrafficLogKind::SpoofedFinDropped,
                         state.real_client_ip,
                         state.sni_str(),
-                        Some(state.strategy),
+                        has_tls_stage.then_some(state.strategy),
                         state.client_ttl as u16,
                         meta.ttl as u16,
                     );
@@ -4024,6 +4095,12 @@ impl FrontierEngine {
             && state.prefix_len > 0
             && state.tls_next_ext_offset == 0
             && state.prefix_len < state.synack_win
+            && !Self::is_stalled_browser_client_hello_stage(
+                &state.prefix_buf,
+                state.prefix_len,
+                self.heuristics
+                    .is_verified_subscriber_ip(state.real_client_ip),
+            )
         {
             let sample_end = (state.prefix_len as usize).min(32);
             if self.heuristics.observe_incomplete_ch_drip(

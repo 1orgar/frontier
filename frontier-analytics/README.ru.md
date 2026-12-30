@@ -1,4 +1,4 @@
-# Frontier Analytics v1.3.0 (`frontier-analytics`)
+# Frontier Analytics v1.3.1 (`frontier-analytics`)
 
 > **Язык:** [English](README.md) · **Русский**
 

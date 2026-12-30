@@ -322,6 +322,28 @@ pub fn detect_cross_asn_correlations(
     }
 }
 
+fn resolve_live_wave_profile(seed_profile: &str, active_gen_hybrids: &[String]) -> String {
+    let valid_gen: Vec<&str> = active_gen_hybrids
+        .iter()
+        .map(String::as_str)
+        .filter(|s| s.starts_with("gen_"))
+        .collect();
+    if valid_gen.is_empty() {
+        return seed_profile.to_string();
+    }
+    match seed_profile {
+        "gen_cg_rg_fp_psd" => valid_gen[0].to_string(),
+        "gen_wc_cg_fp_jm" => valid_gen
+            .iter()
+            .copied()
+            .find(|s| s.contains("_jm") || s.contains("_ijm"))
+            .or_else(|| valid_gen.get(1).copied())
+            .unwrap_or(valid_gen[0])
+            .to_string(),
+        other => other.to_string(),
+    }
+}
+
 /// Proactively cross-immunizes `StrategyPlaybook` rules whose `asn` or `bgp_prefix` matches an active
 /// Cross-ASN / Per-BGP correlation wave (injecting the wave's generative countermeasure hybrid, `128K` boost,
 /// or wide `SYN+ACK` window floor before untouched `/24`s inside those BGP supernets suffer failures).
@@ -329,6 +351,19 @@ pub fn immunize_playbook_with_correlations(
     pb: &mut StrategyPlaybook,
     report: &CrossAsnCorrelationReport,
 ) {
+    immunize_playbook_with_correlations_and_slots(pb, report, &[]);
+}
+
+/// Same as [`immunize_playbook_with_correlations`], additionally mapping static seed `gen_*` wave slugs
+/// onto the active live `NeuralEngine` `generative_hybrids` slots and capping injected wave share at `22%`.
+pub fn immunize_playbook_with_correlations_and_slots(
+    pb: &mut StrategyPlaybook,
+    report: &CrossAsnCorrelationReport,
+    active_gen_hybrids: &[String],
+) {
+    const WAVE_WEIGHT_PCT: u8 = 22;
+    const KEEP_BUDGET_PCT: u16 = 78;
+
     if report.waves.is_empty() {
         return;
     }
@@ -357,22 +392,27 @@ pub fn immunize_playbook_with_correlations(
                 kh.synack_win_min = kh.synack_win_min.max(wave.min_synack_win);
                 kh.synack_win_max = kh.synack_win_max.max(kh.synack_win_min.saturating_add(16));
             }
-            if !rule.ensemble.is_empty()
-                && !rule
-                    .ensemble
-                    .iter()
-                    .any(|s| s.profile == wave.recommended_profile)
+            let wave_profile =
+                resolve_live_wave_profile(&wave.recommended_profile, active_gen_hybrids);
+            if !rule.ensemble.is_empty() && !rule.ensemble.iter().any(|s| s.profile == wave_profile)
             {
                 if rule.ensemble.len() >= 3 {
                     rule.ensemble.pop();
                 }
-                for slot in &mut rule.ensemble {
-                    slot.weight_pct = ((slot.weight_pct as u16 * 80) / 100).max(5) as u8;
+                if rule.ensemble.len() == 1 {
+                    rule.ensemble[0].weight_pct = KEEP_BUDGET_PCT as u8;
+                } else if rule.ensemble.len() == 2 {
+                    let raw0 = rule.ensemble[0].weight_pct.max(1) as u16;
+                    let raw1 = rule.ensemble[1].weight_pct.max(1) as u16;
+                    let raw_sum = raw0 + raw1;
+                    let w0 =
+                        ((raw0 * KEEP_BUDGET_PCT + (raw_sum / 2)) / raw_sum).clamp(15, 63) as u8;
+                    rule.ensemble[0].weight_pct = w0;
+                    rule.ensemble[1].weight_pct = (KEEP_BUDGET_PCT as u8) - w0;
                 }
-                let used: u8 = rule.ensemble.iter().map(|s| s.weight_pct).sum();
                 rule.ensemble.push(EnsembleSlot {
-                    profile: wave.recommended_profile.clone(),
-                    weight_pct: 100u8.saturating_sub(used).max(15),
+                    profile: wave_profile,
+                    weight_pct: WAVE_WEIGHT_PCT,
                 });
             }
             break;
@@ -596,23 +636,53 @@ mod tests {
                 cidr: "92.36.64.0/18".into(),
                 asn: 12958,
                 bgp_prefix: "92.36.64.0/18".into(),
-                ensemble: vec![EnsembleSlot {
-                    profile: "record_guillotine".into(),
-                    weight_pct: 100,
-                }],
+                ensemble: vec![
+                    EnsembleSlot {
+                        profile: "paws_teardown".into(),
+                        weight_pct: 36,
+                    },
+                    EnsembleSlot {
+                        profile: "record_guillotine".into(),
+                        weight_pct: 35,
+                    },
+                    EnsembleSlot {
+                        profile: "ccs_ack_gate".into(),
+                        weight_pct: 29,
+                    },
+                ],
                 knobs_hint: Some(MicroKnobsConfig::default()),
                 ..Default::default()
             }],
             ..Default::default()
         };
-        immunize_playbook_with_correlations(&mut pb, &rep);
+        let live_slots = vec![
+            "gen_rg_pc_fp_psd".to_string(),
+            "gen_wc_ir_fp_ijm".to_string(),
+        ];
+        immunize_playbook_with_correlations_and_slots(&mut pb, &rep, &live_slots);
+        let sum_w: u16 = pb.rules[0]
+            .ensemble
+            .iter()
+            .map(|s| s.weight_pct as u16)
+            .sum();
+        assert_eq!(sum_w, 100, "Immunized ensemble weights must sum to 100%");
         assert!(
-            pb.rules[0]
-                .ensemble
-                .iter()
-                .any(|s| s.profile.starts_with("gen_") || s.profile.starts_with("hybrid_")),
-            "Playbook rule must be cross-immunized with wave countermeasure hybrid"
+            pb.rules[0].ensemble.iter().any(|s| {
+                (s.profile.starts_with("gen_") || s.profile.starts_with("hybrid_"))
+                    && s.weight_pct == 22
+            }),
+            "Playbook rule must be cross-immunized with a balanced 22% wave countermeasure hybrid, got: {:?}",
+            pb.rules[0].ensemble
         );
+        // Also verify default wrapper (`&[]` live slots)
+        let mut pb_single = pb.clone();
+        pb_single.rules[0].ensemble = vec![EnsembleSlot {
+            profile: "record_guillotine".into(),
+            weight_pct: 100,
+        }];
+        immunize_playbook_with_correlations(&mut pb_single, &rep);
+        assert_eq!(pb_single.rules[0].ensemble[0].weight_pct, 78);
+        assert_eq!(pb_single.rules[0].ensemble[1].weight_pct, 22);
         assert!(pb.rules[0].knobs_hint.unwrap().synack_win_min >= 16);
     }
 }

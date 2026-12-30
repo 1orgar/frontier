@@ -5370,3 +5370,246 @@ fn test_security_and_logic_audit_regressions_all_fixes() {
         );
     }
 }
+
+#[test]
+fn test_v1_3_1_synack_retransmit_idempotency_pq_ch_drip_guard_and_cooldown() {
+    use frontier::heuristics::{EnsembleSlot, PlaybookRule, StrategyPlaybook};
+    use frontier::packet::TCP_RST;
+
+    let client = Ipv4Addr::new(82, 208, 125, 75);
+    let server = Ipv4Addr::new(10, 0, 0, 1);
+    let mut cfg = AppConfig::default();
+    cfg.targets.ips = vec![server];
+    cfg.desync.synack_window = 24;
+    cfg.forensics.enabled = true;
+    cfg.forensics.dir.clear();
+    cfg.forensics.ok_sample_rate = 1;
+    let engine = FrontierEngine::new(cfg.clone());
+    let mut scratch = [0u8; 65536];
+    let ts_opts = [8, 10, 0, 0, 0, 1, 0, 0, 0, 0, 4, 2];
+
+    // 1. Pre-3WHS spoofed RST (`sni == ""` and `!desynced`) must NOT attribute a TLS strategy!
+    let mut syn0 = craft_ipv4_tcp_packet(
+        client,
+        54100,
+        server,
+        443,
+        1_000,
+        0,
+        TCP_SYN,
+        65535,
+        51,
+        &ts_opts,
+        &[],
+    );
+    let _ = engine.process_packet(&mut syn0, &mut scratch, 100, |_, _| true);
+    let mut sa0 = craft_ipv4_tcp_packet(
+        server,
+        443,
+        client,
+        54100,
+        5_000,
+        1_001,
+        TCP_SYN | TCP_ACK,
+        65535,
+        64,
+        &ts_opts,
+        &[],
+    );
+    let _ = engine.process_packet(&mut sa0, &mut scratch, 101, |_, _| true);
+    let mut spoof_rst0 = craft_ipv4_tcp_packet(
+        client,
+        54100,
+        server,
+        443,
+        1_001,
+        5_001,
+        TCP_RST,
+        0,
+        62,
+        &[],
+        &[],
+    );
+    assert!(matches!(
+        engine.process_packet(&mut spoof_rst0, &mut scratch, 105, |_, _| true),
+        NfVerdict::Drop
+    ));
+    let _ = engine.forensics.flush_pending(&cfg.forensics);
+    let jsonl0 =
+        String::from_utf8(engine.forensics.export_jsonl(&cfg.forensics, 20, false)).unwrap();
+    assert!(
+        jsonl0.contains("spoofed_rst") && jsonl0.contains("\"strategy\":null"),
+        "Pre-3WHS spoofed RST must log null strategy attribution, got: {jsonl0}"
+    );
+
+    // 2. SYN+ACK retransmission idempotency + Post-Quantum 1786B ClientHello Stage-1 stall guard against H18
+    let mut syn1 = craft_ipv4_tcp_packet(
+        client,
+        54101,
+        server,
+        443,
+        2_000,
+        0,
+        TCP_SYN,
+        65535,
+        51,
+        &ts_opts,
+        &[],
+    );
+    let _ = engine.process_packet(&mut syn1, &mut scratch, 200, |_, _| true);
+    let mut sa1 = craft_ipv4_tcp_packet(
+        server,
+        443,
+        client,
+        54101,
+        9_000,
+        2_001,
+        TCP_SYN | TCP_ACK,
+        65535,
+        64,
+        &ts_opts,
+        &[],
+    );
+    let _ = engine.process_packet(&mut sa1, &mut scratch, 200, |_, _| true);
+    let first_win = u16::from_be_bytes([sa1[34], sa1[35]]);
+    assert!((5..65535).contains(&first_win));
+
+    // Client completes 3WHS at t=240ms (`rtt = 40ms`) and transmits Stage-1 (`29B` of a 1786B PQ ClientHello)
+    let mut ack1 = craft_ipv4_tcp_packet(
+        client,
+        54101,
+        server,
+        443,
+        2_001,
+        9_001,
+        TCP_ACK,
+        65535,
+        51,
+        &ts_opts,
+        &[],
+    );
+    let _ = engine.process_packet(&mut ack1, &mut scratch, 240, |_, _| true);
+
+    // 0x16 0x03 0x01 0x06fa (1786B) 0x01 0x0006f6 (1782B) 0x03 0x03 + 18B random
+    let mut pq_stage1 = [0u8; 29];
+    pq_stage1[..11].copy_from_slice(&[
+        0x16, 0x03, 0x01, 0x06, 0xfa, 0x01, 0x00, 0x06, 0xf6, 0x03, 0x03,
+    ]);
+    let take_stage1 = (first_win as usize).clamp(12, 29);
+    let mut ch_s1 = craft_ipv4_tcp_packet(
+        client,
+        54101,
+        server,
+        443,
+        2_001,
+        9_001,
+        TCP_ACK | TCP_PSH,
+        65535,
+        51,
+        &ts_opts,
+        &pq_stage1[..take_stage1],
+    );
+    let _ = engine.process_packet(&mut ch_s1, &mut scratch, 245, |_, _| true);
+
+    // HAProxy retransmits SYN+ACK at t=1200ms: must NOT wipe buffered Stage-1 or reset synack_win/RTT!
+    let mut sa1_retx = craft_ipv4_tcp_packet(
+        server,
+        443,
+        client,
+        54101,
+        9_000,
+        2_001,
+        TCP_SYN | TCP_ACK,
+        65535,
+        64,
+        &ts_opts,
+        &[],
+    );
+    let _ = engine.process_packet(&mut sa1_retx, &mut scratch, 1200, |_, _| true);
+    let retx_win = u16::from_be_bytes([sa1_retx[34], sa1_retx[35]]);
+    assert!(
+        retx_win == first_win || retx_win == u16::MAX,
+        "Retransmitted SYN+ACK must preserve initial window ({first_win}) or advertise reopened u16::MAX, got {retx_win}"
+    );
+
+    // Expire flow: authentic PQ browser ClientHello Stage-1 stall must classify as PostChBlackhole, NEVER H18 IncompleteChDrip!
+    let _ = engine.sweep_expired_flows(200_000);
+    let _ = engine.forensics.flush_pending(&cfg.forensics);
+    let jsonl1 =
+        String::from_utf8(engine.forensics.export_jsonl(&cfg.forensics, 50, false)).unwrap();
+    assert!(
+        !jsonl1.contains("incomplete_ch_drip"),
+        "Authentic 1786B PQ browser ClientHello Stage-1 stall must NEVER trip H18 incomplete_ch_drip: {jsonl1}"
+    );
+    assert!(
+        jsonl1.contains("post_ch_blackhole"),
+        "Stalled browser Stage-1 must record post_ch_blackhole with intact RTT: {jsonl1}"
+    );
+
+    // 3. Verified subscriber IP (`is_verified_subscriber_ip`) + 180s Failed-Phase Playbook Cooldown
+    engine.heuristics.record_handshake_success(
+        IpAddr::V4(client),
+        ConcreteStrategy::JitterFrameMorph,
+        200_100,
+    );
+    assert!(engine.heuristics.is_verified_subscriber_ip(client));
+
+    // Escalate `RecordGuillotine` at t=201_000ms (>250ms parallel burst dedup window) and apply a fresh Playbook ensemble containing
+    // `record_guillotine` (70%) + `hybrid_ix_guillotine` (Phase I WindowCascade, Phase II RecordGuillotine, 0 decoys, 30%).
+    let _ = engine.heuristics.observe_expired_handshake(
+        IpAddr::V4(client),
+        true,
+        true,
+        ConcreteStrategy::RecordGuillotine,
+        &cfg.heuristics,
+        201_000,
+    );
+    let pb = StrategyPlaybook {
+        version: 77,
+        generated_unix_ms: 1_798_700_000_000,
+        based_on_dec_hwm: 999_999,
+        source: "analytics-v1.3.1".into(),
+        global_allowed_mask: frontier::polymorph::ALL_STRATEGIES_MASK,
+        global_preferred_strategy: Some("record_guillotine".into()),
+        rules: vec![PlaybookRule {
+            cidr: "82.208.125.0/24".into(),
+            rule_scope: "subnet_24".into(),
+            asn: 12389,
+            as_org: "Rostelecom".into(),
+            allowed_strategies_mask: frontier::polymorph::ALL_STRATEGIES_MASK,
+            preferred_strategy: Some("record_guillotine".into()),
+            ensemble: vec![
+                EnsembleSlot {
+                    profile: "record_guillotine".into(),
+                    weight_pct: 70,
+                },
+                EnsembleSlot {
+                    profile: "hybrid_ix_guillotine".into(),
+                    weight_pct: 30,
+                },
+            ],
+            canary_pct: 0,
+            ..Default::default()
+        }],
+    };
+    engine.heuristics.apply_playbook(pb, false, None).unwrap();
+    for i in 0..32u64 {
+        let (hp, _) = engine.heuristics.recommend_hybrid_profile(
+            IpAddr::V4(client),
+            TcpOsClass::LinuxAndroid,
+            true,
+            true,
+            51,
+            7,
+            &cfg.heuristics,
+            frontier::polymorph::ALL_STRATEGIES_MASK,
+            &engine.neural,
+            205_000 + i,
+        );
+        assert_eq!(
+            hp.to_slug_string(),
+            "hybrid_ix_guillotine",
+            "180s Failed-Phase Cooldown must suppress recently failed `record_guillotine` slot in Playbook ensemble"
+        );
+    }
+}

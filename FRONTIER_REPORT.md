@@ -1,4 +1,4 @@
-# Technical Report: Perimeter Defense, Generative 4-Phase Hybrid Middlebox Resilience, Lossless PSD Shaping, Zero-Alloc Int8 ML, Read-Only MCP Telemetry & Retrospective Analytics Architecture — Frontier v1.3.0
+# Technical Report: Perimeter Defense, Generative 4-Phase Hybrid Middlebox Resilience, Lossless PSD Shaping, Zero-Alloc Int8 ML, Read-Only MCP Telemetry & Retrospective Analytics Architecture — Frontier v1.3.1
 
 > **Language:** **English** · [Русский](FRONTIER_REPORT.ru.md)
 
@@ -121,7 +121,7 @@ Frontier cleanly separates fast local subnet reflex from long-horizon cross-carr
 
 ---
 
-## 5. Quality, Security & Test Coverage Audit (`v1.3.0`)
+## 5. Quality, Security & Test Coverage Audit (`v1.3.1`)
 
 - **Formatting & Strict Clippy (`-D warnings`)**: **`0` warnings** across all four Rust crates (`frontier`, `frontier-analytics`, `frontier-web`, `frontier-mcp`), validated `node --check static/app.js`, 100% `EN`/`RU` i18n key parity, 4-tier RBAC (`admin` / `editor` / `viewer` / `none`) + SSRF/PROXY/OIDC hardening, MCP progressive IP lockout (`HTTP 429` + `Retry-After`) + 9 deep forensic tools, Generative 4-Phase Hybrids + Lossless `PSD` Shaping + Cross-ASN Correlation + Adversarial Simulation, and valid Grafana dashboard JSON schema.
 - **Hot-Path Zero-Alloc Benchmark (`tests/zero_alloc_and_perf.rs`, `--release`)**: strictly **`0` heap allocations** on the packet processing path.

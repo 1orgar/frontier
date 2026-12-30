@@ -908,7 +908,7 @@ fn tool_status_briefing(
         health
             .get("version")
             .and_then(Value::as_str)
-            .unwrap_or("1.3.0"),
+            .unwrap_or("1.3.1"),
         uptime_secs as f64 / 3600.0
     );
     let _ = writeln!(
@@ -1104,7 +1104,18 @@ fn tool_carrier_sla(
     }
 
     let q = upstream.analytics_query(&q_body)?;
+    let viterbi_regime_severity = |reg: &str| -> u8 {
+        match reg {
+            "active_injector" => 5,
+            "post_hs_etc_shaper" => 4,
+            "split_tcp_pep" => 3,
+            "short_ix_no_decoy" => 2,
+            "tls_record_parser" => 1,
+            _ => 0,
+        }
+    };
     let mut vit_by_asn: HashMap<u64, Value> = HashMap::new();
+    let mut degraded_bgp_by_asn: HashMap<u64, Vec<Value>> = HashMap::new();
     if let Some(vlist) = q
         .get("carrier_regimes")
         .or_else(|| q.get("viterbi_regimes"))
@@ -1112,7 +1123,43 @@ fn tool_carrier_sla(
     {
         for v in vlist {
             if let Some(asn) = v.get("asn").and_then(Value::as_u64) {
-                vit_by_asn.insert(asn, v.clone());
+                let reg = v
+                    .get("current_regime")
+                    .and_then(Value::as_str)
+                    .unwrap_or("transparent");
+                let sev = viterbi_regime_severity(reg);
+                let samples = v.get("sample_count").and_then(Value::as_u64).unwrap_or(0);
+                let conf = v.get("confidence_pct").and_then(Value::as_u64).unwrap_or(0);
+                if sev > 0 {
+                    degraded_bgp_by_asn.entry(asn).or_default().push(json!({
+                        "bgp_prefix": v.get("bgp_prefix").and_then(Value::as_str).unwrap_or(""),
+                        "regime": reg,
+                        "confidence_pct": conf,
+                        "samples": samples
+                    }));
+                }
+                let replace = match vit_by_asn.get(&asn) {
+                    None => true,
+                    Some(prev) => {
+                        let prev_reg = prev
+                            .get("current_regime")
+                            .and_then(Value::as_str)
+                            .unwrap_or("transparent");
+                        let prev_key = (
+                            viterbi_regime_severity(prev_reg),
+                            prev.get("sample_count")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0),
+                            prev.get("confidence_pct")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0),
+                        );
+                        (sev, samples, conf) > prev_key
+                    }
+                };
+                if replace {
+                    vit_by_asn.insert(asn, v.clone());
+                }
             }
         }
     }
@@ -1125,20 +1172,31 @@ fn tool_carrier_sla(
             }
             let asn = r.get("asn").and_then(Value::as_u64).unwrap_or(0);
             let vit = vit_by_asn.get(&asn);
+            let deg_bgp = degraded_bgp_by_asn.get(&asn).cloned().unwrap_or_default();
+            let wr = r.get("win_rate_pct").and_then(Value::as_f64).unwrap_or(0.0);
+            let tls_wr = r
+                .get("tls_sni_win_rate_pct")
+                .and_then(Value::as_f64)
+                .filter(|&v| v > 0.0 || r.get("ok").and_then(Value::as_u64).unwrap_or(0) == 0)
+                .unwrap_or(wr);
             carriers.push(json!({
                 "asn": asn,
                 "label": r.get("label"),
                 "country": r.get("country"),
                 "ok": r.get("ok"),
                 "fail": r.get("fail"),
-                "win_rate_pct": r.get("win_rate_pct"),
+                "pre_sni_fail": r.get("pre_sni_fail").unwrap_or(&json!(0)),
+                "win_rate_pct": wr,
+                "tls_sni_win_rate_pct": tls_wr,
                 "avg_rtt_ms": r.get("avg_rtt_ms"),
                 "avg_retransmits": r.get("avg_retransmits"),
                 "best_strategy": r.get("best_strategy"),
                 "subnets_count": r.get("subnets_count"),
                 "viterbi_regime": vit.and_then(|v| v.get("current_regime")).unwrap_or(&json!("transparent")),
+                "viterbi_bgp_prefix": vit.and_then(|v| v.get("bgp_prefix")).unwrap_or(&json!("")),
                 "viterbi_confidence_pct": vit.and_then(|v| v.get("confidence_pct")).unwrap_or(&json!(0)),
                 "change_points": vit.and_then(|v| v.get("transitions_count")).unwrap_or(&json!(0)),
+                "degraded_bgp_regimes": deg_bgp,
                 "recommended_ensemble": vit.and_then(|v| v.get("recommended_ensemble")).unwrap_or(&json!([]))
             }));
         }
@@ -1157,14 +1215,26 @@ fn tool_carrier_sla(
         carriers.len()
     );
     for c in &carriers {
+        let wr = c["win_rate_pct"].as_f64().unwrap_or(0.0);
+        let tls_wr = c["tls_sni_win_rate_pct"].as_f64().unwrap_or(wr);
+        let pre_sni = c["pre_sni_fail"].as_u64().unwrap_or(0);
+        let wr_str = if pre_sni > 0 && (tls_wr - wr).abs() >= 0.1 {
+            format!("**`{wr:.1}%`** (TLS-SNI **`{tls_wr:.1}%`**, `pre_sni_fail={pre_sni}`)")
+        } else {
+            format!("**`{wr:.1}%`**")
+        };
+        let bgp_note = c["viterbi_bgp_prefix"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(|b| format!(" @ `{b}`"))
+            .unwrap_or_default();
         let _ = writeln!(
             md,
-            "- **{}** (`{}`): `{} ok / {} fail` (**`{:.1}%`**) · RTT `{} ms` · retx `{:.2}` · best `{}` · Viterbi `{}` (`{}%`, `cp={}`)",
+            "- **{}** (`{}`): `{} ok / {} fail` ({wr_str}) · RTT `{} ms` · retx `{:.2}` · best `{}` · Viterbi `{}`{bgp_note} (`{}%`, `cp={}`)",
             c["label"].as_str().unwrap_or("—"),
             c["country"].as_str().unwrap_or("—"),
             c["ok"],
             c["fail"],
-            c["win_rate_pct"].as_f64().unwrap_or(0.0),
             c["avg_rtt_ms"],
             c["avg_retransmits"].as_f64().unwrap_or(0.0),
             c["best_strategy"].as_str().unwrap_or("—"),
@@ -1685,12 +1755,16 @@ fn tool_perimeter_shield(
         if let Ok(q) = upstream.analytics_query(&json!({
             "from_ms": from_ms,
             "to_ms": now_ms,
-            "anomalies_only": true,
+            "scanners_only": true,
             "group_by": "asn",
             "limit": limit
         })) && let Some(rows) = q.get("grouped_rows").and_then(Value::as_array)
         {
-            scanner_asns = rows.clone();
+            scanner_asns = rows
+                .iter()
+                .filter(|r| r.get("scanners").and_then(Value::as_u64).unwrap_or(0) > 0)
+                .cloned()
+                .collect();
         }
     }
 
@@ -1718,15 +1792,15 @@ fn tool_perimeter_shield(
         "- **Non-Zero `H1–H24` Detectors:** `{non_zero_anomalies}`"
     );
     if !scanner_asns.is_empty() {
-        let _ = writeln!(md, "- **Top Anomaly / Scanner ASNs (`{hours}h`):**");
+        let _ = writeln!(md, "- **Top External Scanner ASNs (`{hours}h`):**");
         for r in scanner_asns.iter().take(10) {
             let _ = writeln!(
                 md,
-                "  - **{}** (`{}`): `anomalies={}`, `scanners={}`",
+                "  - **{}** (`{}`): `scanners={}`, `anomalies={}`",
                 r["label"].as_str().unwrap_or("—"),
                 r["country"].as_str().unwrap_or("—"),
-                r["anomalies"],
-                r["scanners"]
+                r["scanners"],
+                r["anomalies"]
             );
         }
     }

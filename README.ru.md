@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="docs/assets/social-preview.png" alt="Frontier v1.3.0 — Система активной защиты сетевого периметра L3/L4, генеративных 4-фазных гибридов, PSD-шейпинга и целостности транспортных сессий" width="100%" />
+  <img src="docs/assets/social-preview.png" alt="Frontier v1.3.1 — Система активной защиты сетевого периметра L3/L4, генеративных 4-фазных гибридов, PSD-шейпинга и целостности транспортных сессий" width="100%" />
 </p>
 
-<h1 align="center">Frontier v1.3.0</h1>
+<h1 align="center">Frontier v1.3.1</h1>
 
 <p align="center">
   <b>Система активной защиты сетевого периметра L3/L4, 18-профильной гибридной устойчивости к транзитным middlebox-узлам (Middlebox Resilience), Zero-Alloc Int8 ML, Read-Only MCP-аналитики и целостности транспортных сессий для HAProxy (<code>NFQUEUE</code> + <code>SOCK_RAW</code> + <code>nftables</code> + <code>QUIC / HTTP/3</code> + <code>ClickHouse Native TCP</code> + <code>MCP</code>)</b>
@@ -34,7 +34,7 @@
 
 ---
 
-## Веб-консоль управления `frontier-web` (`v1.3.0`)
+## Веб-консоль управления `frontier-web` (`v1.3.1`)
 
 | Обзор трафика, осциллограммы, 18 профилей (`S1–S12 + 6 гибридов`) и 24 детектора (`H1–H24`) | Побайтовый рентген рукопожатий (`Packet X-Ray`) |
 | :---: | :---: |
@@ -50,10 +50,11 @@
 
 ---
 
-## Ключевые подсистемы безопасности и транспорта (`v1.3.0`)
+## Ключевые подсистемы безопасности и транспорта (`v1.3.1`)
 
-### 0. Новое в `v1.3.0`: Генеративные 4-фазные гибриды, Lossless `PSD`-шейпинг, Cross-ASN корреляция, Temporal Drift и 9 форензик-инструментов MCP
+### 0. Новое в `v1.3.1`: Идемпотентность ретрансмитов `SYN+ACK`, Zero-FP `H18` для Post-Quantum, `180 s` Failed-Phase Cooldown, Генеративные 4-фазные гибриды и Lossless `PSD`-шейпинг
 
+- **Калибровка эвристик и Playbook по живой форензике (`v1.3.1`)**: идемпотентная обработка повторных `SYN+ACK` сохраняет буфер `Stage-1 ClientHello`, `RTT`-якорь и стартовое окно `synack_win`; zero-alloc фильтр `is_stalled_browser_client_hello_stage` защищает браузерные `TLS 1.3 / X25519MLKEM768` (`480..=4096 Б`) и верифицированные абонентские IP от ложных срабатываний `H18 IncompleteChDrip`; pre-3WHS `spoofed_rst`/`spoofed_fin` исключены из штрафов TLS-стратегий; ансамбли `Playbook` соблюдают `180 с` анти-откат отказавшей фазы и точный баланс `78% / 22%` при кросс-иммунизации волн по live-слотам `NeuralEngine`; `frontier-mcp` агрегирует региональные `(ASN, BGP)` режимы Витерби по наивысшей критичности и строго отделяет `scanners_only` внешние сканеры от абонентских ISP.
 - **Генеративные 4-фазные гибриды (`gen_<p1>_<p2>_<d>_<p4>`, `18` активных профилей)**: сохраняет `2` топологических якоря (`hybrid_pep_morph` для `H12 Split-TCP PEP` и `hybrid_ix_guillotine` для `H14 Short-IX`) и заменяет `4` статических гибрида динамически синтезируемыми 4-фазными комбинациями на основе пофазных остатков (residuals), дисперсии `HHI` и Adversarial-симуляции (`0 Б` аллокаций в пакетном тракте через стековый `HybridProfile::write_slug` и динамическую физическую маску `TSopt`/`PEP`/`H14` в `Int8 NeuralEngine`).
 - **Lossless L3/L4 Byte Budget / Packet Size Distribution (`PSD`) Shaping (`PostHsMode::PsdHistogramMorph`, `psd`)**: неинвазивно проецирует границы исходящих TCP-сегментов на тримодальную эмпирическую гистограмму современного CDN / HTTP-2 трафика (`[61..137 Б]` управляющие кадры, `[223..509 Б]` API/заголовки, `[643..1187 Б]` медиа-блоки) с `0` модификаций TLS AEAD шифротекста.
 - **Двухконтурный `Temporal Drift` и замкнутый `Adversarial Statistical Simulator` (`/api/v1/ml/adversarial`)**: сочетает межсессионный дрейф Вейля (золотое сечение) по `MicroKnobs` и ротации близких профилей ансамбля с внутрисессионной сменой эпохи нарезки каждые `16 КиБ`, под непрерывным контролем 4-детекторного статистического аудитора (`PSD` KL-дивергенция, автокорреляция lag-1 / `HHI`, ретрансмиты на узком окне `SYN+ACK <= 12 Б` и `H14/H21` утечка TTL), подающего штрафной градиент напрямую в `train_quantized_neural_model`.
@@ -178,7 +179,7 @@ docker exec frontier nft list table ip frontier
 ### Ядро `frontier` (`:9104`)
 | Метод и путь | Описание |
 | :--- | :--- |
-| `GET /healthz` | Статус демона, версия `1.3.0`, `active_flows`, `rst_guards_active`, `active_bans`, `ram_patched` и `nft_table_present` |
+| `GET /healthz` | Статус демона, версия `1.3.1`, `active_flows`, `rst_guards_active`, `active_bans`, `ram_patched` и `nft_table_present` |
 | `GET /metrics` | Метрики Prometheus (`frontier_*`, включая 12 базовых + 6 гибридных профилей, 4 уровня QUIC и 24 детектора `H1–H24`) |
 | `GET /api/v1/stats` | Полный JSON-срез пакетов, всех 18 профилей (`S1–S12` + 6 гибридов), `MicroPacer`, 4-уровневого `QUIC` и 24 счётчиков аномалий |
 | `GET /api/v1/heuristics` | Индекс вмешательства (`0..2`), версия/число правил Playbook, топ `/24` & `/48` подсетей (`active_hybrid`, IP/ОС/RTT), статистика `NeuralEngine` и лента событий |

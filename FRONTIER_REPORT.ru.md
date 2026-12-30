@@ -1,4 +1,4 @@
-# Технический доклад: Архитектура защиты периметра, генеративной 4-фазной гибридной устойчивости, Lossless PSD-шейпинга, Zero-Alloc Int8 ML, Read-Only MCP-аналитики и ClickHouse — Frontier v1.3.0
+# Технический доклад: Архитектура защиты периметра, генеративной 4-фазной гибридной устойчивости, Lossless PSD-шейпинга, Zero-Alloc Int8 ML, Read-Only MCP-аналитики и ClickHouse — Frontier v1.3.1
 
 > **Язык:** [English](FRONTIER_REPORT.md) · **Русский**
 
@@ -121,7 +121,7 @@ flowchart LR
 
 ---
 
-## 5. Итоговый аудит качества, безопасности и покрытия (`v1.3.0`)
+## 5. Итоговый аудит качества, безопасности и покрытия (`v1.3.1`)
 
 - **Форматирование и строгий Clippy (`-D warnings`)**: **`0` предупреждений** во всех четырёх крейтах (`frontier`, `frontier-analytics`, `frontier-web`, `frontier-mcp`), проверены `node --check static/app.js`, 100% полнота словарей локализации `EN`/`RU`, 4-уровневый RBAC (`admin` / `editor` / `viewer` / `none`), защита от SSRF/PROXY/OIDC-спуфинга, прогрессивная блокировка брутфорса MCP (`HTTP 429` + `Retry-After`) + 9 форензик-инструментов, генеративные 4-фазные гибриды + Lossless `PSD`-шейпинг + Cross-ASN корреляция + Adversarial Simulation и JSON-схема дашборда Grafana.
 - **Hot-Path Zero-Alloc бенчмарк (`tests/zero_alloc_and_perf.rs`, `--release`)**: строго **`0` аллокаций в куче** на пакетном тракте.

@@ -675,7 +675,7 @@ pub fn synthesize_slice_patterns(
     }
 
     let corr_probes = kind_cnt("correlated_followup_probe") + kind_cnt("incomplete_ch_drip");
-    if corr_probes > 0 {
+    if corr_probes >= 3 {
         out.push(DiscoveredPattern {
             code: "COORDINATED_DRIP_PROBES_H17_H18".into(),
             severity: "medium".into(),
@@ -1078,8 +1078,11 @@ pub fn evaluate_query_on_slice(
             asns.insert(ev.asn);
         }
 
+        let unestablished_spoof = matches!(ev.kind.as_str(), "spoofed_rst" | "spoofed_fin")
+            && ev.sni.is_empty()
+            && ev.syn_rtt_ms == 0;
         let strat_idx = profile_index_from_name(&ev.strategy);
-        if !is_scan {
+        if !is_scan && !unestablished_spoof {
             if let Some(si) = strat_idx {
                 let st = &mut strat_acc[si];
                 if is_ok {

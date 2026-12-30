@@ -1345,6 +1345,18 @@ impl HeuristicsEngine {
         self.inner.lock().unwrap().subnets.len()
     }
 
+    /// Returns `true` if `client_ip` has completed at least one verified TLS/QUIC handshake in its `/24` or `/48` slot.
+    #[inline]
+    pub fn is_verified_subscriber_ip<I: Into<IpAddr>>(&self, client_ip: I) -> bool {
+        let ip = canonical_ip(client_ip.into());
+        let prefix = SubnetKey::from_ip(ip);
+        let guard = self.inner.lock().unwrap();
+        guard
+            .subnets
+            .get(&prefix)
+            .is_some_and(|p| p.member_is_verified(ip))
+    }
+
     /// Drains newly emitted zero-alloc `CompactDecisionSlot`s into `StrategyDecisionRecord`s
     /// for `decisions/active.jsonl` segmented writing and updates the in-memory `recent_decisions` ring.
     pub fn drain_pending_decisions(&self) -> Vec<StrategyDecisionRecord> {
@@ -2064,6 +2076,7 @@ impl HeuristicsEngine {
             local_fresher,
             ucb_fallback_strat,
             drift_seq,
+            recent_failed_strat,
         ) = {
             let mut guard = self.inner.lock().unwrap();
             if cfg.enabled && cfg.subnet_bandit {
@@ -2130,6 +2143,10 @@ impl HeuristicsEngine {
                 } else {
                     0
                 };
+                let recent_fail = (entry.last_escalation_ms > 0
+                    && now_ms.saturating_sub(entry.last_escalation_ms) <= 180_000)
+                    .then_some(entry.last_escalated_strategy)
+                    .flatten();
                 (
                     entry.pep_mode,
                     entry.byte_freeze_boost
@@ -2141,6 +2158,7 @@ impl HeuristicsEngine {
                     entry.last_dec_seq > pb_hwm && entry.causal_override,
                     entry.select_best_strategy(eff_mask, nonce),
                     d_seq,
+                    recent_fail,
                 )
             } else if let Some(prof) = guard.subnets.get_mut(&prefix) {
                 prof.refresh_unix_ttls(now_unix);
@@ -2151,6 +2169,10 @@ impl HeuristicsEngine {
                 } else {
                     0
                 };
+                let recent_fail = (prof.last_escalation_ms > 0
+                    && now_ms.saturating_sub(prof.last_escalation_ms) <= 180_000)
+                    .then_some(prof.last_escalated_strategy)
+                    .flatten();
                 (
                     prof.pep_mode,
                     prof.byte_freeze_boost || pb_match.as_ref().is_some_and(|r| r.force_128k_boost),
@@ -2161,6 +2183,7 @@ impl HeuristicsEngine {
                     prof.last_dec_seq > pb_hwm && prof.causal_override,
                     SubnetProfile::pick_from_mask(base_mask, nonce),
                     d_seq,
+                    recent_fail,
                 )
             } else {
                 (
@@ -2173,6 +2196,7 @@ impl HeuristicsEngine {
                     false,
                     SubnetProfile::pick_from_mask(base_mask, nonce),
                     (nonce as u32),
+                    None,
                 )
             }
         };
@@ -2394,9 +2418,11 @@ impl HeuristicsEngine {
                 }
             }
 
-            // Soft-Failover + ML Socket Context + Inter-Flow Temporal Drift phase wave over Ensemble slots (`0` heap allocs)
+            // Soft-Failover + 180s Failed-Phase Cooldown + ML Socket Context + Inter-Flow Temporal Drift (`0` heap allocs)
             const DRIFT_WAVE_PCT: [u32; 3] = [112, 100, 88];
             let mut eff_w = [0u32; 3];
+            let mut strict_non_cd_w = 0u32;
+            let mut hybrid_escape_w = 0u32;
             let mut total_w = 0u32;
             for (i, slot_w) in eff_w.iter_mut().enumerate().take(count) {
                 let hp = rule.ensemble_profiles[i];
@@ -2419,6 +2445,41 @@ impl HeuristicsEngine {
                     / 100;
                 *slot_w = w;
                 total_w = total_w.saturating_add(w);
+                if !recent_failed_strat
+                    .is_some_and(|fs| hp.primary_strategy() == fs || hp.inbound_strategy() == fs)
+                {
+                    strict_non_cd_w = strict_non_cd_w.saturating_add(w);
+                }
+                if !recent_failed_strat
+                    .is_some_and(|fs| !hp.is_hybrid() && hp.primary_strategy() == fs)
+                {
+                    hybrid_escape_w = hybrid_escape_w.saturating_add(w);
+                }
+            }
+
+            if strict_non_cd_w > 0 {
+                for (i, slot_w) in eff_w.iter_mut().enumerate().take(count) {
+                    let hp = rule.ensemble_profiles[i];
+                    if recent_failed_strat.is_some_and(|fs| {
+                        hp.primary_strategy() == fs || hp.inbound_strategy() == fs
+                    }) {
+                        *slot_w = 0;
+                    }
+                }
+                total_w = strict_non_cd_w;
+            } else if hybrid_escape_w > 0 && hybrid_escape_w < total_w {
+                // Uniform base strategy failed (e.g. `record_guillotine`), while a 4-phase hybrid
+                // altering Phase I / DecoyMode / Phase IV (e.g. `hybrid_ix_guillotine`) is available:
+                // suppress the uniform slot so traffic shifts cleanly to the 4-phase hybrid!
+                for (i, slot_w) in eff_w.iter_mut().enumerate().take(count) {
+                    let hp = rule.ensemble_profiles[i];
+                    if recent_failed_strat
+                        .is_some_and(|fs| !hp.is_hybrid() && hp.primary_strategy() == fs)
+                    {
+                        *slot_w = 0;
+                    }
+                }
+                total_w = hybrid_escape_w;
             }
 
             if total_w > 0 {

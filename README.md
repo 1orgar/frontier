@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="docs/assets/social-preview.png" alt="Frontier v1.3.0 — Active L3/L4 Network Perimeter Defense, Generative 4-Phase Hybrids, Lossless PSD Shaping & Transport Session Integrity Engine" width="100%" />
+  <img src="docs/assets/social-preview.png" alt="Frontier v1.3.1 — Active L3/L4 Network Perimeter Defense, Generative 4-Phase Hybrids, Lossless PSD Shaping & Transport Session Integrity Engine" width="100%" />
 </p>
 
-<h1 align="center">Frontier v1.3.0</h1>
+<h1 align="center">Frontier v1.3.1</h1>
 
 <p align="center">
   <b>Active L3/L4 Network Perimeter Defense, 18-Profile Hybrid Ensemble Middlebox Resilience, Zero-Alloc Int8 ML, Read-Only MCP Telemetry &amp; Transport Session Integrity Engine for HAProxy (<code>NFQUEUE</code> + <code>SOCK_RAW</code> + <code>nftables</code> + <code>QUIC / HTTP/3</code> + <code>ClickHouse Native TCP</code> + <code>MCP</code>)</b>
@@ -34,7 +34,7 @@ The stack is composed of four isolated pure-Rust microservices:
 
 ---
 
-## Management Console `frontier-web` (`v1.3.0`)
+## Management Console `frontier-web` (`v1.3.1`)
 
 | Node Overview, Real-Time Oscilloscope, 18 Profiles (`S1–S12 + 6 Hybrids`) & 24 Detectors (`H1–H24`) | Live Byte-Level Handshake Segmentation (`Packet X-Ray`) |
 | :---: | :---: |
@@ -50,10 +50,11 @@ The stack is composed of four isolated pure-Rust microservices:
 
 ---
 
-## Core Security & Transport Subsystems (`v1.3.0`)
+## Core Security & Transport Subsystems (`v1.3.1`)
 
-### 0. `v1.3.0` Highlights: Generative 4-Phase Hybrids, Lossless `PSD` Histogram Shaping, Cross-ASN Correlation, Temporal Drift & 9-Tool Forensics MCP
+### 0. `v1.3.1` Highlights: `SYN+ACK` Retransmit Idempotency, Zero-FP Post-Quantum `H18`, `180 s` Failed-Phase Cooldown, Generative 4-Phase Hybrids & Lossless `PSD` Shaping
 
+- **`v1.3.1` Live Forensics Hardening (`SYN+ACK` Idempotency, Post-Quantum `H18` Guard & `78%/22%` Wave Balance)**: Idempotent `SYN+ACK` retransmission handling preserves buffered `Stage-1 ClientHello` bytes and `RTT` anchors; zero-alloc `is_stalled_browser_client_hello_stage` protects modern `TLS 1.3 / X25519MLKEM768` (`480..=4096 B`) and verified subscriber IPs against false `H18 IncompleteChDrip` strikes; pre-3WHS `spoofed_rst`/`spoofed_fin` events no longer pollute TLS strategy matrices; Playbook ensembles enforce a `180 s` failed-phase cooldown and exact `78% / 22%` live-slot Cross-ASN wave immunization; and `frontier-mcp` aggregates regional `(ASN, BGP)` Viterbi states by highest severity while strictly isolating `scanners_only` perimeter ASNs.
 - **Generative 4-Phase Hybrids (`gen_<p1>_<p2>_<d>_<p4>`, `18` Active Profiles)**: Retains the `2` topological static anchors (`hybrid_pep_morph` for `H12 Split-TCP PEP` and `hybrid_ix_guillotine` for `H14 Short-IX`) while replacing the `4` fixed static hybrids with dynamically evolved 4-phase generative profiles synthesized from per-phase residuals, `HHI` diversity, and Adversarial Simulation (`0 B` hot-path heap allocations via stack-encoded `HybridProfile::write_slug` and dynamic `Int8` physical masking).
 - **Lossless L3/L4 Byte Budget / Packet Size Distribution (`PSD`) Shaping (`PostHsMode::PsdHistogramMorph`, `psd`)**: Non-invasively projects outbound post-handshake TCP segment boundaries onto a trimodal empirical CDN/HTTP-2 packet-size histogram (`[61..137 B]` control frames, `[223..509 B]` header/API blocks, `[643..1187 B]` media chunks) with `0` TLS AEAD payload modifications.
 - **Dual-Plane `Temporal Drift` & Closed-Loop `Adversarial Statistical Simulator` (`/api/v1/ml/adversarial`)**: Combines inter-flow golden-ratio Weyl drift on `MicroKnobs` & co-optimal ensemble rotation with intra-flow `16 KiB` epoch boundary shifts, audited continuously by an internal 4-detector statistical traffic simulator (`PSD` KL-divergence, lag-1 autocorrelation / `HHI`, narrow-window retransmission side-channels, and `H14/H21` TTL leakage) feeding direct penalty gradients into `train_quantized_neural_model`.
@@ -178,7 +179,7 @@ All four containers (`frontier`, `frontier-analytics`, `frontier-web`, `frontier
 ### Core Data-Plane `frontier` (`:9104`)
 | Method & Path | Description |
 | :--- | :--- |
-| `GET /healthz` | Daemon status, version `1.3.0`, `active_flows`, `rst_guards_active`, `active_bans`, `ram_patched`, and `nft_table_present` |
+| `GET /healthz` | Daemon status, version `1.3.1`, `active_flows`, `rst_guards_active`, `active_bans`, `ram_patched`, and `nft_table_present` |
 | `GET /metrics` | Prometheus metrics (`frontier_*`, covering all 12 base + 6 hybrid profiles, 4 QUIC strata, and 24 `H1–H24` detectors) |
 | `GET /api/v1/stats` | Full JSON snapshot of packet counters, all 18 profiles (`S1–S12` + 6 hybrids), `MicroPacer`, 4-tier `QUIC`, and 24 anomaly counters |
 | `GET /api/v1/heuristics` | Interference index (`0..2`), Playbook version/rule count, top `/24` & `/48` subnets (`active_hybrid`, IP/OS/RTT), `NeuralEngine` stats, and event feed |

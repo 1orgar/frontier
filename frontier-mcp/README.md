@@ -1,4 +1,4 @@
-# `frontier-mcp` — Read-Only Model Context Protocol Server (`v1.3.0`)
+# `frontier-mcp` — Read-Only Model Context Protocol Server (`v1.3.1`)
 
 **English** | [Русский](README.ru.md)
 

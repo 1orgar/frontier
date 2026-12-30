@@ -1,4 +1,4 @@
-# Frontier Web v1.3.0 (`frontier-web`)
+# Frontier Web v1.3.1 (`frontier-web`)
 
 > **Language:** **English** · [Русский](README.ru.md)
 
@@ -10,7 +10,7 @@ Responsive desktop & mobile (PWA) L3/L4 perimeter defense and middlebox resilien
 
 ---
 
-## Key Capabilities (`v1.3.0`)
+## Key Capabilities (`v1.3.1`)
 
 - **Browser-Region Aware `EN` / `RU` Localization (`EN` Default)**:
   - Defaults to **English (`EN`)** globally and automatically activates **Russian (`RU`)** when the browser's primary locale/region is Russian (`ru`, `ru-RU`, `-RU`), with an instant `EN` / `RU` toggle pill persisted in `localStorage`.
