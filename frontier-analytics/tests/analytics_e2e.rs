@@ -1452,7 +1452,7 @@ async fn test_v1_2_viterbi_ensembles_ml_train_push_and_pre_3whs_bot_filter() {
             .sum::<u32>(),
         100
     );
-    assert_eq!(rule.canary_pct, 2);
+    assert_eq!(rule.canary_pct, 4);
     assert_eq!(rule.knobs_hint.unwrap().shaping_budget_kib, 128);
     assert_eq!(rule.knobs_hint.unwrap().decoy_ttl_margin, 3);
     assert_eq!(
@@ -1811,4 +1811,163 @@ async fn test_ch_backend_trait_error_paths_ml_feature_branches_and_upstream_http
     let _ = std::net::TcpStream::connect(reject_addr);
     rej_h.join().unwrap();
     let _ = fs::remove_dir_all(&tmp_dir);
+
+    // 4. v1.2.1 Anti-Monoculture Hybrid Ring Rotation, Viterbi Specialist Override & ML Bias Regularization:
+    {
+        use frontier_analytics::backend::{
+            PlaybookStatInput, build_playbook_from_stats, enrich_playbook_with_viterbi_regimes,
+        };
+        use frontier_analytics::models::EnsembleSlot;
+        use std::collections::HashSet;
+
+        let mut stat_rows = Vec::new();
+        for idx in 0..10u32 {
+            let sub = format!("198.51.{}.0/24", 10 + idx);
+            let bgp = format!("198.51.{}.0/20", (10 + idx) & !0x0F);
+            stat_rows.push(PlaybookStatInput {
+                hour_ms: now,
+                subnet: sub.clone(),
+                asn: 64600 + idx,
+                as_org: format!("Carrier {idx}"),
+                country: "RU".into(),
+                bgp_prefix: bgp.clone(),
+                strategy: "jitter_frame_morph".into(),
+                ok: 20,
+                fail: 0,
+                ..Default::default()
+            });
+            stat_rows.push(PlaybookStatInput {
+                hour_ms: now,
+                subnet: sub,
+                asn: 64600 + idx,
+                as_org: format!("Carrier {idx}"),
+                country: "RU".into(),
+                bgp_prefix: bgp,
+                strategy: "paced_checkerboard".into(),
+                ok: 12,
+                fail: 0,
+                ..Default::default()
+            });
+        }
+        // Mature scope with 1 existing generic hybrid (`>= 30` samples) -> must pair a 2nd distinct hybrid
+        stat_rows.push(PlaybookStatInput {
+            hour_ms: now,
+            subnet: "203.0.113.0/24".into(),
+            asn: 12389,
+            as_org: "Rostelecom".into(),
+            country: "RU".into(),
+            bgp_prefix: "203.0.113.0/20".into(),
+            strategy: "jitter_frame_morph".into(),
+            ok: 25,
+            fail: 0,
+            ..Default::default()
+        });
+        stat_rows.push(PlaybookStatInput {
+            hour_ms: now,
+            subnet: "203.0.113.0/24".into(),
+            asn: 12389,
+            as_org: "Rostelecom".into(),
+            country: "RU".into(),
+            bgp_prefix: "203.0.113.0/20".into(),
+            strategy: "hybrid_cpe_shield".into(),
+            ok: 12,
+            fail: 0,
+            ..Default::default()
+        });
+
+        let mut pb = build_playbook_from_stats(&stat_rows, 5, 1, now);
+        let mut seen_hybrids = HashSet::new();
+        for rule in &pb.rules {
+            if rule.cidr == "203.0.113.0/24" {
+                let h_cnt = rule
+                    .ensemble
+                    .iter()
+                    .filter(|s| s.profile.starts_with("hybrid_"))
+                    .count();
+                assert!(
+                    h_cnt >= 2,
+                    "mature single-hybrid scope must pair a 2nd distinct hybrid; got {:?}",
+                    rule.ensemble
+                );
+            }
+            for slot in &rule.ensemble {
+                if slot.profile.starts_with("hybrid_") {
+                    seen_hybrids.insert(slot.profile.clone());
+                }
+            }
+        }
+        assert!(
+            seen_hybrids.len() >= 3,
+            "transparent FNV-1a companion ring must distribute >=3 distinct hybrids across independent ASNs; got {:?}",
+            seen_hybrids
+        );
+
+        // Decoded `active_injector` Viterbi regime must inject its specialist `hybrid_cascade_paws`
+        // even when a generic Canary hybrid (`hybrid_cpe_shield`) already occupies slot 3!
+        let v_reg = vec![CarrierRegimeReport {
+            asn: 12389,
+            as_org: "Rostelecom".into(),
+            country: "RU".into(),
+            carrier_key: "AS12389".into(),
+            current_regime: "active_injector".into(),
+            confidence_pct: 91,
+            last_change_point_ms: now,
+            transitions_count: 1,
+            sample_count: 40,
+            recommended_ensemble: vec![EnsembleSlot {
+                profile: "hybrid_cascade_paws".into(),
+                weight_pct: 100,
+            }],
+        }];
+        enrich_playbook_with_viterbi_regimes(&mut pb, &v_reg);
+        let rt_rule = pb
+            .rules
+            .iter()
+            .find(|r| r.cidr == "203.0.113.0/24")
+            .unwrap();
+        assert!(
+            rt_rule
+                .ensemble
+                .iter()
+                .any(|e| e.profile == "hybrid_cascade_paws"),
+            "Viterbi specialist hybrid_cascade_paws must be injected into AS12389 ensemble; got {:?}",
+            rt_rule.ensemble
+        );
+
+        // Skewed training log (`90%` hybrid_cpe_shield) must stay bounded via anti-monoculture regularization
+        // while lifting unfailed under-sampled hybrids (`hybrid_cascade_paws`, `hybrid_stealth_h2`, `hybrid_inorder_gate`)
+        let mut skew_events = Vec::new();
+        for k in 0..80u64 {
+            skew_events.push(ForensicChRow {
+                ts_ms: now - k * 500,
+                id: 5000 + k,
+                kind: "handshake_ok".into(),
+                client_ip: "198.51.100.55".into(),
+                subnet: "198.51.100.0/24".into(),
+                asn: 12389,
+                os: "Android".into(),
+                strategy: if k < 72 {
+                    "hybrid_cpe_shield".into()
+                } else {
+                    "jitter_frame_morph".into()
+                },
+                syn_ttl: 54,
+                syn_rtt_ms: 28,
+                shaped_bytes: 48_000,
+                flags: vec!["tsopt".into(), "sack".into(), "h2".into()],
+                ..Default::default()
+            });
+        }
+        let (reg_model, _) = train_quantized_neural_model(&skew_events, &v_reg, 10, now);
+        assert!(
+            reg_model.b_out[15] >= def_bundle.b_out[15],
+            "under-sampled unfailed hybrid_cascade_paws must receive UCB exploration lift"
+        );
+        assert!(
+            (reg_model.b_out[14] as i32 - reg_model.b_out[15] as i32) <= 24,
+            "anti-monoculture bias pullback must prevent runaway b_out gap (cpe={} vs cascade={})",
+            reg_model.b_out[14],
+            reg_model.b_out[15]
+        );
+    }
 }

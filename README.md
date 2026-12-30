@@ -1,11 +1,11 @@
 <p align="center">
-  <img src="docs/assets/social-preview.png" alt="Frontier v1.2.0 — Active L3/L4 Network Perimeter Defense, Middlebox Resilience & Transport Session Integrity Engine" width="100%" />
+  <img src="docs/assets/social-preview.png" alt="Frontier v1.2.1 — Active L3/L4 Network Perimeter Defense, Middlebox Resilience & Transport Session Integrity Engine" width="100%" />
 </p>
 
-<h1 align="center">Frontier v1.2.0</h1>
+<h1 align="center">Frontier v1.2.1</h1>
 
 <p align="center">
-  <b>Active L3/L4 Network Perimeter Defense, 18-Profile Hybrid Ensemble Middlebox Resilience, Zero-Alloc Int8 ML &amp; Transport Session Integrity Engine for HAProxy (<code>NFQUEUE</code> + <code>SOCK_RAW</code> + <code>nftables</code> + <code>QUIC / HTTP/3</code> + <code>ClickHouse Native TCP</code>)</b>
+  <b>Active L3/L4 Network Perimeter Defense, 18-Profile Hybrid Ensemble Middlebox Resilience, Zero-Alloc Int8 ML, Read-Only MCP Telemetry &amp; Transport Session Integrity Engine for HAProxy (<code>NFQUEUE</code> + <code>SOCK_RAW</code> + <code>nftables</code> + <code>QUIC / HTTP/3</code> + <code>ClickHouse Native TCP</code> + <code>MCP</code>)</b>
 </p>
 
 <p align="center">
@@ -17,7 +17,8 @@
   <img src="https://img.shields.io/badge/Hot--Path_Allocs-0_B_%2F_pkt-82C49C?style=flat-square" alt="Zero Alloc" />
   <img src="https://img.shields.io/badge/Profiles-18_(12_Base_%2B_6_4--Phase_Hybrids)-E5CA97?style=flat-square" alt="18 Profiles" />
   <img src="https://img.shields.io/badge/ML_Engine-Int8_Residual_MLP_(%3C120_ns)-C8A468?style=flat-square" alt="Int8 ML" />
-  <img src="https://img.shields.io/badge/Coverage_(llvm--cov)-90%25%2B_(3_crates)-82C49C?style=flat-square" alt="Coverage 90%+" />
+  <img src="https://img.shields.io/badge/MCP-Read--Only_Streamable_HTTP_%2B_stdio-E5CA97?style=flat-square" alt="MCP Server" />
+  <img src="https://img.shields.io/badge/Coverage_(llvm--cov)-90%25%2B_(4_crates)-82C49C?style=flat-square" alt="Coverage 90%+" />
   <img src="https://img.shields.io/badge/Dual--Stack-IPv4_%2B_IPv6_%2B_QUIC-A7B0C0?style=flat-square" alt="Dual Stack" />
 </p>
 
@@ -25,14 +26,15 @@
 
 **Frontier** is a high-performance server-side **L3/L4 network perimeter defense**, **middlebox resilience**, and **transport session integrity** engine written in **Rust**. It operates transparently in front of **HAProxy** (TLS 1.2/1.3, post-quantum `X25519MLKEM768`, `TLS ECH 0xfe0d`, WebSocket over RFC 8441 HTTP/2, pass-through TLS streams, and QUIC/HTTP/3) on a unified public port `:443` (`TCP` + `UDP`) without requiring client-side agents.
 
-The stack is composed of three isolated pure-Rust microservices:
+The stack is composed of four isolated pure-Rust microservices:
 1. **`frontier` (data-plane engine, `:9104`)** — drops scanners and malformed probes in the Linux kernel **prior to `conntrack` state allocation**, orchestrates **18 adaptive L3/L4 shaping profiles (`S1–S12` + 6 4-phase hybrids)** with a deterministic Causal Escalation DAG, **4-tier QUIC stratification**, **Zero-Alloc `Int8 Residual NeuralEngine`**, and **24 transport anomaly detectors (`H1–H24`)** (**`0` heap allocations** on the hot packet path, `p50 ~ 417 ns`, `p99 ~ 2.4 µs`), hands verified connections over to the direct kernel **fast-path** (`ct_bypass_mark = 0x40000`) while maintaining a lifetime guard against forged `TCP RST / FIN` teardown packets, and writes segmented forensic passports (`seg-*.jsonl`) and reflex decisions (`dec-*.jsonl`).
 2. **[`frontier-analytics`](frontier-analytics/) (optional retrospective analytics daemon, `:9910`)** — ingests sealed `seg` / `dec` segments by `High-Water Mark (HWM)` into **ClickHouse over binary Native TCP (`:9000`)** with offline MaxMind `.mmdb` enrichment (`ASN`, `Country`, and parent `BGP` supernet prefix), serves a Query-Driven investigation API (`0` background `SELECT` polling), decodes carrier `HMM + Viterbi` transit regimes, trains `Int8` weights online, and synthesizes a **3-Level Cross-ASN Weighted Ensemble Playbook**.
 3. **[`frontier-web`](frontier-web/) (control plane & BFF console, `:9900`)** — responsive desktop and mobile PWA console with **OIDC / SSO (`Authorization Code + PKCE S256`)**, `HS256 JWT`, **4-tier RBAC (`admin` / `editor` / `viewer` / `none` Access-Restricted overlay)**, automatic browser-locale detection (**`EN` default** + `RU`), real-time Retina oscillograms over `SSE`, byte-level `Packet X-Ray`, kernel firewall control, and conditional ClickHouse Analytics & Playbook views.
+4. **[`frontier-mcp`](frontier-mcp/) (optional Read-Only Model Context Protocol server, `:9920` / `--stdio`)** — exposes pre-aggregated operational intelligence across **6 `readOnlyHint: true` MCP tools**, 3 prompts, and 2 resources over MCP **`Streamable HTTP` (`POST /mcp` + `MCP-Session-Id`)** and `--stdio` to AI assistants (Antigravity, Claude Desktop / Claude Code, Cursor, MCP Inspector) with automatic Subscriber-vs-Scanner Win-Rate separation, check-to-check telemetry deltas, constant-time Bearer/`X-API-Key` auth, and progressive IP brute-force lockout (`AuthBruteForceGuard`, `HTTP 429` + `Retry-After`).
 
 ---
 
-## Management Console `frontier-web` (`v1.2.0`)
+## Management Console `frontier-web` (`v1.2.1`)
 
 | Node Overview, Real-Time Oscilloscope, 18 Profiles (`S1–S12 + 6 Hybrids`) & 24 Detectors (`H1–H24`) | Live Byte-Level Handshake Segmentation (`Packet X-Ray`) |
 | :---: | :---: |
@@ -48,10 +50,12 @@ The stack is composed of three isolated pure-Rust microservices:
 
 ---
 
-## Core Security & Transport Subsystems (`v1.2.0`)
+## Core Security & Transport Subsystems (`v1.2.1`)
 
-### 0. `v1.2.0` Highlights: 4-Phase Composable Hybrids, Weighted Ensembles, `HMM + Viterbi` & Zero-Alloc `Int8 ML`
+### 0. `v1.2.1` Highlights: Read-Only `frontier-mcp` Intelligence Server, Softmax Canary & 4-Phase Hybrid Balancing
 
+- **Read-Only `frontier-mcp` Server (`:9920` Streamable HTTP & `--stdio`) + Brute-Force Lockout (`HTTP 429`)**: Standalone zero-capability Rust microservice allowing LLM agents to query executive status briefings, per-carrier `ASN` SLA & Viterbi regimes, forensic target drill-downs, `Int8 ML` vs. Playbook diffs, `nftables` perimeter shield digests, and `Packet X-Ray` traces without SSH host access or state-mutation risk, hardened with progressive IP lockout (`5` auth failures in `60s` -> `900s` `2x` backoff up to `24h` with right-to-left `X-Forwarded-For` anti-spoofing).
+- **Softmax / Boltzmann Canary & Anti-Monoculture 6-Hybrid Balancing (`v1.2.1`)**: Replaces greedy `argmax` Canary probing with zero-alloc Softmax/Boltzmann ticket sampling across all physically compatible profiles outside the active `Top-3` ensemble, equalizes 4-phase hybrid physics priors (`Neuron 2/3/4`, including `TSopt`-free Windows `hybrid_stealth_h2` & `hybrid_ix_guillotine`), distributes companion hybrids across independent ASNs via deterministic FNV-1a ring rotation, enforces Viterbi regime-specialist hybrid injection, and bounds online `Int8` bias drift against winner-take-all feedback loops.
 - **4-Phase Composable Hybrid Profiles (`HybridProfile(u32)`, `18` Total Profiles)**: Decomposes transport shaping into four independent stages (`Inbound SYN+ACK/ClientHello`, `ServerHello + CCS`, `Decoy/Control`, `Post-Handshake 24..128 KiB Burst`) plus `InorderJitterMorph` (100% strictly ascending `TCP SEQ` prime-length morphing for `Split-TCP PEP` paths), adding 6 canonical hybrids (`hybrid_pep_morph`, `hybrid_ix_guillotine`, `hybrid_cpe_shield`, `hybrid_cascade_paws`, `hybrid_stealth_h2`, `hybrid_inorder_gate`) with Phase-Targeted Causal Repair.
 - **Weighted Strategy Ensembles (`Top-3 + Canary`) & Dynamic `MicroKnobs(u64)`**: Replaces single-profile monoculture in `PlaybookRule` with weighted co-optimal ensembles, instant soft-failover against 6-hour local vetoes, and per-socket micro-parameter calibration (`SYN+ACK` window, RTT-scaled `MicroPacer`, `32/64/128 KiB` budget, decoy TTL margin, SNI offset) audited via `knobs_digest` in ClickHouse.
 - **Zero-Alloc `Int8 Residual NeuralEngine` (`< 120 ns`, `1.5 KiB` in L1 Cache)**: Quantized residual MLP (`0` heap allocations on the packet path) scored per socket context, trained online from ClickHouse with L2 shrinkage toward domain physics and audited by an Adversarial `Encrypted Traffic Classification (ETC)` Mimicry Discriminator (`HHI` dispersion + retransmission entropy).
@@ -163,16 +167,16 @@ curl -fsS http://127.0.0.1:9104/healthz
 docker exec frontier nft list table ip frontier
 ```
 
-All three containers (`frontier`, `frontier-analytics`, `frontier-web`) run on `alpine:3.21` with `read_only: true`, `no-new-privileges:true`, and `cap_drop: [ALL]` (only `frontier` receives `NET_ADMIN` and `NET_RAW`).
+All four containers (`frontier`, `frontier-analytics`, `frontier-web`, `frontier-mcp`) run on `alpine:3.21` with `read_only: true`, `no-new-privileges:true`, and `cap_drop: [ALL]` (only `frontier` receives `NET_ADMIN` and `NET_RAW`).
 
 ---
 
-## Internal REST APIs (`:9104` & `:9910`)
+## Internal REST & MCP APIs (`:9104`, `:9910` & `:9920`)
 
 ### Core Data-Plane `frontier` (`:9104`)
 | Method & Path | Description |
 | :--- | :--- |
-| `GET /healthz` | Daemon status, version `1.2.0`, `active_flows`, `rst_guards_active`, `active_bans`, `ram_patched`, and `nft_table_present` |
+| `GET /healthz` | Daemon status, version `1.2.1`, `active_flows`, `rst_guards_active`, `active_bans`, `ram_patched`, and `nft_table_present` |
 | `GET /metrics` | Prometheus metrics (`frontier_*`, covering all 12 base + 6 hybrid profiles, 4 QUIC strata, and 24 `H1–H24` detectors) |
 | `GET /api/v1/stats` | Full JSON snapshot of packet counters, all 18 profiles (`S1–S12` + 6 hybrids), `MicroPacer`, 4-tier `QUIC`, and 24 anomaly counters |
 | `GET /api/v1/heuristics` | Interference index (`0..2`), Playbook version/rule count, top `/24` & `/48` subnets (`active_hybrid`, IP/OS/RTT), `NeuralEngine` stats, and event feed |
@@ -199,27 +203,37 @@ All three containers (`frontier`, `frontier-analytics`, `frontier-web`) run on `
 | `GET /api/v1/ml/status` | Inspect online `Int8 Residual NeuralEngine` model version, `ETC` mimicry score, `HHI` dispersion, and per-profile shares |
 | `POST /api/v1/ml/train-push` | Train post-change-point `L2`-regularized `Int8` weights from ClickHouse and hot-push to `frontier` |
 
+### Read-Only MCP Telemetry Server `frontier-mcp` (`:9920` & `--stdio`)
+| Transport / Endpoint | Description |
+| :--- | :--- |
+| `POST /mcp` (`DELETE /mcp`) | MCP `Streamable HTTP` JSON-RPC 2.0 endpoint (`MCP-Session-Id`, constant-time `Bearer` / `X-API-Key`, `Origin` guard, and `HTTP 429` `AuthBruteForceGuard`) exposing 6 `readOnlyHint: true` tools (`frontier_status_briefing`, `frontier_carrier_sla`, `frontier_investigate_target`, `frontier_ml_and_playbook`, `frontier_perimeter_shield`, `frontier_packet_xray`), 3 prompts, and 2 resources |
+| `GET /healthz` | Daemon readiness, active MCP session count, and `auth_guard` brute-force lockout counters |
+| `frontier-mcp --stdio` | Line-delimited JSON-RPC 2.0 stdio transport for local IDE / CLI MCP hosts |
+
 ---
 
-## Build, CI & Test Coverage (`>= 90%+` Across All 3 Crates)
+## Build, CI & Test Coverage (`>= 90%+` Across All 4 Crates)
 
-The GitHub Actions pipeline [`.github/workflows/ci.yml`](.github/workflows/ci.yml) validates all three crates (`frontier`, `frontier-analytics`, `frontier-web`): `rustfmt`, `clippy -D warnings`, `app.js` syntax and Grafana dashboard JSON schema, `cargo test --release` (including the `0` hot-path heap allocation gate), `cargo llvm-cov --fail-under-lines 90` per crate, and multi-stage Alpine Docker builds.
+The GitHub Actions pipeline [`.github/workflows/ci.yml`](.github/workflows/ci.yml) validates all four crates (`frontier`, `frontier-analytics`, `frontier-web`, `frontier-mcp`): `rustfmt`, `clippy -D warnings`, `app.js` syntax and Grafana dashboard JSON schema, `cargo test --release` (including the `0` hot-path heap allocation gate), `cargo llvm-cov --fail-under-lines 90` per crate, and multi-stage Alpine Docker builds.
 
 ```bash
-# 1. Formatting and strict Clippy linting (0 warnings across all 3 crates)
+# 1. Formatting and strict Clippy linting (0 warnings across all 4 crates)
 cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings
 cargo fmt --manifest-path frontier-analytics/Cargo.toml --all -- --check && cargo clippy --manifest-path frontier-analytics/Cargo.toml --all-targets -- -D warnings
 cargo fmt --manifest-path frontier-web/Cargo.toml --all -- --check && cargo clippy --manifest-path frontier-web/Cargo.toml --all-targets -- -D warnings
+cargo fmt --manifest-path frontier-mcp/Cargo.toml --all -- --check && cargo clippy --manifest-path frontier-mcp/Cargo.toml --all-targets -- -D warnings
 
 # 2. Release test suites + 0 hot-path heap allocation benchmark
 cargo test --release
 cargo test --manifest-path frontier-analytics/Cargo.toml --release
 cargo test --manifest-path frontier-web/Cargo.toml --release
+cargo test --manifest-path frontier-mcp/Cargo.toml --release
 
 # 3. Strict llvm-cov line coverage gate (>= 90% Lines per service)
 cargo llvm-cov --summary-only --fail-under-lines 90
 cargo llvm-cov --manifest-path frontier-analytics/Cargo.toml --summary-only --fail-under-lines 90
 cargo llvm-cov --manifest-path frontier-web/Cargo.toml --summary-only --fail-under-lines 90
+cargo llvm-cov --manifest-path frontier-mcp/Cargo.toml --summary-only --fail-under-lines 90
 ```
 
 In-depth architectural whitepaper: **[`FRONTIER_REPORT.md`](FRONTIER_REPORT.md)** ([Русский](FRONTIER_REPORT.ru.md)).

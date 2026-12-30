@@ -5265,4 +5265,111 @@ fn test_security_and_logic_audit_regressions_all_fixes() {
         dec_before,
         "late (>10s) blocked post-handshake RST shield save must NOT penalize or rotate the proven handshake strategy!"
     );
+
+    // 4. v1.2.1 Softmax / Boltzmann Canary multi-hybrid exploration & Windows no-TSopt physical safety:
+    {
+        use frontier::config::HeuristicsConfig;
+        use frontier::heuristics::{
+            EnsembleSlot, HeuristicsEngine, PlaybookRule, StrategyPlaybook,
+        };
+        use frontier::neural::NeuralEngine;
+        use frontier::packet::TcpOsClass;
+        use frontier::polymorph::ALL_STRATEGIES_MASK;
+        use std::collections::HashSet;
+
+        let heur = HeuristicsEngine::default();
+        let neural = NeuralEngine::default();
+        let hcfg = HeuristicsConfig::default();
+
+        let pb = StrategyPlaybook {
+            version: 1,
+            generated_unix_ms: 1_800_000_000_000,
+            based_on_dec_hwm: 0,
+            source: "analytics-v1.2.1".to_string(),
+            global_allowed_mask: ALL_STRATEGIES_MASK,
+            global_preferred_strategy: Some("jitter_frame_morph".to_string()),
+            rules: vec![PlaybookRule {
+                cidr: "198.51.100.0/24".to_string(),
+                rule_scope: "subnet_24".to_string(),
+                allowed_strategies_mask: ALL_STRATEGIES_MASK,
+                preferred_strategy: Some("jitter_frame_morph".to_string()),
+                ensemble: vec![
+                    EnsembleSlot {
+                        profile: "jitter_frame_morph".to_string(),
+                        weight_pct: 60,
+                    },
+                    EnsembleSlot {
+                        profile: "paced_checkerboard".to_string(),
+                        weight_pct: 40,
+                    },
+                ],
+                canary_pct: 25,
+                viterbi_regime: Some("transparent".to_string()),
+                force_128k_boost: true,
+                ..Default::default()
+            }],
+        };
+        heur.apply_playbook(pb, true, None).unwrap();
+
+        let mut tsopt_hybrids = HashSet::new();
+        for i in 0..320u64 {
+            let (hp, _) = heur.recommend_hybrid_profile(
+                IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)),
+                TcpOsClass::LinuxAndroid,
+                true,
+                true,
+                54,
+                7,
+                &hcfg,
+                ALL_STRATEGIES_MASK,
+                &neural,
+                1_000 + i,
+            );
+            let name = hp.as_str();
+            if name.starts_with("hybrid_") {
+                tsopt_hybrids.insert(name);
+            }
+        }
+        assert!(
+            tsopt_hybrids.len() >= 3,
+            "Softmax Canary on TSopt+H2 sockets must explore >=3 distinct 4-phase hybrids instead of collapsing onto hybrid_cpe_shield; got: {:?}",
+            tsopt_hybrids
+        );
+
+        let mut win_hybrids = HashSet::new();
+        for i in 0..320u64 {
+            let (hp, _) = heur.recommend_hybrid_profile(
+                IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20)),
+                TcpOsClass::Windows,
+                false,
+                true,
+                118,
+                8,
+                &hcfg,
+                ALL_STRATEGIES_MASK,
+                &neural,
+                2_000 + i,
+            );
+            let name = hp.as_str();
+            assert!(
+                !matches!(
+                    name,
+                    "hybrid_cpe_shield"
+                        | "hybrid_cascade_paws"
+                        | "hybrid_inorder_gate"
+                        | "paws_teardown"
+                ),
+                "Windows socket without TSopt must never select PAWS profile `{name}`"
+            );
+            if name.starts_with("hybrid_") {
+                win_hybrids.insert(name);
+            }
+        }
+        assert!(
+            win_hybrids.contains("hybrid_stealth_h2")
+                || win_hybrids.contains("hybrid_ix_guillotine"),
+            "Windows no-TSopt Softmax Canary must explore TSopt-free hybrids (hybrid_stealth_h2 / hybrid_ix_guillotine); got: {:?}",
+            win_hybrids
+        );
+    }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "frontier-web"
-version = "1.2.0"
+version = "1.2.1"
 edition = "2024"
 description = "Web Dashboard, Time-Series Telemetry Collector & JWT Control Plane for Frontier"
 license = "MIT"

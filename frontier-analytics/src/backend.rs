@@ -227,19 +227,48 @@ impl ScopeAcc {
             "transparent"
         };
 
-        let has_hybrid_in_raw = ensemble_raw.iter().any(|(n, _)| n.starts_with("hybrid_"));
-        if !has_hybrid_in_raw && (ensemble_raw.len() == 1 || inferred_regime != "transparent") {
-            let companion = match inferred_regime {
-                "post_hs_etc_shaper" => "hybrid_cpe_shield",
-                "split_tcp_pep" => "hybrid_pep_morph",
-                "short_ix_no_decoy" => "hybrid_ix_guillotine",
-                _ => "hybrid_stealth_h2",
-            };
-            if !ensemble_raw.is_empty() && ensemble_raw[0].0 != companion {
+        // Deterministic FNV-1a scope hash so independent ASNs/subnets rotate across all compatible 4-phase hybrids
+        // instead of collapsing onto a single global hybrid companion!
+        let mut scope_hash = 0xcbf2_9ce4_8422_2325u64 ^ (self.asn as u64);
+        for &b in cidr.as_bytes() {
+            scope_hash ^= b as u64;
+            scope_hash = scope_hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        const TRANSPARENT_HYBRID_RING: [&str; 5] = [
+            "hybrid_stealth_h2",
+            "hybrid_cpe_shield",
+            "hybrid_cascade_paws",
+            "hybrid_inorder_gate",
+            "hybrid_ix_guillotine",
+        ];
+        let companion = match inferred_regime {
+            "post_hs_etc_shaper" => {
+                if (scope_hash & 1) == 0 {
+                    "hybrid_cpe_shield"
+                } else {
+                    "hybrid_stealth_h2"
+                }
+            }
+            "split_tcp_pep" => "hybrid_pep_morph",
+            "short_ix_no_decoy" => "hybrid_ix_guillotine",
+            _ => TRANSPARENT_HYBRID_RING[(scope_hash as usize) % TRANSPARENT_HYBRID_RING.len()],
+        };
+
+        let hybrid_count_in_raw = ensemble_raw
+            .iter()
+            .filter(|(n, _)| n.starts_with("hybrid_"))
+            .count();
+        if !ensemble_raw.is_empty() && !ensemble_raw.iter().any(|(n, _)| n == companion) {
+            if hybrid_count_in_raw == 0 {
+                // Inject diversified 4-phase hybrid companion (~22% share) even when 2-3 base strategies exist
                 if ensemble_raw.len() >= 3 {
                     ensemble_raw.pop();
                 }
-                let c_score = ensemble_raw[0].1 * 0.48;
+                let c_score = ensemble_raw[0].1 * 0.42;
+                ensemble_raw.push((companion.to_string(), c_score));
+            } else if hybrid_count_in_raw == 1 && total_samples >= 30 && ensemble_raw.len() < 3 {
+                // Prevent single-hybrid monopoly inside mature scopes by pairing a second distinct hybrid
+                let c_score = ensemble_raw[0].1 * 0.30;
                 ensemble_raw.push((companion.to_string(), c_score));
             }
         }
@@ -292,7 +321,7 @@ impl ScopeAcc {
             allowed_strategies_mask: allowed_mask,
             preferred_strategy,
             ensemble,
-            canary_pct: 2,
+            canary_pct: 4,
             viterbi_regime: Some(inferred_regime.to_string()),
             quic_profile: Some(quic_profile.to_string()),
             knobs_hint,
@@ -345,16 +374,20 @@ pub fn enrich_playbook_with_viterbi_regimes(
                     rule.ensemble = reg.recommended_ensemble.clone();
                 } else if let Some(top_rec) = reg.recommended_ensemble.first()
                     && !rule.ensemble.iter().any(|e| e.profile == top_rec.profile)
-                    && (rule.ensemble.len() < 3
-                        || !rule
-                            .ensemble
-                            .iter()
-                            .any(|e| e.profile.starts_with("hybrid_")))
                 {
-                    if rule.ensemble.len() >= 3 {
+                    // Always inject the decoded Viterbi regime's specialist 4-phase hybrid
+                    // (even if a different generic hybrid entered via Canary exploration!)
+                    if let Some(pos) = rule
+                        .ensemble
+                        .iter()
+                        .rposition(|e| e.profile.starts_with("hybrid_"))
+                        && rule.ensemble.len() >= 3
+                        && pos > 0
+                    {
+                        rule.ensemble.remove(pos);
+                    } else if rule.ensemble.len() >= 3 {
                         rule.ensemble.pop();
                     }
-                    // Inject Viterbi regime's primary 4-phase hybrid as a ~25% co-optimal member
                     for slot in &mut rule.ensemble {
                         slot.weight_pct = ((slot.weight_pct as u16 * 75) / 100).max(5) as u8;
                     }

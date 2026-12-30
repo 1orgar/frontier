@@ -1,6 +1,7 @@
 target
 frontier-web
 frontier-analytics
+frontier-mcp
 tests
 docs
 deploy

@@ -2659,7 +2659,7 @@ observability:
     const an = st.anomalies || {};
     const raw = st.raw_injections || {};
 
-    $("hdr-version").textContent = "v" + (hl.version || "1.2.0");
+    $("hdr-version").textContent = "v" + (hl.version || "1.2.1");
     const ramPatched = Boolean(hl.ram_patched);
     const ramCnt = Number(hl.ram_patches_count || 0);
     const ramBadge = $("ram-patch-badge");

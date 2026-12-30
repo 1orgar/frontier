@@ -1,4 +1,4 @@
-# Technical Report: Perimeter Defense, 18-Profile Hybrid Ensemble Middlebox Resilience, Zero-Alloc Int8 ML & Retrospective Analytics Architecture — Frontier v1.2.0
+# Technical Report: Perimeter Defense, 18-Profile Hybrid Ensemble Middlebox Resilience, Zero-Alloc Int8 ML, Read-Only MCP Telemetry & Retrospective Analytics Architecture — Frontier v1.2.1
 
 > **Language:** **English** · [Русский](FRONTIER_REPORT.ru.md)
 
@@ -17,12 +17,13 @@ The engine addresses three interconnected challenges in enterprise edge networki
 
 ---
 
-## 1. Three-Service Topology & Linux Kernel Interception
+## 1. Four-Service Topology & Linux Kernel Interception
 
-The stack runs as three isolated least-privilege containers (`read_only: true`, `no-new-privileges:true`, `cap_drop: ALL`):
+The stack runs as four isolated least-privilege containers (`read_only: true`, `no-new-privileges:true`, `cap_drop: ALL`):
 - **`frontier`** shares HAProxy's network namespace (`network_mode: "service:haproxy"`, holding only `CAP_NET_ADMIN` and `CAP_NET_RAW`), manages its isolated `table ip/ip6 frontier` (never invoking `flush ruleset`), and writes atomically rotated forensic segments `seg-*.jsonl` / `dec-*.jsonl`.
-- **`frontier-analytics`** (`0` Linux capabilities) consumes only sealed segments via a persistent `High-Water Mark`, enriches client IPs offline against MaxMind `.mmdb` databases (`ASN`, `Country`, parent `BGP` supernet), streams native binary blocks into **ClickHouse (`:9000` Native TCP)**, decodes carrier `HMM + Viterbi` regimes, synthesizes the 3-level weighted ensemble `playbook.json`, and retrains/pushes `Int8` neural weights (`neural-model.json`).
+- **`frontier-analytics`** (`0` Linux capabilities) consumes only sealed segments via a persistent `High-Water Mark`, enriches client IPs offline against MaxMind `.mmdb` databases (`ASN`, `Country`, parent `BGP` supernet), streams native binary blocks into **ClickHouse (`:9000` Native TCP)**, decodes carrier `HMM + Viterbi` regimes, synthesizes the 3-level weighted ensemble `playbook.json` (with deterministic FNV-1a companion-hybrid ring rotation across ASNs and Viterbi specialist overrides), and retrains/pushes anti-monoculture regularized `Int8` neural weights (`neural-model.json`).
 - **`frontier-web`** (`0` Linux capabilities) serves as an **OIDC (PKCE S256) / HS256 JWT + 4-Tier RBAC (`admin` / `editor` / `viewer` / `none`)** BFF control console with 100% offline `.mmdb` GeoIP (`mtime` hot-reload), live `SSE` telemetry, and automatic browser-region `EN`/`RU` localization (`EN` default).
+- **`frontier-mcp`** (`0` Linux capabilities) serves a strictly **Read-Only** Model Context Protocol (`Streamable HTTP` `POST /mcp` on `:9920` + `--stdio`) telemetry and intelligence server (6 `readOnlyHint: true` tools, 3 prompts, 2 resources, Subscriber-vs-Scanner Win-Rate separation, check-to-check deltas, and `AuthBruteForceGuard` `HTTP 429` progressive lockout).
 
 ```mermaid
 flowchart LR
@@ -36,6 +37,7 @@ flowchart LR
     Analytics["frontier-analytics (:9910 · HWM + Viterbi + Int8 Trainer)"]
     CH["ClickHouse (:9000 Native TCP + Hourly Rollup)"]
     Web["frontier-web (:9900 · OIDC PKCE + 4-Tier RBAC + SSE · EN/RU)"]
+    MCP["frontier-mcp (:9920 Streamable HTTP + stdio · Read-Only + 429 Guard)"]
 
     Client <-->|"TLS 1.3 / H2 / QUIC"| Transit
     Transit <--> Nft
@@ -49,6 +51,8 @@ flowchart LR
     Analytics -->|"PUT /playbook & /neural-model (Ensembles + Int8 Seqlock)"| NFQ
     Web <-->|":9104"| NFQ
     Web <-->|":9910 (Query-Driven)"| Analytics
+    MCP -->|"GET :9104 (Read-Only)"| NFQ
+    MCP -->|"GET + POST /query :9910 (Read-Only)"| Analytics
 ```
 
 ### `nftables` Chain Pipeline (`src/nft.rs`)
@@ -117,11 +121,12 @@ Frontier cleanly separates fast local subnet reflex from long-horizon cross-carr
 
 ---
 
-## 5. Quality, Security & Test Coverage Audit (`v1.2.0`)
+## 5. Quality, Security & Test Coverage Audit (`v1.2.1`)
 
-- **Formatting & Strict Clippy (`-D warnings`)**: **`0` warnings** across all three Rust crates (`frontier`, `frontier-analytics`, `frontier-web`), validated `node --check static/app.js`, 100% `EN`/`RU` i18n key parity, 4-tier RBAC (`admin` / `editor` / `viewer` / `none`) + SSRF/PROXY/OIDC hardening, and valid Grafana dashboard JSON schema.
+- **Formatting & Strict Clippy (`-D warnings`)**: **`0` warnings** across all four Rust crates (`frontier`, `frontier-analytics`, `frontier-web`, `frontier-mcp`), validated `node --check static/app.js`, 100% `EN`/`RU` i18n key parity, 4-tier RBAC (`admin` / `editor` / `viewer` / `none`) + SSRF/PROXY/OIDC hardening, MCP progressive IP lockout (`HTTP 429` + `Retry-After`), Softmax Canary 6-hybrid anti-monoculture balancing, and valid Grafana dashboard JSON schema.
 - **Hot-Path Zero-Alloc Benchmark (`tests/zero_alloc_and_perf.rs`, `--release`)**: strictly **`0` heap allocations** on the packet processing path.
 - **Automated Line Coverage (`cargo llvm-cov --summary-only --fail-under-lines 90`)**:
-  - **`frontier`**: **`>= 91.6%` Lines**
-  - **`frontier-analytics`**: **`>= 90.8%` Lines**
-  - **`frontier-web`**: **`>= 90.6%` Lines**
+  - **`frontier`**: **`>= 91.3%` Lines**
+  - **`frontier-analytics`**: **`>= 91.4%` Lines**
+  - **`frontier-mcp`**: **`>= 91.1%` Lines**
+  - **`frontier-web`**: **`>= 90.8%` Lines**

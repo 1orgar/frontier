@@ -167,6 +167,49 @@ services:
         max-size: "10m"
         max-file: "3"
 
+  frontier-mcp:
+    build:
+      context: ../frontier-mcp
+      dockerfile: Dockerfile
+    image: frontier-mcp:latest
+    container_name: frontier-mcp
+    restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    ports:
+      # Bound to localhost by default (expose on WireGuard/Tailscale IP or reverse proxy)
+      - "127.0.0.1:9920:9920"
+    environment:
+      FRONTIER_MCP_LISTEN: "0.0.0.0:9920"
+      FRONTIER_MCP_TOKEN: "${FRONTIER_MCP_TOKEN:-${FRONTIER_API_TOKEN}}"
+      FRONTIER_MCP_AUTH_MAX_FAILURES: "${FRONTIER_MCP_AUTH_MAX_FAILURES:-5}"
+      FRONTIER_MCP_AUTH_WINDOW_SECS: "${FRONTIER_MCP_AUTH_WINDOW_SECS:-60}"
+      FRONTIER_MCP_AUTH_BAN_SECS: "${FRONTIER_MCP_AUTH_BAN_SECS:-900}"
+      FRONTIER_MCP_TRUSTED_PROXIES: "${FRONTIER_MCP_TRUSTED_PROXIES:-}"
+      FRONTIER_API_URL: "http://172.28.0.10:9104"
+      FRONTIER_API_TOKEN: "${FRONTIER_API_TOKEN}"
+      FRONTIER_ANALYTICS_URL: "${FRONTIER_ANALYTICS_URL:-http://172.28.0.13:9910}"
+      FRONTIER_ANALYTICS_TOKEN: "${FRONTIER_API_TOKEN}"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9920/healthz"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+    networks:
+      frontier_net:
+        ipv4_address: 172.28.0.14
+    depends_on:
+      - frontier
+      - frontier-analytics
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
 networks:
   frontier_net:
     driver: bridge

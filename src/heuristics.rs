@@ -2216,13 +2216,22 @@ impl HeuristicsEngine {
             && let Some(ref rule) = pb_match
             && rule.ensemble_len > 0
         {
-            // Canary exploration budget (`1..=25%`) picks highest-ML-logit unvetoed profile outside primary leader
+            // Softmax / Boltzmann Canary exploration (`1..=25%`) over physically valid profiles
+            // outside the entire active Top-3 ensemble (prevents single-hybrid winner-take-all collapse!)
+            let count = (rule.ensemble_len as usize).min(3);
             if rule.canary_pct > 0 && ((nonce % 100) as u8) < rule.canary_pct && all_twelve_open {
-                let primary_pid = rule.ensemble_profiles[0].preset_id();
-                let mut best_canary = None;
-                let mut best_logit = i32::MIN;
+                let mut adj_logits = [i32::MIN; NUM_PROFILES];
+                let mut max_logit = i32::MIN;
                 for (idx, &logit) in ml.profile_logits.iter().enumerate().take(NUM_PROFILES) {
-                    if idx as u8 == primary_pid {
+                    if logit <= -1_000 {
+                        continue; // Hard physical incompatibility (e.g. PAWS without TSopt or OOO on PEP)
+                    }
+                    let in_active_ensemble = rule
+                        .ensemble_profiles
+                        .iter()
+                        .take(count)
+                        .any(|ep| ep.preset_id() == idx as u8);
+                    if in_active_ensemble {
                         continue;
                     }
                     let cand = HybridProfile::from_profile_index(idx);
@@ -2232,23 +2241,51 @@ impl HeuristicsEngine {
                     {
                         continue;
                     }
-                    if logit > best_logit {
-                        best_logit = logit;
-                        best_canary = Some(cand);
+                    // Subtle +18 exploration affinity ensures all 6 4-phase hybrids get probed evenly
+                    let adj = logit.saturating_add(if idx >= NUM_STRATEGIES { 18 } else { 0 });
+                    adj_logits[idx] = adj;
+                    if adj > max_logit {
+                        max_logit = adj;
                     }
                 }
-                if let Some(c) = best_canary {
-                    neural
-                        .ensemble_rotations_total
-                        .fetch_add(1, Ordering::Relaxed);
-                    return finish(c);
+                if max_logit > i32::MIN {
+                    let mut weights = [0u32; NUM_PROFILES];
+                    let mut canary_total_w = 0u32;
+                    for idx in 0..NUM_PROFILES {
+                        let l = adj_logits[idx];
+                        if l == i32::MIN {
+                            continue;
+                        }
+                        let w = (l - max_logit + 96).max(12) as u32;
+                        weights[idx] = w;
+                        canary_total_w = canary_total_w.saturating_add(w);
+                    }
+                    if canary_total_w > 0 {
+                        let mut ticket = ((nonce >> 24) as u32) % canary_total_w;
+                        let mut picked = None;
+                        for (idx, &w) in weights.iter().enumerate() {
+                            if w == 0 {
+                                continue;
+                            }
+                            if ticket < w {
+                                picked = Some(HybridProfile::from_profile_index(idx));
+                                break;
+                            }
+                            ticket -= w;
+                        }
+                        if let Some(c) = picked {
+                            neural
+                                .ensemble_rotations_total
+                                .fetch_add(1, Ordering::Relaxed);
+                            return finish(c);
+                        }
+                    }
                 }
             }
 
             // Soft-Failover + ML Socket Context reweighting over Ensemble slots (`0` heap allocs)
             let mut eff_w = [0u32; 3];
             let mut total_w = 0u32;
-            let count = (rule.ensemble_len as usize).min(3);
             for (i, slot_w) in eff_w.iter_mut().enumerate().take(count) {
                 let hp = rule.ensemble_profiles[i];
                 let prim = hp.primary_strategy() as u8;

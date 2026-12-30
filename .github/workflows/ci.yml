@@ -32,6 +32,7 @@ jobs:
             . -> target
             frontier-web -> target
             frontier-analytics -> target
+            frontier-mcp -> target
 
       - name: Check Rust formatting (frontier)
         run: cargo fmt --all -- --check
@@ -44,6 +45,10 @@ jobs:
         working-directory: frontier-analytics
         run: cargo fmt --all -- --check
 
+      - name: Check Rust formatting (frontier-mcp)
+        working-directory: frontier-mcp
+        run: cargo fmt --all -- --check
+
       - name: Run Clippy strict lints (frontier)
         run: cargo clippy --all-targets -- -D warnings
 
@@ -53,6 +58,10 @@ jobs:
 
       - name: Run Clippy strict lints (frontier-analytics)
         working-directory: frontier-analytics
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run Clippy strict lints (frontier-mcp)
+        working-directory: frontier-mcp
         run: cargo clippy --all-targets -- -D warnings
 
       - name: Validate Web UI JS & Grafana JSON schema
@@ -82,6 +91,7 @@ jobs:
             . -> target
             frontier-web -> target
             frontier-analytics -> target
+            frontier-mcp -> target
 
       - name: Run release tests & 0-heap-alloc hot-path benchmark (frontier)
         run: cargo test --release
@@ -94,6 +104,10 @@ jobs:
         working-directory: frontier-analytics
         run: cargo test --release
 
+      - name: Run release tests (frontier-mcp)
+        working-directory: frontier-mcp
+        run: cargo test --release
+
       - name: Enforce >= 90% line coverage gate (frontier)
         run: cargo llvm-cov --summary-only --fail-under-lines 90
 
@@ -103,6 +117,10 @@ jobs:
 
       - name: Enforce >= 90% line coverage gate (frontier-analytics)
         working-directory: frontier-analytics
+        run: cargo llvm-cov --summary-only --fail-under-lines 90
+
+      - name: Enforce >= 90% line coverage gate (frontier-mcp)
+        working-directory: frontier-mcp
         run: cargo llvm-cov --summary-only --fail-under-lines 90
 
   docker-build:
@@ -145,3 +163,13 @@ jobs:
           tags: frontier-analytics:ci
           cache-from: type=gha,scope=frontier-analytics
           cache-to: type=gha,mode=max,scope=frontier-analytics
+
+      - name: Build frontier-mcp:ci image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./frontier-mcp
+          file: ./frontier-mcp/Dockerfile
+          push: false
+          tags: frontier-mcp:ci
+          cache-from: type=gha,scope=frontier-mcp
+          cache-to: type=gha,mode=max,scope=frontier-mcp

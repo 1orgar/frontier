@@ -85,12 +85,12 @@ impl QuantizedModelBundle {
         let mut b_out = [0i16; NEURAL_TOTAL_OUTPUTS];
 
         let base_priors: [i16; NUM_PROFILES] = [
-            -20, 10, -10, 24, 38, 30, 34, 22, 24, 26, 36, 28, 34, 36, 40, 32, 34, 30,
+            -20, 10, -10, 24, 38, 30, 34, 22, 24, 26, 36, 28, 35, 36, 36, 36, 36, 35,
         ];
         b_out[..NUM_PROFILES].copy_from_slice(&base_priors);
 
         for &paws_idx in &[6usize, 14, 15, 17] {
-            w_lin[paws_idx][1] = 28;
+            w_lin[paws_idx][1] = 26;
         }
         for &pep_idx in &[11usize, 12, 17] {
             w_lin[pep_idx][3] = 24;
@@ -100,9 +100,9 @@ impl QuantizedModelBundle {
             w_lin[ix_idx][4] = 26;
             w_lin[ix_idx][15] = 40;
         }
-        for &morph_idx in &[4usize, 5, 10, 12, 13, 14] {
+        for &morph_idx in &[4usize, 5, 10, 12, 13, 14, 15, 16, 17] {
             w_lin[morph_idx][10] = 14;
-            w_lin[morph_idx][14] = 26;
+            w_lin[morph_idx][14] = 24;
         }
 
         w_hid[0][4] = 32;
@@ -121,8 +121,21 @@ impl QuantizedModelBundle {
         w_hid[2][1] = 24;
         w_hid[2][10] = 24;
         w_hid[2][14] = 24;
-        w_out[14][2] = 26;
-        w_out[10][2] = 20;
+        w_out[14][2] = 18;
+        w_out[15][2] = 18;
+        w_out[16][2] = 18;
+        w_out[17][2] = 16;
+        w_out[10][2] = 18;
+
+        w_hid[3][1] = 24;
+        w_hid[3][12] = 28;
+        w_out[15][3] = 22;
+        w_out[17][3] = 18;
+
+        w_hid[4][1] = -28;
+        w_hid[4][10] = 28;
+        w_out[16][4] = 24;
+        w_out[13][4] = 18;
 
         w_lin[18][3] = 18;
         w_lin[18][13] = 24;
@@ -487,6 +500,31 @@ pub fn train_quantized_neural_model(
                 b_out[23] = (b_out[23] + lr * 3.0).clamp(-64.0, 64.0);
             }
         }
+    }
+
+    // Anti-monoculture bias regularization: prevent high-volume traffic from inflating `b_out` to +150,
+    // pull back over-concentrated profiles (`share_pct > 12%`), and grant UCB optimism to under-sampled unfailed hybrids!
+    let mut fail_counts = [0u64; NUM_PROFILES];
+    for &(ev, _) in &filtered {
+        if is_effective_failure_event(ev)
+            && let Some(p_idx) = profile_index_from_name(&ev.strategy)
+        {
+            fail_counts[p_idx] += 1;
+        }
+    }
+    for i in 0..NUM_PROFILES {
+        let drift = (b_out[i] - prior_b_out[i]).clamp(-36.0, 28.0);
+        let mut reg_b = prior_b_out[i] + drift;
+        if trained_samples >= 40 {
+            let share = profile_rows[i].share_pct as f32;
+            let samples = profile_rows[i].samples;
+            if share > 12.0 {
+                reg_b -= ((share - 12.0) * 0.85).min(16.0);
+            } else if i >= 12 && samples < 12 && fail_counts[i] == 0 {
+                reg_b += 8.0;
+            }
+        }
+        b_out[i] = reg_b;
     }
 
     let next_ver = prev_version.max(1).saturating_add(1);

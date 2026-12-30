@@ -1,6 +1,7 @@
 /target
 /frontier-web/target
 /frontier-analytics/target
+/frontier-mcp/target
 .DS_Store
 *.zip
 *.profraw

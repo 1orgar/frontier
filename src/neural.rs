@@ -276,19 +276,19 @@ impl QuantizedModelBundle {
             26,  // 9: ccs_ack_gate
             36,  // 10: jitter_frame_morph
             28,  // 11: inorder_record_step
-            34,  // 12: hybrid_pep_morph (Inorder + PrimeJitterMorph)
+            35,  // 12: hybrid_pep_morph (Inorder + PrimeJitterMorph)
             36,  // 13: hybrid_ix_guillotine (WinCascade + Guillotine + NoDecoy + JitterMorph)
-            40,  // 14: hybrid_cpe_shield (WideGate + Guillotine + PAWS + JitterMorph)
-            32,  // 15: hybrid_cascade_paws (WinCascade + CcsGate + PAWS + Checkerboard)
-            34,  // 16: hybrid_stealth_h2 (MultiSlice + Guillotine + BoundedTtl + Checkerboard)
-            30,  // 17: hybrid_inorder_gate (WinCascade + InorderStep + PAWS + InorderMorph)
+            36,  // 14: hybrid_cpe_shield (WideGate + Guillotine + PAWS + JitterMorph)
+            36,  // 15: hybrid_cascade_paws (WinCascade + CcsGate + PAWS + Checkerboard)
+            36,  // 16: hybrid_stealth_h2 (MultiSlice + Guillotine + BoundedTtl + Checkerboard)
+            35,  // 17: hybrid_inorder_gate (WinCascade + InorderStep + PAWS + InorderMorph)
         ];
         b_out[..NUM_PROFILES].copy_from_slice(&base_priors);
 
         // Linear skip-connection physics (`f1` = has_tsopt, `f3` = carrier_proxy_ttl, `f4` = short_ix,
         // `f5` = rtt, `f10` = h2_alpn, `f13` = pep_mode, `f14` = boost_128k, `f15` = decoy_suppressed)
         for &paws_idx in &[6usize, 14, 15, 17] {
-            w_lin[paws_idx][1] = 28; // requires TSopt
+            w_lin[paws_idx][1] = 26; // requires TSopt
         }
         for &pep_idx in &[11usize, 12, 17] {
             w_lin[pep_idx][3] = 24;
@@ -298,9 +298,9 @@ impl QuantizedModelBundle {
             w_lin[ix_idx][4] = 26;
             w_lin[ix_idx][15] = 40;
         }
-        for &morph_idx in &[4usize, 5, 10, 12, 13, 14] {
+        for &morph_idx in &[4usize, 5, 10, 12, 13, 14, 15, 16, 17] {
             w_lin[morph_idx][10] = 14;
-            w_lin[morph_idx][14] = 26;
+            w_lin[morph_idx][14] = 24;
         }
 
         // Non-linear hidden neurons capturing cross-feature interactions (`ReLU`)
@@ -319,12 +319,27 @@ impl QuantizedModelBundle {
         w_out[11][1] = 24; // boosts `inorder_record_step`
         w_out[0][1] = -28; // suppresses SACK single_hole
 
-        // Neuron 2: `TSopt present AND H2 stream AND 128K boost` -> prime core shield
+        // Neuron 2: `TSopt present AND H2 stream AND 128K boost` -> balanced across all PAWS/H2 hybrids
         w_hid[2][1] = 24;
         w_hid[2][10] = 24;
         w_hid[2][14] = 24;
-        w_out[14][2] = 26; // `hybrid_cpe_shield`
-        w_out[10][2] = 20; // `jitter_frame_morph`
+        w_out[14][2] = 18; // `hybrid_cpe_shield`
+        w_out[15][2] = 18; // `hybrid_cascade_paws`
+        w_out[16][2] = 18; // `hybrid_stealth_h2`
+        w_out[17][2] = 16; // `hybrid_inorder_gate`
+        w_out[10][2] = 18; // `jitter_frame_morph`
+
+        // Neuron 3: `Active injector / stateful regime (f12 > 0) AND TSopt (f1 > 0)` -> ACK-gated PAWS hybrids
+        w_hid[3][1] = 24;
+        w_hid[3][12] = 28;
+        w_out[15][3] = 22; // `hybrid_cascade_paws`
+        w_out[17][3] = 18; // `hybrid_inorder_gate`
+
+        // Neuron 4: `Windows / no-TSopt (f1 < 0) AND H2 stream (f10 > 0)` -> TSopt-free 4-phase hybrids
+        w_hid[4][1] = -28;
+        w_hid[4][10] = 28;
+        w_out[16][4] = 24; // `hybrid_stealth_h2` (BoundedTtl, works without TSopt!)
+        w_out[13][4] = 18; // `hybrid_ix_guillotine` (NoDecoy, works without TSopt!)
 
         // Knob outputs (`18..24`):
         // 18: synack_win_delta (boosted on high RTT / narrow wscale / PEP)

@@ -1,4 +1,4 @@
-# Технический доклад: Архитектура защиты периметра, 18-профильной гибридной устойчивости к транзитным узлам, Zero-Alloc Int8 ML и ретроспективной аналитики — Frontier v1.2.0
+# Технический доклад: Архитектура защиты периметра, 18-профильной гибридной устойчивости к транзитным узлам, Zero-Alloc Int8 ML, Read-Only MCP-аналитики и ClickHouse — Frontier v1.2.1
 
 > **Язык:** [English](FRONTIER_REPORT.md) · **Русский**
 
@@ -17,12 +17,13 @@
 
 ---
 
-## 1. Трёхсервисная топология и перехват в ядре Linux
+## 1. Четырёхсервисная топология и перехват в ядре Linux
 
-Стек разделён на три изолированных контейнера с минимальными привилегиями (`read_only: true`, `no-new-privileges:true`, `cap_drop: ALL`):
+Стек разделён на четыре изолированных контейнера с минимальными привилегиями (`read_only: true`, `no-new-privileges:true`, `cap_drop: ALL`):
 - **`frontier`** работает в едином сетевом неймспейсе с HAProxy (`network_mode: "service:haproxy"`, только `CAP_NET_ADMIN` и `CAP_NET_RAW`), управляет собственной таблицей `table ip/ip6 frontier` (никогда не вызывая `flush ruleset`) и пишет атомарно ротируемые сегменты `seg-*.jsonl` / `dec-*.jsonl`.
-- **`frontier-analytics`** (`0` Linux capabilities) по `High-Water Mark` читает только запечатанные сегменты, обогащает IP через локальные базы MaxMind `.mmdb` (`ASN`, `Country`, родительский `BGP`-супернет), загружает блоки в **ClickHouse (`:9000` Native TCP)**, декодирует режимы провайдеров `HMM + Viterbi`, формирует 3-уровневый ансамблевый `playbook.json` и регламентно переобучает `Int8`-нейросеть (`neural-model.json`).
+- **`frontier-analytics`** (`0` Linux capabilities) по `High-Water Mark` читает только запечатанные сегменты, обогащает IP через локальные базы MaxMind `.mmdb` (`ASN`, `Country`, родительский `BGP`-супернет), загружает блоки в **ClickHouse (`:9000` Native TCP)**, декодирует режимы провайдеров `HMM + Viterbi`, формирует 3-уровневый ансамблевый `playbook.json` (с FNV-1a ротацией гибридных компаньонов по независимым `ASN` и обязательной инъекцией профильного гибрида режима Витерби) и регламентно переобучает антимонокультурно регуляризованную `Int8`-нейросеть (`neural-model.json`).
 - **`frontier-web`** (`0` Linux capabilities) выступает защищённым **OIDC (PKCE S256) / HS256 JWT + 4-уровневым RBAC (`admin` / `editor` / `viewer` / `none`)** BFF-контроллером со 100% оффлайн `.mmdb` GeoIP (`mtime` hot-reload), `SSE`-стримом и автовыбором локали `EN` / `RU` по региону браузера (`EN` по умолчанию).
+- **`frontier-mcp`** (`0` Linux capabilities) предоставляет строго **Read-Only** сервис Model Context Protocol (`Streamable HTTP` `POST /mcp` на `:9920` + `--stdio`): 6 `readOnlyHint: true` инструментов, 3 промпта, 2 ресурса, автоотделение абонентского `Win-Rate` от шума сканеров, расчёт дельт между проверками и прогрессивная блокировка IP при подборе токена (`AuthBruteForceGuard`, `HTTP 429` + `Retry-After`).
 
 ```mermaid
 flowchart LR
@@ -36,6 +37,7 @@ flowchart LR
     Analytics["frontier-analytics (:9910 · HWM + Viterbi + Int8 Trainer)"]
     CH["ClickHouse (:9000 Native TCP + Hourly Rollup)"]
     Web["frontier-web (:9900 · OIDC PKCE + 4-Tier RBAC + SSE · EN/RU)"]
+    MCP["frontier-mcp (:9920 Streamable HTTP + stdio · Read-Only + 429 Guard)"]
 
     Client <-->|"TLS 1.3 / H2 / QUIC"| Transit
     Transit <--> Nft
@@ -49,6 +51,8 @@ flowchart LR
     Analytics -->|"PUT /playbook & /neural-model (Ансамбли + Int8 Seqlock)"| NFQ
     Web <-->|":9104"| NFQ
     Web <-->|":9910 (Query-Driven)"| Analytics
+    MCP -->|"GET :9104 (Read-Only)"| NFQ
+    MCP -->|"GET + POST /query :9910 (Read-Only)"| Analytics
 ```
 
 ### Конвейер цепочек `nftables` (`src/nft.rs`)
@@ -117,11 +121,12 @@ flowchart LR
 
 ---
 
-## 5. Итоговый аудит качества, безопасности и покрытия (`v1.2.0`)
+## 5. Итоговый аудит качества, безопасности и покрытия (`v1.2.1`)
 
-- **Форматирование и строгий Clippy (`-D warnings`)**: **`0` предупреждений** во всех трёх крейтах (`frontier`, `frontier-analytics`, `frontier-web`), проверены `node --check static/app.js`, 100% полнота словарей локализации `EN`/`RU`, 4-уровневый RBAC (`admin` / `editor` / `viewer` / `none`), защита от SSRF/PROXY/OIDC-спуфинга и JSON-схема дашборда Grafana.
+- **Форматирование и строгий Clippy (`-D warnings`)**: **`0` предупреждений** во всех четырёх крейтах (`frontier`, `frontier-analytics`, `frontier-web`, `frontier-mcp`), проверены `node --check static/app.js`, 100% полнота словарей локализации `EN`/`RU`, 4-уровневый RBAC (`admin` / `editor` / `viewer` / `none`), защита от SSRF/PROXY/OIDC-спуфинга, прогрессивная блокировка брутфорса MCP (`HTTP 429` + `Retry-After`), Softmax Canary балансировка 6 гибридов и JSON-схема дашборда Grafana.
 - **Hot-Path Zero-Alloc бенчмарк (`tests/zero_alloc_and_perf.rs`, `--release`)**: строго **`0` аллокаций в куче** на пакетном тракте.
 - **Покрытие кода тестами (`cargo llvm-cov --summary-only --fail-under-lines 90`)**:
-  - **`frontier`**: **`>= 91.6%` Lines**
-  - **`frontier-analytics`**: **`>= 90.8%` Lines**
-  - **`frontier-web`**: **`>= 90.6%` Lines**
+  - **`frontier`**: **`>= 91.3%` Lines**
+  - **`frontier-analytics`**: **`>= 91.4%` Lines**
+  - **`frontier-mcp`**: **`>= 91.1%` Lines**
+  - **`frontier-web`**: **`>= 90.8%` Lines**
