@@ -3933,11 +3933,18 @@ observability:
           Array.isArray(w.affected_asns) ? w.affected_asns.length : 0,
           Array.isArray(w.affected_bgp_prefixes) ? w.affected_bgp_prefixes.length : 0
         );
+        const carriersTxt = Array.isArray(w.affected_carriers) && w.affected_carriers.length > 0
+          ? w.affected_carriers.join(", ")
+          : "";
+        const bgpsTxt = Array.isArray(w.affected_bgp_prefixes) && w.affected_bgp_prefixes.length > 0
+          ? `BGP: ${w.affected_bgp_prefixes.join(", ")}`
+          : "";
+        const evTxt = [carriersTxt, bgpsTxt].filter(Boolean).join(" · ") || w.evidence || "";
+        const winHint = w.min_synack_win ? ` · min SYN+ACK >= ${w.min_synack_win} B` : "";
+        const boostHint = w.force_128k_boost ? " · 128K Boost" : "";
         return `<div class="pattern-card ${sevClass}">
           <div class="pattern-head">
-            <span class="tag ${tagClass}">CROSS-ASN WAVE · ${esc(w.signature_kind || "WAVE")} · ${
-          w.confidence_pct || 0
-        }%</span>
+            <span class="tag ${tagClass}">CROSS-ASN WAVE · ${esc(w.signature_kind || "WAVE")}</span>
             <span class="muted">${esc(
               tr(
                 `${fmtInt(w.total_events || 0)} events · scopes: ${fmtInt(scopeCnt)}`,
@@ -3945,12 +3952,13 @@ observability:
               )
             )}</span>
           </div>
-          <div class="pattern-title">${esc(w.title || w.signature_key || "—")}</div>
-          <div class="pattern-evidence">${esc(w.evidence || "")}</div>
+          <div class="pattern-title">${esc(w.summary || w.title || w.signature_key || "—")}</div>
+          <div class="pattern-evidence">${esc(evTxt)}</div>
           <div class="pattern-rec">${esc(
             tr("Immunization Profile: ", "Профиль иммунизации: ") +
               (w.recommended_profile || "—") +
-              (w.recommendation ? ` — ${w.recommendation}` : "")
+              winHint +
+              boostHint
           )}</div>
         </div>`;
       })
@@ -4255,8 +4263,12 @@ observability:
       liveNeural.etc_mimicry_score_pct ??
       94;
     const mPsd = adv.psd_entropy_score_pct ?? 95;
-    const mDrift = adv.temporal_drift_score_pct ?? 92;
-    const mHhi = ml.monoculture_hhi_pct ?? adv.monoculture_risk_pct ?? 0;
+    const mDrift =
+      adv.temporal_drift_score_pct ??
+      (typeof adv.temporal_autocorr_risk_pct === "number"
+        ? Math.max(0, 100 - adv.temporal_autocorr_risk_pct)
+        : 95);
+    const mHhi = ml.monoculture_hhi_pct ?? adv.overall_leakage_risk_pct ?? 0;
     const mWaves = Array.isArray(corr.waves) ? corr.waves.length : 0;
     const mInfs = liveNeural.inferences_total || 0;
     const mRots = liveNeural.ensemble_rotations_total || 0;
