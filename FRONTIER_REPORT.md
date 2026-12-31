@@ -25,6 +25,8 @@ The stack runs as four isolated least-privilege containers (`read_only: true`, `
 - **`frontier-web`** (`0` Linux capabilities) serves as an **OIDC (PKCE S256) / HS256 JWT + 4-Tier RBAC (`admin` / `editor` / `viewer` / `none`)** BFF control console with 100% offline `.mmdb` GeoIP (`mtime` hot-reload), live `SSE` telemetry, and automatic browser-region `EN`/`RU` localization (`EN` default).
 - **`frontier-mcp`** (`0` Linux capabilities) serves a strictly **Read-Only** Model Context Protocol (`Streamable HTTP` `POST /mcp` on `:9920` + `--stdio`) telemetry and intelligence server (9 `readOnlyHint: true` tools including automated carrier root-cause diagnosis & timeline spike detection, 4 prompts, 3 resources, Subscriber-vs-Scanner Win-Rate separation, check-to-check deltas, and `AuthBruteForceGuard` `HTTP 429` progressive lockout).
 
+![Frontier v1.3.2 System Component Topology & Hot Packet Pipeline](docs/assets/arch-01-system-topology.png)
+
 ```mermaid
 flowchart LR
     Client["Client (Browser / iOS / Android / Desktop)"]
@@ -68,6 +70,8 @@ flowchart LR
 
 ## 2. 24 L3/L4 Traffic Shaping Profiles (`S1–S12` + 4 Anchors + 8 Generative 4-Phase Hybrids), `Int8 ML` & Causal Escalation DAG
 
+![Frontier v1.3.2 Online Int8 NeuralEngine & 8-Slot Hybrid Synthesis](docs/assets/arch-02-ml-neural-engine.png)
+
 `src/polymorph.rs` implements 12 orthogonal base profiles (`S1–S12`) and decomposes transport shaping into 4 independent protocol phases (`HybridProfile(u32)`: `Phase I Inbound SYN+ACK/ClientHello`, `Phase II ServerHello + CCS`, `Phase III Decoy/Control`, `Phase IV Post-Handshake 24..128 KiB Burst`) yielding `4` topological static anchors (`hybrid_pep_morph`, `hybrid_ix_guillotine`, `hybrid_bng_wide_psd`, `hybrid_pep_psd`) plus `8` dynamically evolved **Generative 4-Phase Hybrids (`gen_<p1>_<p2>_<d>_<p4>`)** governed by Champion/Challenger Wilson-LCB elitism, lossless **`PsdHistogramMorph` (`psd`)** trimodal CDN/HTTP-2 packet-size distribution shaping, **`InorderJitterMorph` (`ijm`)** strictly ascending `TCP SEQ` prime-length morphing, dual-plane **Temporal Drift** (inter-flow Weyl drift + intra-flow `16 KiB` epoch rotation), and per-socket `MicroKnobs(u64)` scored in `< 120 ns` by `src/neural.rs` (`Int8 Residual MLP`, 4-bank lock-free atomic `seqlock`, `0` `unsafe`, `0` heap allocations):
 - **Foundational Out-of-Order & SACK Profiles (`S1–S4`)**: `single_hole`, `disorder_reverse`, `dual_hole`, `multi_slice`.
 - **Structural TLS Record & Timing Profiles (`S5–S8`)**:
@@ -92,6 +96,10 @@ When a transport failure detector fires, the engine applies a 6-hour `u16` bitma
 ---
 
 ## 3. Dual-Loop Self-Learning: Kernel Reflex (`dec`) & 3-Level Cross-ASN Playbook
+
+![Frontier v1.3.2 Regional Carrier Regime Decoder (HMM + Viterbi)](docs/assets/arch-03-hmm-viterbi.png)
+
+![Frontier v1.3.2 Analytics, Cross-ASN Waves & 3-Level Playbook](docs/assets/arch-04-analytics-playbook.png)
 
 Frontier cleanly separates fast local subnet reflex from long-horizon cross-carrier ClickHouse synthesis:
 

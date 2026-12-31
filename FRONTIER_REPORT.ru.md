@@ -25,6 +25,8 @@
 - **`frontier-web`** (`0` Linux capabilities) выступает защищённым **OIDC (PKCE S256) / HS256 JWT + 4-уровневым RBAC (`admin` / `editor` / `viewer` / `none`)** BFF-контроллером со 100% оффлайн `.mmdb` GeoIP (`mtime` hot-reload), `SSE`-стримом и автовыбором локали `EN` / `RU` по региону браузера (`EN` по умолчанию).
 - **`frontier-mcp`** (`0` Linux capabilities) предоставляет строго **Read-Only** сервис Model Context Protocol (`Streamable HTTP` `POST /mcp` на `:9920` + `--stdio`): 9 `readOnlyHint: true` инструментов (включая автоматический root-cause анализ инцидентов и таймлайн деградаций), 4 промпта, 3 ресурса, автоотделение абонентского `Win-Rate` от шума сканеров, расчёт дельт между проверками и прогрессивная блокировка IP при подборе токена (`AuthBruteForceGuard`, `HTTP 429` + `Retry-After`).
 
+![Общая топология компонентов и пакетный тракт Frontier v1.3.2](docs/assets/arch-01-system-topology.ru.png)
+
 ```mermaid
 flowchart LR
     Client["Клиент (Браузер / iOS / Android / Desktop)"]
@@ -68,6 +70,8 @@ flowchart LR
 
 ## 2. 24 профиля шейпинга L3/L4 (`S1–S12` + 4 якоря + 8 генеративных 4-фазных гибридов), `Int8 ML` и граф каузальной эскалации
 
+![Онлайн-нейросеть Int8 NeuralEngine и синтез 8 гибридов](docs/assets/arch-02-ml-neural-engine.ru.png)
+
 В `src/polymorph.rs` реализовано 12 ортогональных базовых профилей (`S1–S12`) и 4-фазная композитная декомпозиция тракта (`HybridProfile(u32)`: `Фаза I Inbound SYN+ACK/ClientHello`, `Фаза II ServerHello + CCS`, `Фаза III Decoy/Control`, `Фаза IV Post-Handshake 24..128 КиБ`), объединяющая `4` топологических статических якоря (`hybrid_pep_morph`, `hybrid_ix_guillotine`, `hybrid_bng_wide_psd`, `hybrid_pep_psd`) и `8` динамически порождаемых **генеративных 4-фазных гибридов (`gen_<p1>_<p2>_<d>_<p4>`)** с Champion/Challenger Wilson-LCB элитизмом, режим **`PsdHistogramMorph` (`psd`)** тримодального CDN/HTTP-2 шейпинга распределения размеров пакетов (`0` изменений AEAD-шифротекста), режим **`InorderJitterMorph` (`ijm`)** строго восходящего `TCP SEQ` для `Split-TCP PEP`, двухконтурный **Temporal Drift** (дрейф Вейля + смена эпох каждые `16 КиБ`) и динамические `MicroKnobs(u64)`, оцениваемые за `< 120 нс` в `src/neural.rs` (`Int8 Residual MLP`, 4-банковый lock-free `seqlock`, `0` `unsafe`, `0` аллокаций в куче):
 - **Базовые out-of-order и SACK-профили (`S1–S4`)**: `single_hole`, `disorder_reverse`, `dual_hole`, `multi_slice`.
 - **Структурные TLS- и тайминг-профили (`S5–S8`)**:
@@ -92,6 +96,10 @@ flowchart LR
 ---
 
 ## 3. Двухконтурное обучение: оперативный рефлекс (`dec`) и 3-уровневый Cross-ASN Playbook
+
+![Региональный декодер режимов операторов HMM + Viterbi](docs/assets/arch-03-hmm-viterbi.ru.png)
+
+![Конвейер аналитики, Кросс-ASN волн и 3-уровневого Playbook](docs/assets/arch-04-analytics-playbook.ru.png)
 
 Архитектура разделяет быстрый локальный контур в ядре и длинный межоператорский контур в ClickHouse:
 

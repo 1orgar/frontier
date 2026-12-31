@@ -12,6 +12,12 @@ Standalone headless retrospective analytics, **`HMM + Viterbi` regime decoder**,
 
 ## Core Architectural Principles
 
+![Frontier v1.3.2 Online Int8 NeuralEngine & 8-Slot Hybrid Synthesis](../docs/assets/arch-02-ml-neural-engine.png)
+
+![Frontier v1.3.2 Regional Carrier Regime Decoder (HMM + Viterbi)](../docs/assets/arch-03-hmm-viterbi.png)
+
+![Frontier v1.3.2 Analytics, Cross-ASN Waves & 3-Level Playbook](../docs/assets/arch-04-analytics-playbook.png)
+
 1. **Zero-Impact HWM Ingestion over Binary Native TCP (`:9000`, `klickhouse`) + `hourly_strategy_rollup`**:
    - Reads only atomically sealed `seg-*.jsonl` and `dec-*.jsonl` files from the shared `/var/lib/frontier` spool volume (never contending with the `frontier` packet daemon over `active.jsonl`).
    - Runs idempotent DDL schema migrations for `forensic_events`, `strategy_decisions`, `hourly_strategy_rollup` (`SummingMergeTree`), and `hourly_strategy_mv` on startup (`MergeTree`, `toYYYYMM(ts)` partitioning, retention TTLs, `knobs_digest UInt32`, and all 24 profiles).

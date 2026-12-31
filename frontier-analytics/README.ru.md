@@ -12,6 +12,12 @@
 
 ## Ключевые архитектурные принципы
 
+![Онлайн-нейросеть Int8 NeuralEngine и синтез 8 гибридов](../docs/assets/arch-02-ml-neural-engine.ru.png)
+
+![Региональный декодер режимов операторов HMM + Viterbi](../docs/assets/arch-03-hmm-viterbi.ru.png)
+
+![Конвейер аналитики, Кросс-ASN волн и 3-уровневого Playbook](../docs/assets/arch-04-analytics-playbook.ru.png)
+
 1. **Zero-Impact HWM загрузка по бинарному Native TCP (`:9000`, `klickhouse`) + `hourly_strategy_rollup`**:
    - Читает только атомарно закрытые сегменты `seg-*.jsonl` и `dec-*.jsonl` из общего тома `/var/lib/frontier` (никогда не конкурируя с ядром `frontier` за `active.jsonl`).
    - При старте автоматически выполняет идемпотентные DDL-миграции таблиц `forensic_events`, `strategy_decisions`, `hourly_strategy_rollup` (`SummingMergeTree`) и `hourly_strategy_mv` (`MergeTree`, партиционирование `toYYYYMM(ts)`, TTL хранения, `knobs_digest UInt32` и все 24 профиля).

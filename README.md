@@ -34,6 +34,22 @@ The stack is composed of four isolated pure-Rust microservices:
 
 ---
 
+## System Architecture & Intelligence Pipelines (`v1.3.2`)
+
+### 1. Component Topology & Hot Packet Data-Plane
+![Frontier v1.3.2 System Component Topology & Hot Packet Pipeline](docs/assets/arch-01-system-topology.png)
+
+### 2. Online `Int8 Residual NeuralEngine` & 8-Slot Generative Hybrid Loop
+![Frontier v1.3.2 Online Int8 NeuralEngine & 8-Slot Hybrid Synthesis](docs/assets/arch-02-ml-neural-engine.png)
+
+### 3. Regional Carrier Transit Regime Decoder (`HMM + Viterbi`)
+![Frontier v1.3.2 Regional Carrier Regime Decoder (HMM + Viterbi)](docs/assets/arch-03-hmm-viterbi.png)
+
+### 4. ClickHouse Analytics, Cross-ASN Waves & 3-Level `StrategyPlaybook`
+![Frontier v1.3.2 Analytics, Cross-ASN Waves & 3-Level Playbook](docs/assets/arch-04-analytics-playbook.png)
+
+---
+
 ## Management Console `frontier-web` (`v1.3.2`)
 
 | Node Overview, Real-Time Oscilloscope, 24 Profiles (`S1–S12 + 12 Hybrids`) & 24 Detectors (`H1–H24`) | Live Byte-Level Handshake Segmentation (`Packet X-Ray`) |
