@@ -321,7 +321,7 @@ pub fn decode_hybrid_formula(name: &str) -> Option<String> {
             "pc" => "S6: paced_checkerboard",
             "pt" => "S7: paws_teardown",
             "wc" => "S8: window_cascade",
-            "dm" => "S9: decoy_free_microslice",
+            "df" | "dm" => "S9: decoy_free_microslice",
             "cg" => "S10: ccs_ack_gate",
             "jm" => "S11: jitter_frame_morph",
             "ir" => "S12: inorder_record_step",
@@ -334,6 +334,14 @@ pub fn decode_hybrid_formula(name: &str) -> Option<String> {
         ),
         "hybrid_ix_guillotine" => Some(
             "S8: window_cascade -> S5: record_guillotine · NoDecoy · JitterFrameMorph (H14 Anchor)"
+                .into(),
+        ),
+        "hybrid_bng_wide_psd" => Some(
+            "S10: ccs_ack_gate -> S5: record_guillotine · NoDecoy · PsdHistogramMorph (Wide-BNG/PSD Anchor)"
+                .into(),
+        ),
+        "hybrid_pep_psd" => Some(
+            "S12: inorder_record_step -> S12 · NoDecoy · PsdHistogramMorph (H12 PEP/PSD Anchor)"
                 .into(),
         ),
         "hybrid_cpe_shield" => Some(
@@ -1586,7 +1594,7 @@ pub fn tool_compare_profiles(
     let mut md = String::with_capacity(2048);
     let _ = writeln!(
         md,
-        "### 18-Profile Physics & Reliability Comparison: {scope_label} (`{hours}h`{}, `{}` active profiles)",
+        "### 24-Profile Physics & Reliability Comparison: {scope_label} (`{hours}h`{}, `{}` active profiles)",
         os_filter
             .as_deref()
             .map(|o| format!(", OS `{o}`"))

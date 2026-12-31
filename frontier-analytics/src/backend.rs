@@ -81,7 +81,7 @@ struct ScopeAcc {
     w_ok: [f64; NUM_PROFILES],
     w_fail: [f64; NUM_PROFILES],
     raw_tries: [u64; NUM_PROFILES],
-    /// Exact stats for dynamically evolved `gen_<p1>_<p2>_<d>_<p4>` formulas outside the 4 seed `ALL_PROFILES[14..18]` slots.
+    /// Exact stats for dynamically evolved `gen_<p1>_<p2>_<d>_<p4>` formulas outside the 8 seed `ALL_PROFILES[16..24]` slots.
     custom_gen: HashMap<String, (f64, f64, u64)>,
 }
 
@@ -109,9 +109,15 @@ fn map_hybrid_to_base_strategy_idx(p_idx: usize) -> usize {
         0..=11 => p_idx,
         12 => 11, // hybrid_pep_morph -> inorder_record_step
         13 => 8,  // hybrid_ix_guillotine -> decoy_free_microslice
-        14 => 4,  // gen_cg_rg_fp_psd -> record_guillotine
-        15 => 4,  // gen_ms_rg_bt_psd -> record_guillotine
-        16 => 9,  // gen_wc_cg_fp_jm -> ccs_ack_gate
+        14 => 9,  // hybrid_bng_wide_psd -> ccs_ack_gate
+        15 => 11, // hybrid_pep_psd -> inorder_record_step
+        16 => 9,  // gen_cg_rg_fp_psd -> ccs_ack_gate
+        17 => 5,  // gen_pc_cg_fp_psd -> paced_checkerboard
+        18 => 3,  // gen_ms_rg_bt_psd -> multi_slice
+        19 => 10, // gen_pc_jm_bt_psd -> jitter_frame_morph
+        20 => 9,  // gen_cg_pc_nd_psd -> ccs_ack_gate
+        21 => 7,  // gen_wc_cg_fp_jm -> window_cascade
+        22 => 10, // gen_jm_dr_fp_psd -> jitter_frame_morph (PSD immune to ANTI_FREEZE_MASK)
         _ => 11,  // gen_wc_ir_fp_ijm -> inorder_record_step
     }
 }
@@ -200,7 +206,17 @@ impl ScopeAcc {
                 continue;
             }
             let base = parse_hybrid_4phase(slug)
-                .map(|p| p.server_hello.min(NUM_STRATEGIES - 1))
+                .map(|p| {
+                    if p.post_hs >= 12
+                        && (p.server_hello < 3 || p.server_hello == 4)
+                        && p.inbound >= 3
+                        && p.inbound != 4
+                    {
+                        p.inbound.min(NUM_STRATEGIES - 1)
+                    } else {
+                        p.server_hello.min(NUM_STRATEGIES - 1)
+                    }
+                })
                 .unwrap_or(4);
             let score = (wok + 0.75) / (wok + wfail * 2.0 + 1.25);
             if score > best_score {
@@ -252,23 +268,40 @@ impl ScopeAcc {
             scope_hash ^= b as u64;
             scope_hash = scope_hash.wrapping_mul(0x0100_0000_01b3);
         }
-        const TRANSPARENT_HYBRID_RING: [&str; 5] = [
-            "gen_ms_rg_bt_psd",
+        const TRANSPARENT_HYBRID_RING: [&str; 10] = [
+            "hybrid_bng_wide_psd",
             "gen_cg_rg_fp_psd",
+            "gen_pc_cg_fp_psd",
+            "gen_ms_rg_bt_psd",
+            "gen_pc_jm_bt_psd",
+            "gen_cg_pc_nd_psd",
             "gen_wc_cg_fp_jm",
+            "gen_jm_dr_fp_psd",
             "gen_wc_ir_fp_ijm",
             "hybrid_ix_guillotine",
         ];
+        const ETC_SHAPER_RING: [&str; 4] = [
+            "gen_cg_rg_fp_psd",
+            "hybrid_bng_wide_psd",
+            "gen_pc_cg_fp_psd",
+            "gen_ms_rg_bt_psd",
+        ];
         let companion = match inferred_regime {
-            "post_hs_etc_shaper" => {
+            "post_hs_etc_shaper" => ETC_SHAPER_RING[(scope_hash as usize) % ETC_SHAPER_RING.len()],
+            "split_tcp_pep" => {
                 if (scope_hash & 1) == 0 {
-                    "gen_cg_rg_fp_psd"
+                    "hybrid_pep_morph"
                 } else {
-                    "gen_ms_rg_bt_psd"
+                    "hybrid_pep_psd"
                 }
             }
-            "split_tcp_pep" => "hybrid_pep_morph",
-            "short_ix_no_decoy" => "hybrid_ix_guillotine",
+            "short_ix_no_decoy" => {
+                if (scope_hash & 1) == 0 {
+                    "hybrid_ix_guillotine"
+                } else {
+                    "hybrid_bng_wide_psd"
+                }
+            }
             _ => TRANSPARENT_HYBRID_RING[(scope_hash as usize) % TRANSPARENT_HYBRID_RING.len()],
         };
 

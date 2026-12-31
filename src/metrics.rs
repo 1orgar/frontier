@@ -7,7 +7,9 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 
 use crate::heuristics::DpiAnomalyKind;
-use crate::polymorph::{ALL_PROFILE_NAMES, ConcreteStrategy, HybridProfile, NUM_PROFILES};
+use crate::polymorph::{
+    ALL_PROFILE_NAMES, ConcreteStrategy, FIRST_GEN_SLOT, HybridProfile, NUM_GEN_SLOTS, NUM_PROFILES,
+};
 
 const LOG_RING_CAP: usize = 256;
 
@@ -101,7 +103,7 @@ pub struct LiveLogEntry {
 pub struct MetricsRegistry {
     boot_instant: Option<Instant>,
     log_ring: Mutex<LogRingInner>,
-    generative_slots: [AtomicU32; 4],
+    generative_slots: [AtomicU32; NUM_GEN_SLOTS],
     // Packet verdicts by direction
     pub in_accept: AtomicU64,
     pub in_altered: AtomicU64,
@@ -135,7 +137,7 @@ pub struct MetricsRegistry {
     pub raw_inject_ok: AtomicU64,
     pub raw_inject_err: AtomicU64,
 
-    // Profile selections across all 18 profiles (12 base strategies + 6 canonical 4-phase hybrids)
+    // Profile selections across all 24 profiles (12 base strategies + 4 anchors + 8 generative 4-phase hybrids)
     pub strategy_selected: [AtomicU64; NUM_PROFILES],
     pub strategy_completed: [AtomicU64; NUM_PROFILES],
 
@@ -297,11 +299,11 @@ impl MetricsRegistry {
     }
 
     #[inline]
-    pub fn sync_generative_slots(&self, slots: &[u32; 4]) {
+    pub fn sync_generative_slots(&self, slots: &[u32; NUM_GEN_SLOTS]) {
         for (k, &raw) in slots.iter().enumerate() {
             let prev = self.generative_slots[k].swap(raw, Ordering::Relaxed);
             if prev != 0 && raw != 0 && prev != raw {
-                let idx = 14 + k;
+                let idx = FIRST_GEN_SLOT + k;
                 self.strategy_selected[idx].store(0, Ordering::Relaxed);
                 self.strategy_completed[idx].store(0, Ordering::Relaxed);
             }
@@ -309,12 +311,12 @@ impl MetricsRegistry {
     }
 
     #[inline]
-    fn effective_generative_slots(&self) -> [u32; 4] {
-        let mut out = [0u32; 4];
+    fn effective_generative_slots(&self) -> [u32; NUM_GEN_SLOTS] {
+        let mut out = [0u32; NUM_GEN_SLOTS];
         for (k, slot) in out.iter_mut().enumerate() {
             let raw = self.generative_slots[k].load(Ordering::Relaxed);
             *slot = if raw == 0 {
-                HybridProfile::from_profile_index(14 + k).0
+                HybridProfile::from_profile_index(FIRST_GEN_SLOT + k).0
             } else {
                 raw
             };
@@ -324,10 +326,10 @@ impl MetricsRegistry {
 
     #[inline]
     pub fn slot_profile_name(&self, idx: usize) -> String {
-        if idx < 14 {
+        if idx < FIRST_GEN_SLOT {
             ALL_PROFILE_NAMES[idx].to_string()
         } else if idx < NUM_PROFILES {
-            let raw = self.generative_slots[idx - 14].load(Ordering::Relaxed);
+            let raw = self.generative_slots[idx - FIRST_GEN_SLOT].load(Ordering::Relaxed);
             if raw == 0 {
                 ALL_PROFILE_NAMES[idx].to_string()
             } else {

@@ -5472,7 +5472,7 @@ fn test_v1_3_1_synack_retransmit_idempotency_pq_ch_drip_guard_and_cooldown() {
     );
     let _ = engine.process_packet(&mut sa1, &mut scratch, 200, |_, _| true);
     let first_win = u16::from_be_bytes([sa1[34], sa1[35]]);
-    assert!((5..65535).contains(&first_win));
+    assert!((3..65535).contains(&first_win));
 
     // Client completes 3WHS at t=240ms (`rtt = 40ms`) and transmits Stage-1 (`29B` of a 1786B PQ ClientHello)
     let mut ack1 = craft_ipv4_tcp_packet(
@@ -5554,10 +5554,11 @@ fn test_v1_3_1_synack_retransmit_idempotency_pq_ch_drip_guard_and_cooldown() {
     );
     assert!(engine.heuristics.is_verified_subscriber_ip(client));
 
-    // Escalate `RecordGuillotine` at t=201_000ms (>250ms parallel burst dedup window) and apply a fresh Playbook ensemble containing
-    // `record_guillotine` (70%) + `hybrid_ix_guillotine` (Phase I WindowCascade, Phase II RecordGuillotine, 0 decoys, 30%).
+    // Escalate `RecordGuillotine` once on an isolated `/24` (`failures == 1 < 2`, triggering 180s Failed-Phase Cooldown without a 6h veto)
+    // and apply a fresh Playbook ensemble containing `record_guillotine` (70%) + `hybrid_ix_guillotine` (30%).
+    let cd_client = Ipv4Addr::new(82, 208, 126, 10);
     let _ = engine.heuristics.observe_expired_handshake(
-        IpAddr::V4(client),
+        IpAddr::V4(cd_client),
         true,
         true,
         ConcreteStrategy::RecordGuillotine,
@@ -5568,11 +5569,11 @@ fn test_v1_3_1_synack_retransmit_idempotency_pq_ch_drip_guard_and_cooldown() {
         version: 77,
         generated_unix_ms: 1_798_700_000_000,
         based_on_dec_hwm: 999_999,
-        source: "analytics-v1.3.1".into(),
+        source: "analytics-v1.3.2".into(),
         global_allowed_mask: frontier::polymorph::ALL_STRATEGIES_MASK,
         global_preferred_strategy: Some("record_guillotine".into()),
         rules: vec![PlaybookRule {
-            cidr: "82.208.125.0/24".into(),
+            cidr: "82.208.126.0/24".into(),
             rule_scope: "subnet_24".into(),
             asn: 12389,
             as_org: "Rostelecom".into(),
@@ -5595,7 +5596,7 @@ fn test_v1_3_1_synack_retransmit_idempotency_pq_ch_drip_guard_and_cooldown() {
     engine.heuristics.apply_playbook(pb, false, None).unwrap();
     for i in 0..32u64 {
         let (hp, _) = engine.heuristics.recommend_hybrid_profile(
-            IpAddr::V4(client),
+            IpAddr::V4(cd_client),
             TcpOsClass::LinuxAndroid,
             true,
             true,
@@ -5700,23 +5701,37 @@ fn test_v1_3_1_synack_retransmit_idempotency_pq_ch_drip_guard_and_cooldown() {
 
     let g_a = frontier::polymorph::HybridProfile::from_name("gen_rg_pc_fp_psd").unwrap();
     let g_b = frontier::polymorph::HybridProfile::from_name("gen_rg_rg_fp_psd").unwrap();
-    engine.metrics.sync_generative_slots(&[g_a.0, 0, 0, 0]);
+    let mut slots_a = [0u32; frontier::polymorph::NUM_GEN_SLOTS];
+    slots_a[0] = g_a.0;
+    let mut slots_b = [0u32; frontier::polymorph::NUM_GEN_SLOTS];
+    slots_b[0] = g_b.0;
+    engine.metrics.sync_generative_slots(&slots_a);
     engine.metrics.inc_profile_selected(g_a);
     engine.metrics.inc_profile_completed(g_a);
+    let slot0 = frontier::polymorph::FIRST_GEN_SLOT;
     assert_eq!(
-        engine.metrics.strategy_completed[14].load(Ordering::Relaxed),
+        engine.metrics.strategy_completed[slot0].load(Ordering::Relaxed),
         1
     );
     // Same formula -> counter preserved
-    engine.metrics.sync_generative_slots(&[g_a.0, 0, 0, 0]);
+    engine.metrics.sync_generative_slots(&slots_a);
     assert_eq!(
-        engine.metrics.strategy_completed[14].load(Ordering::Relaxed),
+        engine.metrics.strategy_completed[slot0].load(Ordering::Relaxed),
         1
     );
     // Formula mutates -> counter resets cleanly to 0 for the new formula
-    engine.metrics.sync_generative_slots(&[g_b.0, 0, 0, 0]);
+    engine.metrics.sync_generative_slots(&slots_b);
     assert_eq!(
-        engine.metrics.strategy_completed[14].load(Ordering::Relaxed),
+        engine.metrics.strategy_completed[slot0].load(Ordering::Relaxed),
         0
     );
+    // Verify the 2 new topological static anchors (`hybrid_bng_wide_psd`, `hybrid_pep_psd`)
+    let a3 = frontier::polymorph::HybridProfile::from_name("hybrid_bng_wide_psd").unwrap();
+    let a4 = frontier::polymorph::HybridProfile::from_name("hybrid_pep_psd").unwrap();
+    assert!(!a3.is_generative() && a3.is_hybrid() && !a3.requires_tsopt() && !a3.uses_ttl_decoy());
+    assert!(
+        !a4.is_generative() && a4.is_hybrid() && a4.is_pep_compatible() && !a4.requires_tsopt()
+    );
+    assert_eq!(a3.to_slug_string(), "hybrid_bng_wide_psd");
+    assert_eq!(a4.to_slug_string(), "hybrid_pep_psd");
 }

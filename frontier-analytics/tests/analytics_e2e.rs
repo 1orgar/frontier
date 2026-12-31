@@ -1474,14 +1474,14 @@ async fn test_v1_2_viterbi_ensembles_ml_train_push_and_pre_3whs_bot_filter() {
     .await
     .unwrap();
 
-    // Verify 18-profile `strategy_matrix`, `tls_sni_win_rate_pct`, & `GroupedRow.best_strategy == "gen_cg_rg_fp_psd"`
+    // Verify 24-profile `strategy_matrix`, `tls_sni_win_rate_pct`, & `GroupedRow.best_strategy == "gen_cg_rg_fp_psd"`
     let (st_q, _, body_q) = raw_http(
         srv_addr,
         "POST /api/v1/query HTTP/1.1\r\nHost: localhost\r\nContent-Length: 25\r\nConnection: close\r\n\r\n{\"exclude_scanners\":true}",
     );
     assert_eq!(st_q, 200);
     let q_val: serde_json::Value = serde_json::from_slice(&body_q).unwrap();
-    assert_eq!(q_val["strategy_matrix"].as_array().unwrap().len(), 18);
+    assert_eq!(q_val["strategy_matrix"].as_array().unwrap().len(), 24);
     assert!(q_val["summary"]["tls_sni_win_rate_pct"].as_f64().is_some());
     assert!(q_val["cross_asn_correlations"].is_array());
     assert_eq!(
@@ -1505,7 +1505,7 @@ async fn test_v1_2_viterbi_ensembles_ml_train_push_and_pre_3whs_bot_filter() {
     assert_eq!(st_adv, 200);
     let adv_val: serde_json::Value = serde_json::from_slice(&body_adv).unwrap();
     assert!(adv_val["overall_evasion_score_pct"].as_u64().unwrap() >= 70);
-    assert_eq!(adv_val["profiles"].as_array().unwrap().len(), 18);
+    assert_eq!(adv_val["profiles"].as_array().unwrap().len(), 24);
 
     let (st_ml, _, body_ml) = raw_http(
         srv_addr,
@@ -1771,7 +1771,9 @@ async fn test_ch_backend_trait_error_paths_ml_feature_branches_and_upstream_http
             subnet: "198.51.100.0/24".into(),
             asn,
             os: os.into(),
-            strategy: frontier_analytics::models::ALL_PROFILES[idx % 18].into(),
+            strategy: frontier_analytics::models::ALL_PROFILES
+                [idx % frontier_analytics::models::NUM_PROFILES]
+                .into(),
             syn_ttl: ttl,
             syn_rtt_ms: 25,
             retransmits: (idx % 3) as u8,
@@ -1979,14 +1981,14 @@ async fn test_ch_backend_trait_error_paths_ml_feature_branches_and_upstream_http
         }
         let (reg_model, _) = train_quantized_neural_model(&skew_events, &v_reg, 10, now);
         assert!(
-            reg_model.b_out[16] >= def_bundle.b_out[16],
+            reg_model.b_out[21] >= def_bundle.b_out[21],
             "under-sampled unfailed generative hybrid must receive exploration lift"
         );
         assert!(
-            (reg_model.b_out[14] as i32 - reg_model.b_out[16] as i32) <= 28,
+            (reg_model.b_out[16] as i32 - reg_model.b_out[21] as i32) <= 28,
             "anti-monoculture bias pullback must prevent runaway b_out gap ({} vs {})",
-            reg_model.b_out[14],
-            reg_model.b_out[16]
+            reg_model.b_out[16],
+            reg_model.b_out[21]
         );
 
         // Evolved custom `gen_rg_rg_fp_psd` (outside the 4 static seed names) must be preserved verbatim

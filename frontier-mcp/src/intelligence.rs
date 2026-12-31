@@ -71,7 +71,7 @@ pub fn list_tool_definitions() -> Value {
         {
             "name": "frontier_status_briefing",
             "title": "Frontier Executive Server Briefing",
-            "description": "One-call read-only executive health & traffic briefing for Frontier: daemon uptime, SOCK_RAW health, separated Subscriber Carrier Win-Rate vs External Scanner noise, 18-profile (base + 4-phase hybrid) leaderboard, online Int8 NeuralEngine version & HHI dispersion, non-transparent HMM+Viterbi carrier regimes, and deltas since the previous check.",
+            "description": "One-call read-only executive health & traffic briefing for Frontier: daemon uptime, SOCK_RAW health, separated Subscriber Carrier Win-Rate vs External Scanner noise, 24-profile (12 base + 4 anchors + 8 generative 4-phase hybrids) leaderboard, online Int8 NeuralEngine version & HHI dispersion, non-transparent HMM+Viterbi carrier regimes, and deltas since the previous check.",
             "annotations": ro_annotations("Frontier Executive Server Briefing"),
             "inputSchema": {
                 "type": "object",
@@ -161,7 +161,7 @@ pub fn list_tool_definitions() -> Value {
         {
             "name": "frontier_ml_and_playbook",
             "title": "Int8 NeuralEngine & StrategyPlaybook Diff Audit",
-            "description": "Audits the online Int8 Residual NeuralEngine (model version, ETC mimicry score, monoculture HHI %, per-profile traffic shares across all 18 profiles) and compares live kernel StrategyPlaybook rules against ClickHouse recommendations.",
+            "description": "Audits the online Int8 Residual NeuralEngine (model version, ETC mimicry score, monoculture HHI %, per-profile traffic shares across all 24 profiles) and compares live kernel StrategyPlaybook rules against ClickHouse recommendations.",
             "annotations": ro_annotations("Int8 NeuralEngine & StrategyPlaybook Diff Audit"),
             "inputSchema": {
                 "type": "object",
@@ -300,9 +300,9 @@ pub fn list_tool_definitions() -> Value {
         },
         {
             "name": "frontier_compare_profiles",
-            "title": "18-Profile Physics, SYN+ACK Window, Retransmit & OS Comparison",
-            "description": "Cross-tabulates all active profiles (S1-S12 + 6 4-phase hybrids) globally or for a specific carrier/ASN/subnet/SNI against client OS/TSopt compatibility (Windows no-TSopt vs iOS/Android), average SYN+ACK window bytes, narrow-window share, TCP retransmission rate, RTT, and TLS ECH flags.",
-            "annotations": ro_annotations("18-Profile Physics & OS Comparison"),
+            "title": "24-Profile Physics, SYN+ACK Window, Retransmit & OS Comparison",
+            "description": "Cross-tabulates all active profiles (S1-S12 + 4 anchors + 8 generative 4-phase hybrids) globally or for a specific carrier/ASN/subnet/SNI against client OS/TSopt compatibility (Windows no-TSopt vs iOS/Android), average SYN+ACK window bytes, narrow-window share, TCP retransmission rate, RTT, and TLS ECH flags.",
+            "annotations": ro_annotations("24-Profile Physics & OS Comparison"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -381,7 +381,7 @@ pub fn list_prompts() -> Value {
         {
             "name": "diagnose-carrier-incident",
             "title": "Deep Multi-Tool Incident Diagnosis for Carrier (e.g. T2 / Rostelecom / MTS)",
-            "description": "Runs automated root-cause diagnosis, bucketed degradation timeline, and 18-profile physics comparison for a carrier brand or ASN.",
+            "description": "Runs automated root-cause diagnosis, bucketed degradation timeline, and 24-profile physics comparison for a carrier brand or ASN.",
             "arguments": [
                 {
                     "name": "carrier",
@@ -513,7 +513,7 @@ pub fn list_resources() -> Value {
     json!([
         {
             "uri": "frontier://status/live",
-            "name": "Frontier Live Kernel & 18-Profile Snapshot",
+            "name": "Frontier Live Kernel & 24-Profile Snapshot",
             "description": "Real-time read-only JSON snapshot from frontier (:9104) combining /healthz, /api/v1/stats, and /api/v1/heuristics.",
             "mimeType": "application/json"
         },
@@ -698,7 +698,7 @@ fn tool_status_briefing(
         .and_then(Value::as_u64)
         .unwrap_or(0);
 
-    // Aggregate 18 profiles (base + 4-phase hybrids)
+    // Aggregate 24 profiles (12 base + 4 anchors + 8 generative 4-phase hybrids)
     let mut active_profiles = Vec::new();
     let mut total_selected = 0u64;
     let mut total_completed = 0u64;
@@ -908,7 +908,7 @@ fn tool_status_briefing(
         health
             .get("version")
             .and_then(Value::as_str)
-            .unwrap_or("1.3.1"),
+            .unwrap_or("1.3.2"),
         uptime_secs as f64 / 3600.0
     );
     let _ = writeln!(
@@ -916,9 +916,15 @@ fn tool_status_briefing(
         "- **Data-Plane:** `nft_table_present={nft_ok}`, `threat_level={threat_level}`, `SOCK_RAW={raw_ok} ok / {raw_err} err` (`{paced_slices}` paced slices, `{:.2} MiB` shaped)",
         shaped_bytes as f64 / (1024.0 * 1024.0)
     );
+    let reported_profile_cnt = stats
+        .get("strategies")
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .filter(|&n| n > 0)
+        .unwrap_or(24);
     let _ = writeln!(
         md,
-        "- **Kernel Completion (`18` profiles):** `{total_completed} / {total_selected}` (**`{kernel_wr:.2}%`**), hybrids share: `{hybrid_completed}` completed (`active_flows={active_flows}`, `rst_guards={rst_guards}`, `tracked_subnets={tracked_subnets}`)"
+        "- **Kernel Completion (`{reported_profile_cnt}` profiles):** `{total_completed} / {total_selected}` (**`{kernel_wr:.2}%`**), hybrids share: `{hybrid_completed}` completed (`active_flows={active_flows}`, `rst_guards={rst_guards}`, `tracked_subnets={tracked_subnets}`)"
     );
     if analytics_state == "healthy" {
         let _ = writeln!(

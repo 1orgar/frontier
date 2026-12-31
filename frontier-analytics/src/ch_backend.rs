@@ -521,6 +521,12 @@ struct GroupedAggChRow {
     s15: u64,
     s16: u64,
     s17: u64,
+    s18: u64,
+    s19: u64,
+    s20: u64,
+    s21: u64,
+    s22: u64,
+    s23: u64,
     s_custom_gen: u64,
     sample_custom_gen: String,
     subnets_cnt: u64,
@@ -652,12 +658,18 @@ pub fn build_grouped_sql(where_ev: &str, group_by: GroupByDim) -> String {
          countIf({SQL_IS_OK} AND strategy = 'inorder_record_step') AS s11, \
          countIf({SQL_IS_OK} AND strategy = 'hybrid_pep_morph') AS s12, \
          countIf({SQL_IS_OK} AND strategy = 'hybrid_ix_guillotine') AS s13, \
-         countIf({SQL_IS_OK} AND strategy IN ('gen_cg_rg_fp_psd', 'hybrid_cpe_shield')) AS s14, \
-         countIf({SQL_IS_OK} AND strategy IN ('gen_ms_rg_bt_psd', 'hybrid_stealth_h2')) AS s15, \
-         countIf({SQL_IS_OK} AND strategy IN ('gen_wc_cg_fp_jm', 'hybrid_cascade_paws')) AS s16, \
-         countIf({SQL_IS_OK} AND strategy IN ('gen_wc_ir_fp_ijm', 'hybrid_inorder_gate')) AS s17, \
-         countIf({SQL_IS_OK} AND startsWith(toString(strategy), 'gen_') AND NOT (strategy IN ('gen_cg_rg_fp_psd', 'gen_ms_rg_bt_psd', 'gen_wc_cg_fp_jm', 'gen_wc_ir_fp_ijm'))) AS s_custom_gen, \
-         maxIf(toString(strategy), {SQL_IS_OK} AND startsWith(toString(strategy), 'gen_') AND NOT (strategy IN ('gen_cg_rg_fp_psd', 'gen_ms_rg_bt_psd', 'gen_wc_cg_fp_jm', 'gen_wc_ir_fp_ijm'))) AS sample_custom_gen, \
+         countIf({SQL_IS_OK} AND strategy = 'hybrid_bng_wide_psd') AS s14, \
+         countIf({SQL_IS_OK} AND strategy = 'hybrid_pep_psd') AS s15, \
+         countIf({SQL_IS_OK} AND strategy IN ('gen_cg_rg_fp_psd', 'hybrid_cpe_shield')) AS s16, \
+         countIf({SQL_IS_OK} AND strategy = 'gen_pc_cg_fp_psd') AS s17, \
+         countIf({SQL_IS_OK} AND strategy IN ('gen_ms_rg_bt_psd', 'hybrid_stealth_h2')) AS s18, \
+         countIf({SQL_IS_OK} AND strategy = 'gen_pc_jm_bt_psd') AS s19, \
+         countIf({SQL_IS_OK} AND strategy = 'gen_cg_pc_nd_psd') AS s20, \
+         countIf({SQL_IS_OK} AND strategy IN ('gen_wc_cg_fp_jm', 'hybrid_cascade_paws')) AS s21, \
+         countIf({SQL_IS_OK} AND strategy = 'gen_jm_dr_fp_psd') AS s22, \
+         countIf({SQL_IS_OK} AND strategy IN ('gen_wc_ir_fp_ijm', 'hybrid_inorder_gate')) AS s23, \
+         countIf({SQL_IS_OK} AND startsWith(toString(strategy), 'gen_') AND NOT (strategy IN ('gen_cg_rg_fp_psd', 'gen_pc_cg_fp_psd', 'gen_ms_rg_bt_psd', 'gen_pc_jm_bt_psd', 'gen_cg_pc_nd_psd', 'gen_wc_cg_fp_jm', 'gen_jm_dr_fp_psd', 'gen_wc_ir_fp_ijm'))) AS s_custom_gen, \
+         maxIf(toString(strategy), {SQL_IS_OK} AND startsWith(toString(strategy), 'gen_') AND NOT (strategy IN ('gen_cg_rg_fp_psd', 'gen_pc_cg_fp_psd', 'gen_ms_rg_bt_psd', 'gen_pc_jm_bt_psd', 'gen_cg_pc_nd_psd', 'gen_wc_cg_fp_jm', 'gen_jm_dr_fp_psd', 'gen_wc_ir_fp_ijm'))) AS sample_custom_gen, \
          uniqExactIf(subnet, subnet != '') AS subnets_cnt, \
          arraySlice(groupUniqArray(subnet), 1, 16) AS top_subnets \
          FROM forensic_events \
@@ -711,12 +723,18 @@ pub fn build_rollup_grouped_sql(where_ru: &str, group_by: GroupByDim) -> Option<
          sumIf(events, {SQL_IS_OK} AND strategy = 'inorder_record_step') AS s11, \
          sumIf(events, {SQL_IS_OK} AND strategy = 'hybrid_pep_morph') AS s12, \
          sumIf(events, {SQL_IS_OK} AND strategy = 'hybrid_ix_guillotine') AS s13, \
-         sumIf(events, {SQL_IS_OK} AND strategy IN ('gen_cg_rg_fp_psd', 'hybrid_cpe_shield')) AS s14, \
-         sumIf(events, {SQL_IS_OK} AND strategy IN ('gen_ms_rg_bt_psd', 'hybrid_stealth_h2')) AS s15, \
-         sumIf(events, {SQL_IS_OK} AND strategy IN ('gen_wc_cg_fp_jm', 'hybrid_cascade_paws')) AS s16, \
-         sumIf(events, {SQL_IS_OK} AND strategy IN ('gen_wc_ir_fp_ijm', 'hybrid_inorder_gate')) AS s17, \
-         sumIf(events, {SQL_IS_OK} AND startsWith(toString(strategy), 'gen_') AND NOT (strategy IN ('gen_cg_rg_fp_psd', 'gen_ms_rg_bt_psd', 'gen_wc_cg_fp_jm', 'gen_wc_ir_fp_ijm'))) AS s_custom_gen, \
-         maxIf(toString(strategy), {SQL_IS_OK} AND startsWith(toString(strategy), 'gen_') AND NOT (strategy IN ('gen_cg_rg_fp_psd', 'gen_ms_rg_bt_psd', 'gen_wc_cg_fp_jm', 'gen_wc_ir_fp_ijm'))) AS sample_custom_gen, \
+         sumIf(events, {SQL_IS_OK} AND strategy = 'hybrid_bng_wide_psd') AS s14, \
+         sumIf(events, {SQL_IS_OK} AND strategy = 'hybrid_pep_psd') AS s15, \
+         sumIf(events, {SQL_IS_OK} AND strategy IN ('gen_cg_rg_fp_psd', 'hybrid_cpe_shield')) AS s16, \
+         sumIf(events, {SQL_IS_OK} AND strategy = 'gen_pc_cg_fp_psd') AS s17, \
+         sumIf(events, {SQL_IS_OK} AND strategy IN ('gen_ms_rg_bt_psd', 'hybrid_stealth_h2')) AS s18, \
+         sumIf(events, {SQL_IS_OK} AND strategy = 'gen_pc_jm_bt_psd') AS s19, \
+         sumIf(events, {SQL_IS_OK} AND strategy = 'gen_cg_pc_nd_psd') AS s20, \
+         sumIf(events, {SQL_IS_OK} AND strategy IN ('gen_wc_cg_fp_jm', 'hybrid_cascade_paws')) AS s21, \
+         sumIf(events, {SQL_IS_OK} AND strategy = 'gen_jm_dr_fp_psd') AS s22, \
+         sumIf(events, {SQL_IS_OK} AND strategy IN ('gen_wc_ir_fp_ijm', 'hybrid_inorder_gate')) AS s23, \
+         sumIf(events, {SQL_IS_OK} AND startsWith(toString(strategy), 'gen_') AND NOT (strategy IN ('gen_cg_rg_fp_psd', 'gen_pc_cg_fp_psd', 'gen_ms_rg_bt_psd', 'gen_pc_jm_bt_psd', 'gen_cg_pc_nd_psd', 'gen_wc_cg_fp_jm', 'gen_jm_dr_fp_psd', 'gen_wc_ir_fp_ijm'))) AS s_custom_gen, \
+         maxIf(toString(strategy), {SQL_IS_OK} AND startsWith(toString(strategy), 'gen_') AND NOT (strategy IN ('gen_cg_rg_fp_psd', 'gen_pc_cg_fp_psd', 'gen_ms_rg_bt_psd', 'gen_pc_jm_bt_psd', 'gen_cg_pc_nd_psd', 'gen_wc_cg_fp_jm', 'gen_jm_dr_fp_psd', 'gen_wc_ir_fp_ijm'))) AS sample_custom_gen, \
          uniqExactIf(subnet, subnet != '') AS subnets_cnt, \
          arraySlice(groupUniqArray(subnet), 1, 16) AS top_subnets \
          FROM hourly_strategy_rollup \
@@ -728,7 +746,7 @@ pub fn build_rollup_grouped_sql(where_ru: &str, group_by: GroupByDim) -> Option<
 }
 
 pub fn build_viterbi_frames_sql(where_ev: &str) -> String {
-    let sql_pep = "(syn_ttl > 200 OR has(flags, 'pep') OR kind = 'hole_stall' OR (syn_ttl > 190 AND (strategy IN ('hybrid_pep_morph', 'inorder_record_step') OR endsWith(toString(strategy), '_ijm')) AND kind IN ('handshake_ok', 'quic_protected', 'burst_shaped_ok')))";
+    let sql_pep = "(syn_ttl > 200 OR has(flags, 'pep') OR kind = 'hole_stall' OR (syn_ttl > 190 AND (strategy IN ('hybrid_pep_morph', 'hybrid_pep_psd', 'inorder_record_step') OR endsWith(toString(strategy), '_ijm')) AND kind IN ('handshake_ok', 'quic_protected', 'burst_shaped_ok')))";
     let sql_clean_ok = format!("(({SQL_IS_OK}) AND NOT {sql_pep})");
     format!(
         "SELECT asn, \
@@ -738,10 +756,10 @@ pub fn build_viterbi_frames_sql(where_ev: &str) -> String {
          (intDiv(ts_ms, 300000) * 300000) AS frame_ms, \
          countIf({sql_clean_ok}) AS ok_total, \
          countIf({sql_clean_ok} AND strategy != '' AND strategy != 'single_hole') AS parser_mit_ok, \
-         countIf({sql_clean_ok} AND (strategy IN ('paws_teardown', 'ccs_ack_gate', 'hybrid_cpe_shield', 'hybrid_cascade_paws', 'hybrid_inorder_gate') OR position(toString(strategy), '_fp_') > 0 OR startsWith(toString(strategy), 'gen_cg_'))) AS inj_mit_ok, \
-         countIf({sql_clean_ok} AND (shaped_bytes >= 32768 OR has(flags, 'boost128k') OR startsWith(toString(strategy), 'gen_') OR strategy IN ('jitter_frame_morph', 'paced_checkerboard', 'hybrid_pep_morph', 'hybrid_ix_guillotine', 'hybrid_cpe_shield', 'hybrid_cascade_paws', 'hybrid_stealth_h2', 'hybrid_inorder_gate'))) AS etc_mit_ok, \
-         countIf({sql_clean_ok} AND (strategy IN ('inorder_record_step', 'hybrid_pep_morph', 'hybrid_inorder_gate') OR endsWith(toString(strategy), '_ijm'))) AS pep_mit_ok, \
-         countIf({sql_clean_ok} AND (has(flags, 'decoy_off') OR position(toString(strategy), '_nd_') > 0 OR strategy IN ('decoy_free_microslice', 'inorder_record_step', 'hybrid_pep_morph', 'hybrid_ix_guillotine'))) AS ix_mit_ok, \
+         countIf({sql_clean_ok} AND (strategy IN ('paws_teardown', 'ccs_ack_gate', 'hybrid_bng_wide_psd', 'hybrid_cpe_shield', 'hybrid_cascade_paws', 'hybrid_inorder_gate') OR position(toString(strategy), '_fp_') > 0 OR startsWith(toString(strategy), 'gen_cg_'))) AS inj_mit_ok, \
+         countIf({sql_clean_ok} AND (shaped_bytes >= 32768 OR has(flags, 'boost128k') OR startsWith(toString(strategy), 'gen_') OR strategy IN ('jitter_frame_morph', 'paced_checkerboard', 'hybrid_pep_morph', 'hybrid_ix_guillotine', 'hybrid_bng_wide_psd', 'hybrid_pep_psd', 'hybrid_cpe_shield', 'hybrid_cascade_paws', 'hybrid_stealth_h2', 'hybrid_inorder_gate'))) AS etc_mit_ok, \
+         countIf({sql_clean_ok} AND (strategy IN ('inorder_record_step', 'hybrid_pep_morph', 'hybrid_pep_psd', 'hybrid_inorder_gate') OR endsWith(toString(strategy), '_ijm'))) AS pep_mit_ok, \
+         countIf({sql_clean_ok} AND (has(flags, 'decoy_off') OR position(toString(strategy), '_nd_') > 0 OR strategy IN ('decoy_free_microslice', 'inorder_record_step', 'hybrid_pep_morph', 'hybrid_ix_guillotine', 'hybrid_bng_wide_psd', 'hybrid_pep_psd'))) AS ix_mit_ok, \
          countIf(NOT {sql_pep} AND ({SQL_IS_FAIL}) AND kind = 'synack_blackhole') AS synack_bh, \
          countIf(NOT {sql_pep} AND ({SQL_IS_FAIL}) AND kind = 'post_ch_blackhole') AS post_ch_bh, \
          countIf(NOT {sql_pep} AND NOT (kind IN ('spoofed_rst', 'spoofed_fin') AND {SQL_CARRIER_SPLICE}) AND kind IN ('spoofed_rst', 'spoofed_fin', 'ack_ahead_of_snd_nxt', 'transit_tls_alert_tamper')) AS injector_ev, \
@@ -766,10 +784,10 @@ pub fn build_rollup_viterbi_frames_sql(where_ru: &str) -> String {
          hour_ms AS frame_ms, \
          sumIf(events, {SQL_IS_OK}) AS ok_total, \
          sumIf(events, ({SQL_IS_OK}) AND strategy != '' AND strategy != 'single_hole') AS parser_mit_ok, \
-         sumIf(events, ({SQL_IS_OK}) AND (strategy IN ('paws_teardown', 'ccs_ack_gate', 'hybrid_cpe_shield', 'hybrid_cascade_paws', 'hybrid_inorder_gate') OR position(toString(strategy), '_fp_') > 0 OR startsWith(toString(strategy), 'gen_cg_'))) AS inj_mit_ok, \
-         sumIf(events, ({SQL_IS_OK}) AND (startsWith(toString(strategy), 'gen_') OR strategy IN ('jitter_frame_morph', 'paced_checkerboard', 'hybrid_pep_morph', 'hybrid_ix_guillotine', 'hybrid_cpe_shield', 'hybrid_cascade_paws', 'hybrid_stealth_h2', 'hybrid_inorder_gate'))) AS etc_mit_ok, \
-         sumIf(events, ({SQL_IS_OK}) AND (strategy IN ('inorder_record_step', 'hybrid_pep_morph', 'hybrid_inorder_gate') OR endsWith(toString(strategy), '_ijm'))) AS pep_mit_ok, \
-         sumIf(events, ({SQL_IS_OK}) AND (position(toString(strategy), '_nd_') > 0 OR strategy IN ('decoy_free_microslice', 'inorder_record_step', 'hybrid_pep_morph', 'hybrid_ix_guillotine'))) AS ix_mit_ok, \
+         sumIf(events, ({SQL_IS_OK}) AND (strategy IN ('paws_teardown', 'ccs_ack_gate', 'hybrid_bng_wide_psd', 'hybrid_cpe_shield', 'hybrid_cascade_paws', 'hybrid_inorder_gate') OR position(toString(strategy), '_fp_') > 0 OR startsWith(toString(strategy), 'gen_cg_'))) AS inj_mit_ok, \
+         sumIf(events, ({SQL_IS_OK}) AND (startsWith(toString(strategy), 'gen_') OR strategy IN ('jitter_frame_morph', 'paced_checkerboard', 'hybrid_pep_morph', 'hybrid_ix_guillotine', 'hybrid_bng_wide_psd', 'hybrid_pep_psd', 'hybrid_cpe_shield', 'hybrid_cascade_paws', 'hybrid_stealth_h2', 'hybrid_inorder_gate'))) AS etc_mit_ok, \
+         sumIf(events, ({SQL_IS_OK}) AND (strategy IN ('inorder_record_step', 'hybrid_pep_morph', 'hybrid_pep_psd', 'hybrid_inorder_gate') OR endsWith(toString(strategy), '_ijm'))) AS pep_mit_ok, \
+         sumIf(events, ({SQL_IS_OK}) AND (position(toString(strategy), '_nd_') > 0 OR strategy IN ('decoy_free_microslice', 'inorder_record_step', 'hybrid_pep_morph', 'hybrid_ix_guillotine', 'hybrid_bng_wide_psd', 'hybrid_pep_psd'))) AS ix_mit_ok, \
          sumIf(events, kind = 'synack_blackhole') AS synack_bh, \
          sumIf(events, kind = 'post_ch_blackhole') AS post_ch_bh, \
          sumIf(events, kind IN ('spoofed_rst', 'spoofed_fin', 'ack_ahead_of_snd_nxt', 'transit_tls_alert_tamper')) AS injector_ev, \
@@ -1357,7 +1375,7 @@ fn map_grouped_rows(rows: Vec<GroupedAggChRow>, group_by: GroupByDim) -> Vec<Gro
             };
             let strat_counts = [
                 r.s0, r.s1, r.s2, r.s3, r.s4, r.s5, r.s6, r.s7, r.s8, r.s9, r.s10, r.s11, r.s12,
-                r.s13, r.s14, r.s15, r.s16, r.s17,
+                r.s13, r.s14, r.s15, r.s16, r.s17, r.s18, r.s19, r.s20, r.s21, r.s22, r.s23,
             ];
             let best_strategy = if r.ok > 0 {
                 let best_fixed = strat_counts
@@ -2031,9 +2049,11 @@ mod tests {
             ],
         );
         let mat = map_strategy_matrix_rows(vec![sm_rt]);
-        assert_eq!(mat.len(), 18);
+        assert_eq!(mat.len(), 24);
         assert_eq!(mat[4].strategy, "record_guillotine");
-        assert_eq!(mat[14].strategy, "gen_cg_rg_fp_psd");
+        assert_eq!(mat[14].strategy, "hybrid_bng_wide_psd");
+        assert_eq!(mat[15].strategy, "hybrid_pep_psd");
+        assert_eq!(mat[16].strategy, "gen_cg_rg_fp_psd");
         assert_eq!(mat[4].win_rate_pct, 90.0);
         assert_eq!(mat[4].avg_rtt_ms, 20);
 
@@ -2105,6 +2125,12 @@ mod tests {
                 s15: 0,
                 s16: 0,
                 s17: 0,
+                s18: 0,
+                s19: 0,
+                s20: 0,
+                s21: 0,
+                s22: 0,
+                s23: 0,
                 s_custom_gen: 0,
                 sample_custom_gen: String::new(),
                 subnets_cnt: 2,
@@ -2142,6 +2168,12 @@ mod tests {
                 ("s15", Type::UInt64),
                 ("s16", Type::UInt64),
                 ("s17", Type::UInt64),
+                ("s18", Type::UInt64),
+                ("s19", Type::UInt64),
+                ("s20", Type::UInt64),
+                ("s21", Type::UInt64),
+                ("s22", Type::UInt64),
+                ("s23", Type::UInt64),
                 ("s_custom_gen", Type::UInt64),
                 ("sample_custom_gen", Type::String),
                 ("subnets_cnt", Type::UInt64),
@@ -2248,7 +2280,7 @@ mod tests {
                 ok: 8,
                 fail: 2,
                 total: 10,
-                s14: 8,
+                s16: 8,
                 ..Default::default()
             }],
             vec![tl_rt],

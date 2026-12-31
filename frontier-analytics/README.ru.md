@@ -1,4 +1,4 @@
-# Frontier Analytics v1.3.1 (`frontier-analytics`)
+# Frontier Analytics v1.3.2 (`frontier-analytics`)
 
 > **Язык:** [English](README.md) · **Русский**
 
@@ -14,7 +14,7 @@
 
 1. **Zero-Impact HWM загрузка по бинарному Native TCP (`:9000`, `klickhouse`) + `hourly_strategy_rollup`**:
    - Читает только атомарно закрытые сегменты `seg-*.jsonl` и `dec-*.jsonl` из общего тома `/var/lib/frontier` (никогда не конкурируя с ядром `frontier` за `active.jsonl`).
-   - При старте автоматически выполняет идемпотентные DDL-миграции таблиц `forensic_events`, `strategy_decisions`, `hourly_strategy_rollup` (`SummingMergeTree`) и `hourly_strategy_mv` (`MergeTree`, партиционирование `toYYYYMM(ts)`, TTL хранения, `knobs_digest UInt32` и все 18 профилей).
+   - При старте автоматически выполняет идемпотентные DDL-миграции таблиц `forensic_events`, `strategy_decisions`, `hourly_strategy_rollup` (`SummingMergeTree`) и `hourly_strategy_mv` (`MergeTree`, партиционирование `toYYYYMM(ts)`, TTL хранения, `knobs_digest UInt32` и все 24 профиля).
    - Персистентный курсор `analytics-hwm.json` гарантирует отсутствие дублей при рестартах и автоочистку старых локальных сегментов после подтверждённой записи блока в ClickHouse.
 2. **Оффлайн `.mmdb` обогащение с извлечением реального BGP-префикса (`src/mmdb.rs`)**:
    - Использует локальные базы `GeoLite2-ASN.mmdb` / `dbip-asn-lite.mmdb` и `GeoLite2-Country.mmdb` (`0` внешних сетевых запросов).

@@ -1,16 +1,16 @@
-# Frontier Web v1.3.1 (`frontier-web`)
+# Frontier Web v1.3.2 (`frontier-web`)
 
 > **Language:** **English** · [Русский](README.ru.md)
 
 Responsive desktop & mobile (PWA) L3/L4 perimeter defense and middlebox resilience console, time-series telemetry collector, 100% offline `.mmdb` GeoIP/ASN resolver, live `SSE` stream, and **OIDC (PKCE S256) / HS256 JWT + 4-Tier RBAC (`admin` / `editor` / `viewer` / `none`)** BFF controller for **Frontier** and **Frontier Analytics**, written in pure **Rust** (`0` external crypto crates, `0` npm/frontend build dependencies).
 
-| OIDC / SSO Login (`Authorization Code + PKCE S256`) | Overview Dashboard (`18` Profiles, `24` Detectors, Oscilloscopes) |
+| OIDC / SSO Login (`Authorization Code + PKCE S256`) | Overview Dashboard (`24` Profiles, `24` Detectors, Oscilloscopes) |
 | :---: | :---: |
 | ![OIDC SSO Login](../docs/assets/ui-login.png) | ![Overview](../docs/assets/ui-overview.png) |
 
 ---
 
-## Key Capabilities (`v1.3.1`)
+## Key Capabilities (`v1.3.2`)
 
 - **Browser-Region Aware `EN` / `RU` Localization (`EN` Default)**:
   - Defaults to **English (`EN`)** globally and automatically activates **Russian (`RU`)** when the browser's primary locale/region is Russian (`ru`, `ru-RU`, `-RU`), with an instant `EN` / `RU` toggle pill persisted in `localStorage`.
@@ -22,7 +22,7 @@ Responsive desktop & mobile (PWA) L3/L4 perimeter defense and middlebox resilien
   - Resolves `ASN`, carrier `BGP` prefix, and country 100% offline from local MaxMind/DB-IP `.mmdb` files (`0` external internet calls) and streams live snapshots over non-blocking `Server-Sent Events` (`GET /api/events/stream`).
   - 1-hour ring buffer (`1800` samples at `2 s` resolution, optional `FRONTIER_WEB_TIMESERIES_PATH` persistence) with Grafana-style legend series filtering (`solo` click and `Cmd/Ctrl + Click`) and `Live 2s` freeze toggle.
 - **6 Operator Workspaces**:
-  1. **Overview**: 6 KPI cards, dual-channel oscilloscopes, `TLS SNI` routing matrix, **18 L3/L4 shaping profiles (`S1–S12` + 6 4-phase hybrids with phase formulas)**, **24 transport anomaly detectors (`H1–H24`)**, and `/24 & /48` subnet tables (`active_hybrid` badges, client IPs, GeoIP flags, carrier ASNs, and 1-click Analytics / Playbook pin shortcuts).
+  1. **Overview**: 6 KPI cards, dual-channel oscilloscopes, `TLS SNI` routing matrix, **24 L3/L4 shaping profiles (`S1–S12` + 4 anchors + 8 generative 4-phase hybrids with phase formulas)**, **24 transport anomaly detectors (`H1–H24`)**, and `/24 & /48` subnet tables (`active_hybrid` badges, client IPs, GeoIP flags, carrier ASNs, and 1-click Analytics / Playbook pin shortcuts).
   2. **Packet X-Ray**: byte-level handshake slice timeline for the latest 32 TCP/TLS and UDP/QUIC handshakes (`SYN+ACK win`, `SNI`, bounded-`TTL+PAWS` decoys, `MicroPacer`, `JA4`, `ECH`).
   3. **Analytics (conditional when `frontier-analytics` is configured)**: three architectural sub-views (`📊 Slice & Dashboard` with **`HMM + Viterbi` carrier transit regimes**, `🧠 Strategy Playbook` with Weighted `Top-3 + Canary` Ensembles, 4-Tier QUIC, `MicroKnobs` & **Online `Int8 Residual NeuralEngine`** training/push, `🔬 Passports & dec Journal`), `0` background ClickHouse queries, CSV/JSONL export.
   4. **Shield**: manual & batch IP/CIDR enforcement into `@ban_ips` / `@ban_cidrs` (with two-step confirmation for destructive actions), 23-CIDR global scanner preset, configurable auto-ban strike thresholds (`H13`, `H18`), and scanner radar.

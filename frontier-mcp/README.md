@@ -1,4 +1,4 @@
-# `frontier-mcp` — Read-Only Model Context Protocol Server (`v1.3.1`)
+# `frontier-mcp` — Read-Only Model Context Protocol Server (`v1.3.2`)
 
 **English** | [Русский](README.ru.md)
 
@@ -20,6 +20,6 @@
   6. `frontier_packet_xray(only_anomalies=false, target_filter?, limit=10)` — byte-level TCP/TLS & UDP/QUIC handshake anatomy.
   7. `frontier_root_cause_diagnosis(target, hours=24, episode_gap_secs=60, max_events=2500)` — automated carrier/subnet root-cause diagnosis separating Pre-SNI radio/3WHS packet loss from Target-SNI TLS shaping failures, isolating BGP vs `/24` vs single-IP blast radius, clustering chronological failure episodes (RTT spikes & `ΔTTL` middlebox signatures), decoding `local_veto_mask` cascades, and ranking diagnostic findings.
   8. `frontier_timeline_anomalies(target?, hours=24, bucket_minutes=60)` — bucketed chronological timeline contrasting Pre-SNI loss vs Target-SNI TLS Win-Rate, median/p95 `SYN RTT`, winning vs failing profiles, and `[DEGRADATION SPIKE]` flags.
-  9. `frontier_compare_profiles(target?, hours=24, os_filter?)` — 18-profile physics cross-tabulation against client OS/`TSopt` (`Windows no-TSopt` vs `iOS`/`Android`), `SYN+ACK` window width, TCP retransmission rate, RTT, and `TLS ECH` flags.
+  9. `frontier_compare_profiles(target?, hours=24, os_filter?)` — 24-profile physics cross-tabulation against client OS/`TSopt` (`Windows no-TSopt` vs `iOS`/`Android`), `SYN+ACK` window width, TCP retransmission rate, RTT, and `TLS ECH` flags.
 - **Prompts:** `server-health`, `investigate-carrier`, `perimeter-security-digest`, `diagnose-carrier-incident`.
 - **Resources:** `frontier://status/live`, `frontier://ml/status`, `frontier://playbook/live`.

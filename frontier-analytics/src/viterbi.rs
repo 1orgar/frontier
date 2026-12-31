@@ -48,20 +48,20 @@ pub fn recommended_ensemble_for_regime(regime_idx: usize) -> Vec<EnsembleSlot> {
         // 3: post_hs_etc_shaper — 128 KiB PSD histogram morphing against statistical flow shapers
         3 => &[
             ("gen_cg_rg_fp_psd", 45),
-            ("gen_ms_rg_bt_psd", 35),
-            ("jitter_frame_morph", 20),
+            ("hybrid_bng_wide_psd", 35),
+            ("gen_ms_rg_bt_psd", 20),
         ],
         // 4: split_tcp_pep — 100% strictly ascending in-order sequence profiles for carrier PEP gateways
         4 => &[
-            ("hybrid_pep_morph", 55),
-            ("inorder_record_step", 25),
+            ("hybrid_pep_morph", 50),
+            ("hybrid_pep_psd", 30),
             ("gen_wc_ir_fp_ijm", 20),
         ],
         // 5: short_ix_no_decoy — zero fake TTL decoys to prevent H14 self-poisoning on short IX hops
         _ => &[
-            ("hybrid_ix_guillotine", 50),
-            ("decoy_free_microslice", 30),
-            ("hybrid_pep_morph", 20),
+            ("hybrid_ix_guillotine", 45),
+            ("hybrid_bng_wide_psd", 35),
+            ("decoy_free_microslice", 20),
         ],
     };
     pairs
@@ -341,7 +341,7 @@ pub fn decode_carrier_regimes_with_bgp(
                 || (is_ok_kind(&ev.kind)
                     && matches!(
                         ev.strategy.as_str(),
-                        "hybrid_pep_morph" | "inorder_record_step"
+                        "hybrid_pep_morph" | "hybrid_pep_psd" | "inorder_record_step"
                     )
                     && ev.syn_ttl > 190);
 

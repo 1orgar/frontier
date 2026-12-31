@@ -3,8 +3,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 pub const NUM_STRATEGIES: usize = 12;
-pub const NUM_HYBRIDS: usize = 6;
-pub const NUM_PROFILES: usize = NUM_STRATEGIES + NUM_HYBRIDS;
+pub const NUM_ANCHORS: usize = 4;
+pub const FIRST_GEN_SLOT: usize = NUM_STRATEGIES + NUM_ANCHORS; // 16
+pub const NUM_GEN_SLOTS: usize = 8;
+pub const NUM_HYBRIDS: usize = NUM_ANCHORS + NUM_GEN_SLOTS; // 12 (4 anchors + 8 generative slots)
+pub const NUM_PROFILES: usize = NUM_STRATEGIES + NUM_HYBRIDS; // 24
 pub const ALL_STRATEGIES_MASK: u16 = 0x0FFF;
 pub const ANTI_FREEZE_MASK: u16 = 0x0FF8;
 
@@ -38,9 +41,15 @@ pub const ALL_PROFILES: [&str; NUM_PROFILES] = [
     "inorder_record_step",
     "hybrid_pep_morph",
     "hybrid_ix_guillotine",
+    "hybrid_bng_wide_psd",
+    "hybrid_pep_psd",
     "gen_cg_rg_fp_psd",
+    "gen_pc_cg_fp_psd",
     "gen_ms_rg_bt_psd",
+    "gen_pc_jm_bt_psd",
+    "gen_cg_pc_nd_psd",
     "gen_wc_cg_fp_jm",
+    "gen_jm_dr_fp_psd",
     "gen_wc_ir_fp_ijm",
 ];
 
@@ -78,11 +87,19 @@ impl ParsedHybrid4Phase {
     }
 
     pub fn format_slug(self) -> String {
-        if self.inbound == 11 && self.server_hello == 11 && self.decoy == 0 && self.post_hs == 12 {
-            return "hybrid_pep_morph".to_string();
+        if self.inbound == 11 && self.server_hello == 11 && self.decoy == 0 {
+            if self.post_hs == 12 {
+                return "hybrid_pep_morph".to_string();
+            }
+            if self.post_hs >= 13 {
+                return "hybrid_pep_psd".to_string();
+            }
         }
         if self.inbound == 7 && self.server_hello == 4 && self.decoy == 0 && self.post_hs == 10 {
             return "hybrid_ix_guillotine".to_string();
+        }
+        if self.inbound == 9 && self.server_hello == 4 && self.decoy == 0 && self.post_hs >= 13 {
+            return "hybrid_bng_wide_psd".to_string();
         }
         let d_code = match self.decoy {
             0 => "nd",
@@ -177,6 +194,18 @@ pub fn parse_hybrid_4phase(name: &str) -> Option<ParsedHybrid4Phase> {
             decoy: 0,
             post_hs: 10,
         }),
+        "hybrid_bng_wide_psd" | "hybrid-bng-wide-psd" => Some(ParsedHybrid4Phase {
+            inbound: 9,
+            server_hello: 4,
+            decoy: 0,
+            post_hs: 13,
+        }),
+        "hybrid_pep_psd" | "hybrid-pep-psd" => Some(ParsedHybrid4Phase {
+            inbound: 11,
+            server_hello: 11,
+            decoy: 0,
+            post_hs: 13,
+        }),
         "hybrid_cpe_shield" | "hybrid-cpe-shield" => Some(ParsedHybrid4Phase {
             inbound: 9,
             server_hello: 4,
@@ -212,13 +241,13 @@ pub fn is_hybrid_profile_name(name: &str) -> bool {
 }
 
 #[inline]
-pub fn default_generative_slots_u32() -> [u32; 4] {
-    [
-        parse_hybrid_4phase(ALL_PROFILES[14]).unwrap().pack_u32(14),
-        parse_hybrid_4phase(ALL_PROFILES[15]).unwrap().pack_u32(15),
-        parse_hybrid_4phase(ALL_PROFILES[16]).unwrap().pack_u32(16),
-        parse_hybrid_4phase(ALL_PROFILES[17]).unwrap().pack_u32(17),
-    ]
+pub fn default_generative_slots_u32() -> [u32; NUM_GEN_SLOTS] {
+    std::array::from_fn(|k| {
+        let idx = FIRST_GEN_SLOT + k;
+        parse_hybrid_4phase(ALL_PROFILES[idx])
+            .unwrap()
+            .pack_u32(idx as u8)
+    })
 }
 
 #[inline]
@@ -231,27 +260,45 @@ pub fn profile_index_from_name(name: &str) -> Option<usize> {
         return Some(pos);
     }
     match trimmed.to_ascii_lowercase().as_str() {
-        "hybrid_cpe_shield" | "hybrid-cpe-shield" => return Some(14),
-        "hybrid_stealth_h2" | "hybrid-stealth-h2" => return Some(15),
-        "hybrid_cascade_paws" | "hybrid-cascade-paws" => return Some(16),
-        "hybrid_inorder_gate" | "hybrid-inorder-gate" => return Some(17),
+        "hybrid_cpe_shield" | "hybrid-cpe-shield" => return Some(16),
+        "hybrid_stealth_h2" | "hybrid-stealth-h2" => return Some(18),
+        "hybrid_cascade_paws" | "hybrid-cascade-paws" => return Some(21),
+        "hybrid_inorder_gate" | "hybrid-inorder-gate" => return Some(23),
         _ => {}
     }
     let parsed = parse_hybrid_4phase(trimmed)?;
-    if parsed.server_hello == 11 && parsed.post_hs == 12 {
-        if parsed.decoy == 0 {
+    if parsed.inbound == 11 && parsed.server_hello == 11 && parsed.decoy == 0 {
+        if parsed.post_hs == 12 {
             Some(12)
         } else {
-            Some(17)
+            Some(15)
         }
+    } else if parsed.server_hello == 11 {
+        Some(23)
     } else if parsed.decoy == 0 {
-        Some(13)
+        if parsed.inbound == 9 {
+            if parsed.server_hello == 4 {
+                Some(14)
+            } else {
+                Some(20)
+            }
+        } else {
+            Some(13)
+        }
     } else if parsed.decoy == 1 {
-        Some(15)
+        if parsed.server_hello == 10 {
+            Some(19)
+        } else {
+            Some(18)
+        }
     } else if parsed.inbound == 9 {
-        Some(14)
-    } else {
         Some(16)
+    } else if parsed.inbound == 5 {
+        Some(17)
+    } else if parsed.inbound == 10 || parsed.server_hello == 1 {
+        Some(22)
+    } else {
+        Some(21)
     }
 }
 

@@ -333,25 +333,52 @@ pub fn resolve_live_wave_profile(seed_profile: &str, active_gen_hybrids: &[Strin
     }
     match seed_profile {
         "gen_cg_rg_fp_psd" => valid_gen[0].to_string(),
+        "gen_pc_cg_fp_psd" => valid_gen
+            .get(1)
+            .copied()
+            .unwrap_or(valid_gen[0])
+            .to_string(),
         "gen_ms_rg_bt_psd" => valid_gen
             .iter()
             .copied()
             .find(|s| s.contains("_bt_"))
+            .or_else(|| valid_gen.get(2).copied())
             .or_else(|| valid_gen.get(1).copied())
+            .unwrap_or(valid_gen[0])
+            .to_string(),
+        "gen_pc_jm_bt_psd" => valid_gen
+            .get(3)
+            .copied()
+            .filter(|s| s.contains("_bt_") || s.contains("_nd_"))
+            .or_else(|| valid_gen.iter().copied().rfind(|s| s.contains("_bt_")))
+            .unwrap_or(valid_gen[0])
+            .to_string(),
+        "gen_cg_pc_nd_psd" => valid_gen
+            .iter()
+            .copied()
+            .find(|s| s.contains("_nd_"))
+            .or_else(|| valid_gen.get(4).copied())
             .unwrap_or(valid_gen[0])
             .to_string(),
         "gen_wc_cg_fp_jm" => valid_gen
             .iter()
             .copied()
             .find(|s| s.contains("_jm") && !s.contains("_ijm"))
+            .or_else(|| valid_gen.get(5).copied())
             .or_else(|| valid_gen.get(2).copied())
             .or_else(|| valid_gen.get(1).copied())
+            .unwrap_or(valid_gen[0])
+            .to_string(),
+        "gen_jm_dr_fp_psd" => valid_gen
+            .get(6)
+            .copied()
             .unwrap_or(valid_gen[0])
             .to_string(),
         "gen_wc_ir_fp_ijm" => valid_gen
             .iter()
             .copied()
-            .find(|s| s.contains("_ijm"))
+            .find(|s| s.contains("_ijm") || s.contains("_ir_"))
+            .or_else(|| valid_gen.get(7).copied())
             .or_else(|| valid_gen.get(3).copied())
             .unwrap_or("gen_wc_ir_fp_ijm")
             .to_string(),

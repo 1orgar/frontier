@@ -1,4 +1,4 @@
-# Frontier Analytics v1.3.1 (`frontier-analytics`)
+# Frontier Analytics v1.3.2 (`frontier-analytics`)
 
 > **Language:** **English** · [Русский](README.ru.md)
 
@@ -14,7 +14,7 @@ Standalone headless retrospective analytics, **`HMM + Viterbi` regime decoder**,
 
 1. **Zero-Impact HWM Ingestion over Binary Native TCP (`:9000`, `klickhouse`) + `hourly_strategy_rollup`**:
    - Reads only atomically sealed `seg-*.jsonl` and `dec-*.jsonl` files from the shared `/var/lib/frontier` spool volume (never contending with the `frontier` packet daemon over `active.jsonl`).
-   - Runs idempotent DDL schema migrations for `forensic_events`, `strategy_decisions`, `hourly_strategy_rollup` (`SummingMergeTree`), and `hourly_strategy_mv` on startup (`MergeTree`, `toYYYYMM(ts)` partitioning, retention TTLs, `knobs_digest UInt32`, and all 18 profiles).
+   - Runs idempotent DDL schema migrations for `forensic_events`, `strategy_decisions`, `hourly_strategy_rollup` (`SummingMergeTree`), and `hourly_strategy_mv` on startup (`MergeTree`, `toYYYYMM(ts)` partitioning, retention TTLs, `knobs_digest UInt32`, and all 24 profiles).
    - Persists its `analytics-hwm.json` cursor for duplicate-free restarts and automatically prunes aged local spool segments once ClickHouse block commits succeed.
 2. **Offline `.mmdb` Enrichment with Parent BGP Supernet Extraction (`src/mmdb.rs`)**:
    - Queries local `GeoLite2-ASN.mmdb` / `dbip-asn-lite.mmdb` and `GeoLite2-Country.mmdb` files (`0` external network requests).

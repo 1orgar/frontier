@@ -12,12 +12,12 @@
   <meta name="format-detection" content="telephone=no" />
   <title>FRONTIER · L3/L4 Perimeter Defense &amp; Session Integrity Console</title>
   <link rel="manifest" href="/manifest.webmanifest" />
-  <link rel="icon" href="/favicon.ico?v=1.3.1" sizes="16x16 32x32 64x64" />
-  <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png?v=1.3.1" />
-  <link rel="icon" type="image/png" sizes="64x64" href="/favicon-64.png?v=1.3.1" />
-  <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=1.3.1" />
-  <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png?v=1.3.1" />
-  <link rel="stylesheet" href="/styles.css?v=1.3.1" />
+  <link rel="icon" href="/favicon.ico?v=1.3.2" sizes="16x16 32x32 64x64" />
+  <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png?v=1.3.2" />
+  <link rel="icon" type="image/png" sizes="64x64" href="/favicon-64.png?v=1.3.2" />
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=1.3.2" />
+  <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png?v=1.3.2" />
+  <link rel="stylesheet" href="/styles.css?v=1.3.2" />
 </head>
 <body>
   <!-- Operator Authentication Overlay -->
@@ -144,7 +144,7 @@
         <div>
           <div class="topbar-title">
             FRONTIER
-            <span class="badge-ver" id="hdr-version">v1.3.1</span>
+            <span class="badge-ver" id="hdr-version">v1.3.2</span>
           </div>
           <div class="topbar-sub" id="hdr-conn-status" data-i18n="hdr.sync">Synchronizing with kernel plane...</div>
         </div>
@@ -327,7 +327,7 @@
       <div class="section-bar">
         <div>
           <span class="section-kicker">04 · Adaptive Traffic Shaping &amp; Heuristics</span>
-          <h2 class="section-title" data-i18n="ov.s4_title">18-Profile L3/L4 Shaping (12 Base + 6 Hybrids) &amp; 24 Detectors</h2>
+          <h2 class="section-title" data-i18n="ov.s4_title">24-Profile L3/L4 Shaping (12 Base + 12 Hybrids) &amp; 24 Detectors</h2>
         </div>
         <span class="muted" id="lbl-active-mode">Mode: polymorphic</span>
       </div>
@@ -1029,7 +1029,7 @@
           <span class="an-tab-icon" aria-hidden="true">📊</span>
           <span class="an-tab-copy">
             <span class="an-tab-title" data-i18n="an.tab_exp">Slice &amp; Dashboard</span>
-            <span class="an-tab-sub" data-i18n="an.tab_exp_sub">ClickHouse filters, timeline &amp; 12 profiles</span>
+            <span class="an-tab-sub" data-i18n="an.tab_exp_sub">ClickHouse filters, timeline &amp; 24 profiles</span>
           </span>
         </button>
         <button type="button" class="an-major-tab" role="tab" aria-selected="false" data-an-subtab="playbook">
@@ -1063,7 +1063,7 @@
           <button type="button" class="btn-ghost" data-an-preset="freezes_h7" data-i18n="an.q_frz">🧊 16–24 KiB Freezes (H7)</button>
           <button type="button" class="btn-ghost" data-an-preset="rst_fin" data-i18n="an.q_rst">⚡ Forged RST / FIN</button>
           <button type="button" class="btn-ghost" data-an-preset="new_h14_18" data-i18n="an.q_h14">🧬 H14–H18 Detectors (TTL/rwnd/ACK)</button>
-          <button type="button" class="btn-ghost" data-an-preset="strategies_cmp" data-i18n="an.q_cmp">🏆 12-Profile Benchmark</button>
+          <button type="button" class="btn-ghost" data-an-preset="strategies_cmp" data-i18n="an.q_cmp">🏆 24-Profile Benchmark</button>
           <button type="button" class="btn-ghost" data-an-preset="scanners" data-i18n="an.q_scan">🤖 External Scanners (:443)</button>
         </div>
         <form id="an-query-form" class="an-filter-form">
@@ -1110,13 +1110,19 @@
             <label class="field">
               <span data-i18n="an.f_strat">Shaping Profile</span>
               <select id="an-f-strategy">
-                <option value="" data-i18n="an.opt_all_strat">All 18 profiles (12 classic + 2 anchors + 4 generative)</option>
+                <option value="" data-i18n="an.opt_all_strat">All 24 profiles (12 classic + 4 anchors + 8 generative)</option>
                 <option value="gen_cg_rg_fp_psd">gen_cg_rg_fp_psd (Generative PSD)</option>
+                <option value="gen_pc_cg_fp_psd">gen_pc_cg_fp_psd (Generative PSD)</option>
                 <option value="gen_ms_rg_bt_psd">gen_ms_rg_bt_psd (Generative PSD)</option>
+                <option value="gen_pc_jm_bt_psd">gen_pc_jm_bt_psd (Generative PSD)</option>
+                <option value="gen_cg_pc_nd_psd">gen_cg_pc_nd_psd (Generative Zero-Decoy PSD)</option>
                 <option value="gen_wc_cg_fp_jm">gen_wc_cg_fp_jm (Generative 4-Phase)</option>
+                <option value="gen_jm_dr_fp_psd">gen_jm_dr_fp_psd (Generative Morph PSD)</option>
                 <option value="gen_wc_ir_fp_ijm">gen_wc_ir_fp_ijm (Generative 4-Phase)</option>
                 <option value="hybrid_pep_morph">hybrid_pep_morph (H12 Anchor)</option>
                 <option value="hybrid_ix_guillotine">hybrid_ix_guillotine (H14 Anchor)</option>
+                <option value="hybrid_bng_wide_psd">hybrid_bng_wide_psd (Wide-BNG/PSD Anchor)</option>
+                <option value="hybrid_pep_psd">hybrid_pep_psd (H12 PEP/PSD Anchor)</option>
                 <option value="single_hole">single_hole</option>
                 <option value="disorder_reverse">disorder_reverse</option>
                 <option value="dual_hole">dual_hole</option>
@@ -1156,7 +1162,7 @@
               <span data-i18n="an.f_grp">Group By</span>
               <select id="an-f-groupby">
                 <option value="asn" data-i18n="an.gb_asn">By Carrier (ASN)</option>
-                <option value="strategy" data-i18n="an.gb_strat">By 12 Shaping Profiles</option>
+                <option value="strategy" data-i18n="an.gb_strat">By 24 Shaping Profiles</option>
                 <option value="subnet" data-i18n="an.gb_sub">By Client Subnet (/24 &amp; /48)</option>
                 <option value="sni" data-i18n="an.gb_sni">By Target Domain (SNI)</option>
                 <option value="os" data-i18n="an.gb_os">By Client OS</option>
@@ -1292,8 +1298,8 @@
 
         <div class="section-bar">
           <div>
-            <span class="section-kicker">04c · Cross-ASN Waves, Slice Hypotheses &amp; 18-Profile Matrix</span>
-            <h2 class="section-title" data-i18n="an.pat_title">Cross-ASN Waves, Transport Patterns &amp; 18-Profile Matrix</h2>
+            <span class="section-kicker">04c · Cross-ASN Waves, Slice Hypotheses &amp; 24-Profile Matrix</span>
+            <h2 class="section-title" data-i18n="an.pat_title">Cross-ASN Waves, Transport Patterns &amp; 24-Profile Matrix</h2>
           </div>
         </div>
         <section id="patterns-grid" class="patterns-grid"></section>
@@ -1301,7 +1307,7 @@
         <section class="split-grid">
           <div class="panel-card">
             <div class="card-header">
-              <h3 data-i18n="an.mat_title">18-Profile Slice Performance Matrix</h3>
+              <h3 data-i18n="an.mat_title">24-Profile Slice Performance Matrix</h3>
               <span class="muted" data-i18n="an.mat_sub">Client handshakes only</span>
             </div>
             <div class="table-scroll mid-scroll">
@@ -1419,7 +1425,7 @@
         <div class="pb-ws-tier">
           <span class="engraved-kicker" data-i18n="pb.ml_kicker1">Int8 Residual MLP (L1 Cache · &lt; 120 ns)</span>
           <div class="pb-ws-val accent-gold" id="pb-ml-ver">v1 · physics_prior</div>
-          <div class="muted" id="pb-ml-inf" data-i18n="pb.ml_sub1">0 B hot-path heap allocs · 18 profiles + 6 MicroKnobs</div>
+          <div class="muted" id="pb-ml-inf" data-i18n="pb.ml_sub1">0 B hot-path heap allocs · 24 profiles + 6 MicroKnobs</div>
         </div>
         <div class="pb-ws-tier">
           <span class="engraved-kicker" data-i18n="pb.ml_kicker2">Adversarial ETC Mimicry Score</span>
@@ -1483,11 +1489,17 @@
             <input type="text" id="pb-pin-cidr" data-i18n-placeholder="pb.ph_cidr" placeholder="CIDR or IP (e.g. 198.51.100.0/24)" />
             <select id="pb-pin-strategy">
               <option value="gen_cg_rg_fp_psd">gen_cg_rg_fp_psd (Generative PSD)</option>
+              <option value="gen_pc_cg_fp_psd">gen_pc_cg_fp_psd (Generative PSD)</option>
               <option value="gen_ms_rg_bt_psd">gen_ms_rg_bt_psd (Generative PSD)</option>
+              <option value="gen_pc_jm_bt_psd">gen_pc_jm_bt_psd (Generative PSD)</option>
+              <option value="gen_cg_pc_nd_psd">gen_cg_pc_nd_psd (Generative Zero-Decoy PSD)</option>
               <option value="gen_wc_cg_fp_jm">gen_wc_cg_fp_jm (Generative 4-Phase)</option>
+              <option value="gen_jm_dr_fp_psd">gen_jm_dr_fp_psd (Generative Morph PSD)</option>
               <option value="gen_wc_ir_fp_ijm">gen_wc_ir_fp_ijm (Generative 4-Phase)</option>
               <option value="hybrid_pep_morph">hybrid_pep_morph (H12 Anchor)</option>
               <option value="hybrid_ix_guillotine">hybrid_ix_guillotine (H14 Anchor)</option>
+              <option value="hybrid_bng_wide_psd">hybrid_bng_wide_psd (Wide-BNG/PSD Anchor)</option>
+              <option value="hybrid_pep_psd">hybrid_pep_psd (H12 PEP/PSD Anchor)</option>
               <option value="record_guillotine">record_guillotine</option>
               <option value="paced_checkerboard">paced_checkerboard</option>
               <option value="paws_teardown">paws_teardown</option>
@@ -1627,6 +1639,6 @@
     </div>
   </div>
 
-  <script src="/app.js?v=1.3.1"></script>
+  <script src="/app.js?v=1.3.2"></script>
 </body>
 </html>

@@ -1,11 +1,11 @@
-# Технический доклад: Архитектура защиты периметра, генеративной 4-фазной гибридной устойчивости, Lossless PSD-шейпинга, Zero-Alloc Int8 ML, Read-Only MCP-аналитики и ClickHouse — Frontier v1.3.1
+# Технический доклад: Архитектура защиты периметра, 24-профильной генеративной 4-фазной гибридной устойчивости, Lossless PSD-шейпинга, Zero-Alloc Int8 ML, Read-Only MCP-аналитики и ClickHouse — Frontier v1.3.2
 
 > **Язык:** [English](FRONTIER_REPORT.md) · **Русский**
 
 **Frontier** — высокопроизводительная серверная система активной защиты сетевого периметра, устойчивости к транзитным middlebox-узлам (**L3/L4 Middlebox Resilience**) и обеспечения целостности транспортных сессий на Rust (Dual-Stack IPv4/IPv6), работающая прозрачно перед балансировщиком **HAProxy** без установки клиентских агентов на устройства пользователей.
 
 Система решает три взаимосвязанные задачи сетевой безопасности и адаптивной доставки трафика:
-1. **Защита периметра, 18-профильное 4-фазное гибридное управление трафиком L3/L4 (`S1–S12` + 6 гибридов) и 4-уровневая стратификация QUIC** (TLS 1.2/1.3, постквантовый `X25519MLKEM768`, `TLS ECH 0xfe0d`, сквозные TLS-потоки и QUIC/HTTP/3) с направленным **каузальным графом эскалации (Causal DAG)**, точечным фазовым ремонтом, взвешенными ансамблями `Top-3 + Canary`, динамическими `MicroKnobs(u64)` и **Zero-Alloc `Int8 Residual NeuralEngine` (`< 120 нс`)**.
+1. **Защита периметра, 24-профильное 4-фазное гибридное управление трафиком L3/L4 (`S1–S12` + 4 якоря + 8 генеративных гибридов) и 4-уровневая стратификация QUIC** (TLS 1.2/1.3, постквантовый `X25519MLKEM768`, `TLS ECH 0xfe0d`, сквозные TLS-потоки и QUIC/HTTP/3) с направленным **каузальным графом эскалации (Causal DAG)**, точечным фазовым ремонтом, взвешенными ансамблями `Top-3 + Canary`, динамическими `MicroKnobs(u64)` и **Zero-Alloc `Int8 Residual NeuralEngine` (`< 120 нс`)**.
 2. **Противодействие перехвату управления трафиком, спуфингу и сканерам (`H1–H24`)**, включая фильтрацию поддельных `TCP RST` / `TCP FIN`, транзитного повреждения `ServerHello` с `Fatal TLS Alert` (`H21`), скрытой инъекции поддельного редиректа (`ACK > SND.NXT`, `H16`), зажатия `TCP Window` (`H15`), перелёта TTL-обманок (`H14`), stateless raw-SYN сканеров (`masscan`/`zmap` и `64->128` облачных ботов, `H13`), синтетических аномалий `SYN` и невозможных стеков ОС (`H19`, `H20`, `H22`, `H23`), а также укороченных зондов `QUIC Initial` (`H24`).
 3. **Двухконтурное самообучение и онлайн-переобучение `Int8 ML`**: мгновенный автономный рефлекс ядра (`reflex-state.json`) на уровне `/24` & `/48` в сочетании с **ClickHouse Native TCP (`:9000`)** (`hourly_strategy_rollup`), декодером режимов **`HMM + Viterbi`** (`change-point`), **3-уровневым Cross-ASN Playbook ансамблей** и автоматическим 15-минутным дообучением `Int8`-модели под контролем Adversarial `ETC` Mimicry Discriminator.
 
@@ -31,7 +31,7 @@ flowchart LR
     Transit["Публичный транзитный канал (Middlebox / PEP / Сканеры)"]
     Nft["nftables: table ip/ip6 frontier"]
     FastPath["Ядерный Fast-Path (ct mark 0x40000)"]
-    NFQ["Frontier Engine (NFQUEUE 200 + SOCK_RAW · 18 профилей + Int8 ML)"]
+    NFQ["Frontier Engine (NFQUEUE 200 + SOCK_RAW · 24 профиля + Int8 ML)"]
     HAP["HAProxy 3.2 (L4 SNI + L7 SSL H2 / RFC 8441 + QUIC)"]
     Spool["Сегменты seg-*.jsonl & dec-*.jsonl"]
     Analytics["frontier-analytics (:9910 · HWM + Viterbi + Int8 Trainer)"]
@@ -66,9 +66,9 @@ flowchart LR
 
 ---
 
-## 2. 18 профилей шейпинга L3/L4 (`S1–S12` + 6 4-фазных гибридов), `Int8 ML` и граф каузальной эскалации
+## 2. 24 профиля шейпинга L3/L4 (`S1–S12` + 4 якоря + 8 генеративных 4-фазных гибридов), `Int8 ML` и граф каузальной эскалации
 
-В `src/polymorph.rs` реализовано 12 ортогональных базовых профилей (`S1–S12`) и 4-фазная композитная декомпозиция тракта (`HybridProfile(u32)`: `Фаза I Inbound SYN+ACK/ClientHello`, `Фаза II ServerHello + CCS`, `Фаза III Decoy/Control`, `Фаза IV Post-Handshake 24..128 КиБ`), объединяющая `2` топологических статических якоря (`hybrid_pep_morph`, `hybrid_ix_guillotine`) и `4` динамически порождаемых **генеративных 4-фазных гибрида (`gen_<p1>_<p2>_<d>_<p4>`)**, режим **`PsdHistogramMorph` (`psd`)** тримодального CDN/HTTP-2 шейпинга распределения размеров пакетов (`0` изменений AEAD-шифротекста), режим **`InorderJitterMorph` (`ijm`)** строго восходящего `TCP SEQ` для `Split-TCP PEP`, двухконтурный **Temporal Drift** (дрейф Вейля + смена эпох каждые `16 КиБ`) и динамические `MicroKnobs(u64)`, оцениваемые за `< 120 нс` в `src/neural.rs` (`Int8 Residual MLP`, 4-банковый lock-free `seqlock`, `0` `unsafe`, `0` аллокаций в куче):
+В `src/polymorph.rs` реализовано 12 ортогональных базовых профилей (`S1–S12`) и 4-фазная композитная декомпозиция тракта (`HybridProfile(u32)`: `Фаза I Inbound SYN+ACK/ClientHello`, `Фаза II ServerHello + CCS`, `Фаза III Decoy/Control`, `Фаза IV Post-Handshake 24..128 КиБ`), объединяющая `4` топологических статических якоря (`hybrid_pep_morph`, `hybrid_ix_guillotine`, `hybrid_bng_wide_psd`, `hybrid_pep_psd`) и `8` динамически порождаемых **генеративных 4-фазных гибридов (`gen_<p1>_<p2>_<d>_<p4>`)** с Champion/Challenger Wilson-LCB элитизмом, режим **`PsdHistogramMorph` (`psd`)** тримодального CDN/HTTP-2 шейпинга распределения размеров пакетов (`0` изменений AEAD-шифротекста), режим **`InorderJitterMorph` (`ijm`)** строго восходящего `TCP SEQ` для `Split-TCP PEP`, двухконтурный **Temporal Drift** (дрейф Вейля + смена эпох каждые `16 КиБ`) и динамические `MicroKnobs(u64)`, оцениваемые за `< 120 нс` в `src/neural.rs` (`Int8 Residual MLP`, 4-банковый lock-free `seqlock`, `0` `unsafe`, `0` аллокаций в куче):
 - **Базовые out-of-order и SACK-профили (`S1–S4`)**: `single_hole`, `disorder_reverse`, `dual_hole`, `multi_slice`.
 - **Структурные TLS- и тайминг-профили (`S5–S8`)**:
   - `S5: record_guillotine` — нарезает коалесцированный полёт `ServerHello + CCS + EncryptedExtensions + Certificate` строго по `5 Б` заголовкам каждой TLS-записи в шахматном порядке;
@@ -121,7 +121,7 @@ flowchart LR
 
 ---
 
-## 5. Итоговый аудит качества, безопасности и покрытия (`v1.3.1`)
+## 5. Итоговый аудит качества, безопасности и покрытия (`v1.3.2`)
 
 - **Форматирование и строгий Clippy (`-D warnings`)**: **`0` предупреждений** во всех четырёх крейтах (`frontier`, `frontier-analytics`, `frontier-web`, `frontier-mcp`), проверены `node --check static/app.js`, 100% полнота словарей локализации `EN`/`RU`, 4-уровневый RBAC (`admin` / `editor` / `viewer` / `none`), защита от SSRF/PROXY/OIDC-спуфинга, прогрессивная блокировка брутфорса MCP (`HTTP 429` + `Retry-After`) + 9 форензик-инструментов, генеративные 4-фазные гибриды + Lossless `PSD`-шейпинг + Cross-ASN корреляция + Adversarial Simulation и JSON-схема дашборда Grafana.
 - **Hot-Path Zero-Alloc бенчмарк (`tests/zero_alloc_and_perf.rs`, `--release`)**: строго **`0` аллокаций в куче** на пакетном тракте.

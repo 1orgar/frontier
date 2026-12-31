@@ -19,8 +19,8 @@ use crate::ml::{MlStatusReport, QuantizedModelBundle, train_quantized_neural_mod
 use crate::mmdb::MmdbEnricher;
 use crate::models::{
     ALL_PROFILES, AdversarialSimulationReport, CrossAsnCorrelationReport, DecisionChRow,
-    ForensicChRow, HwmChRow, HwmState, NUM_PROFILES, PlaybookConfig, RawDecisionRecord,
-    RawForensicRecord, StrategyPlaybook, now_unix_ms,
+    FIRST_GEN_SLOT, ForensicChRow, HwmChRow, HwmState, NUM_GEN_SLOTS, NUM_PROFILES, PlaybookConfig,
+    RawDecisionRecord, RawForensicRecord, StrategyPlaybook, now_unix_ms,
 };
 use crate::viterbi::decode_carrier_regimes;
 
@@ -498,9 +498,9 @@ impl AnalyticsEngine {
         let active_gen = self.ml_status.lock().unwrap().generative_hybrids.clone();
         let mut slot_names: [String; NUM_PROFILES] =
             std::array::from_fn(|i| ALL_PROFILES[i].to_string());
-        for (i, g) in active_gen.iter().take(4).enumerate() {
+        for (i, g) in active_gen.iter().take(NUM_GEN_SLOTS).enumerate() {
             if !g.is_empty() {
-                slot_names[14 + i] = g.clone();
+                slot_names[FIRST_GEN_SLOT + i] = g.clone();
             }
         }
         let (rep, _) = run_adversarial_simulation(&events, Some(&slot_names));

@@ -178,7 +178,7 @@ fn handle_single_message(upstream: &ReadOnlyUpstream, msg: &Value) -> McpOutcome
                     "name": "frontier-mcp",
                     "title": "Frontier Read-Only Telemetry & Intelligence MCP",
                     "version": env!("CARGO_PKG_VERSION"),
-                    "description": "Strictly read-only MCP observability server for Frontier L3/L4 perimeter defense, 18-profile hybrid ensembles, Int8 NeuralEngine, and ClickHouse carrier analytics."
+                    "description": "Strictly read-only MCP observability server for Frontier L3/L4 perimeter defense, 24-profile hybrid ensembles (4 anchors + 8 generative slots), Int8 NeuralEngine, and ClickHouse carrier analytics."
                 },
                 "instructions": "Use `frontier_status_briefing` first for an executive health check separating subscriber carrier Win-Rate from external scanner probes. All tools on this server are strictly read-only."
             });

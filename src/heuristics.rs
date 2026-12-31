@@ -2350,7 +2350,7 @@ impl HeuristicsEngine {
             && rule.ensemble_len > 0
         {
             // Softmax / Boltzmann Canary exploration (`1..=25%`) over physically valid profiles
-            // outside the active Top-3 ensemble (including live evolved generative slots `14..18`!)
+            // outside the active Top-3 ensemble (including live evolved generative slots `16..24`!)
             let count = (rule.ensemble_len as usize).min(3);
             if rule.canary_pct > 0 && ((nonce % 100) as u8) < rule.canary_pct && all_twelve_open {
                 let mut adj_logits = [i32::MIN; NUM_PROFILES];
@@ -2520,17 +2520,21 @@ impl HeuristicsEngine {
         // Automatic Fast-ML Hybrid synthesis when multiple cascaded conditions co-exist on the route:
         if all_twelve_open && !chosen.is_hybrid() {
             if pep_mode && boost_128k {
-                // Split-TCP PEP + Post-HS byte freeze -> Topological Anchor #1: `hybrid_pep_morph`
-                chosen = HybridProfile::from_profile_index(12);
+                // Split-TCP PEP + Post-HS byte freeze -> Anchor #4 `hybrid_pep_psd` or Anchor #1 `hybrid_pep_morph`
+                chosen = HybridProfile::from_profile_index(if (nonce & 1) == 0 { 12 } else { 15 });
+            } else if decoy_suppressed && min_synack_floor >= 32 {
+                // Short IX hop (H14) + Narrow-window BNG filter (H3) -> Anchor #3: `hybrid_bng_wide_psd`
+                chosen = HybridProfile::from_profile_index(14);
             } else if decoy_suppressed && boost_128k {
-                // Short IX hop (H14) + Post-HS freeze (H7/H15) -> Topological Anchor #2: `hybrid_ix_guillotine`
-                chosen = HybridProfile::from_profile_index(13);
+                // Short IX hop (H14) + Post-HS freeze (H7/H15) -> Anchor #2 `hybrid_ix_guillotine` or Anchor #3 `hybrid_bng_wide_psd`
+                chosen = HybridProfile::from_profile_index(if (nonce & 1) == 0 { 13 } else { 14 });
             } else if min_synack_floor >= 32 && boost_128k {
-                // Narrow SYN+ACK rejected by CPE (H3) + Post-HS freeze -> Wide-window PSD Generative Hybrid (`14` if TSopt, `15` if no-TSopt)
-                chosen = NeuralEngine::generative_profile_from_slots(
-                    if has_tsopt { 14 } else { 15 },
-                    &gen_slots,
-                );
+                // Narrow SYN+ACK rejected by CPE (H3) + Post-HS freeze -> Wide-window PSD Generative Hybrid (`16` if TSopt) or Anchor #3 (`14` if no-TSopt)
+                chosen = if has_tsopt {
+                    NeuralEngine::generative_profile_from_slots(16, &gen_slots)
+                } else {
+                    HybridProfile::from_profile_index(14)
+                };
             }
         }
 
