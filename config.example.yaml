@@ -143,10 +143,12 @@ desync:
   two_stage_split: true
   # Stage 3: Lossless (0 RTO) outbound ServerHello segmentation
   desync_server_hello: true
-  # Stage 4: Sub-MSS shaping of initial 64 KiB (or 48 packets) of server responses before fast-path handoff (`0` = disabled)
+  # Stage 4: Sub-MSS shaping of initial 64 KiB (or 48 packets) of server responses (`0` = disabled)
   outbound_shaping_bytes: 65536
   outbound_shaping_packets: 48
   outbound_split_min_payload: 160
+  # Dynamic aperiodic epoch & PSD profile drift across long-lived (10+ min) WebSocket/H2 sessions
+  long_session_drift_enabled: true
   outbound_shaping_ttl: "60s"
   # Must remain >= 1 so iOS/Android stacks never enter Zero-Window Probe backoff
   clamped_ack_window: 2

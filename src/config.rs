@@ -263,6 +263,8 @@ pub struct DesyncConfig {
     pub outbound_split_min_payload: usize,
     /// Idle timeout for active post-handshake outbound shaping flows before promoting to `RstGuardTable`.
     pub outbound_shaping_ttl: String,
+    /// Dynamic aperiodic epoch & burst-idle profile drift across long-lived (`10+ min`) sessions.
+    pub long_session_drift_enabled: bool,
     pub clamped_ack_window: u16,
     pub clamped_ack_window_min: u16,
     pub clamped_ack_window_max: u16,
@@ -436,6 +438,7 @@ pub struct RuntimeConfigPatch {
     pub outbound_shaping_bytes: Option<u32>,
     pub outbound_shaping_packets: Option<u32>,
     pub outbound_split_min_payload: Option<usize>,
+    pub long_session_drift_enabled: Option<bool>,
     pub clamped_ack_window: Option<u16>,
     pub clamped_ack_window_min: Option<u16>,
     pub clamped_ack_window_max: Option<u16>,
@@ -652,6 +655,7 @@ impl Default for DesyncConfig {
             outbound_shaping_packets: 48,
             outbound_split_min_payload: 160,
             outbound_shaping_ttl: "60s".to_string(),
+            long_session_drift_enabled: true,
             clamped_ack_window: 2,
             clamped_ack_window_min: 1,
             clamped_ack_window_max: 4,
@@ -942,6 +946,9 @@ impl AppConfig {
         }
         if let Some(v) = patch.outbound_split_min_payload {
             next.desync.outbound_split_min_payload = v;
+        }
+        if let Some(v) = patch.long_session_drift_enabled {
+            next.desync.long_session_drift_enabled = v;
         }
         if let Some(v) = patch.clamped_ack_window {
             next.desync.clamped_ack_window = v;

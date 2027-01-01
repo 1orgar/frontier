@@ -2049,11 +2049,12 @@ mod tests {
             ],
         );
         let mat = map_strategy_matrix_rows(vec![sm_rt]);
-        assert_eq!(mat.len(), 24);
+        assert_eq!(mat.len(), 32);
         assert_eq!(mat[4].strategy, "record_guillotine");
         assert_eq!(mat[14].strategy, "hybrid_bng_wide_psd");
         assert_eq!(mat[15].strategy, "hybrid_pep_psd");
         assert_eq!(mat[16].strategy, "gen_cg_rg_fp_psd");
+        assert_eq!(mat[31].strategy, "gen_wc_ir_nd_psd");
         assert_eq!(mat[4].win_rate_pct, 90.0);
         assert_eq!(mat[4].avg_rtt_ms, 20);
 

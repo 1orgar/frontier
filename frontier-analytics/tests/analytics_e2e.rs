@@ -1481,7 +1481,7 @@ async fn test_v1_2_viterbi_ensembles_ml_train_push_and_pre_3whs_bot_filter() {
     );
     assert_eq!(st_q, 200);
     let q_val: serde_json::Value = serde_json::from_slice(&body_q).unwrap();
-    assert_eq!(q_val["strategy_matrix"].as_array().unwrap().len(), 24);
+    assert_eq!(q_val["strategy_matrix"].as_array().unwrap().len(), 32);
     assert!(q_val["summary"]["tls_sni_win_rate_pct"].as_f64().is_some());
     assert!(q_val["cross_asn_correlations"].is_array());
     assert_eq!(
@@ -1505,7 +1505,7 @@ async fn test_v1_2_viterbi_ensembles_ml_train_push_and_pre_3whs_bot_filter() {
     assert_eq!(st_adv, 200);
     let adv_val: serde_json::Value = serde_json::from_slice(&body_adv).unwrap();
     assert!(adv_val["overall_evasion_score_pct"].as_u64().unwrap() >= 70);
-    assert_eq!(adv_val["profiles"].as_array().unwrap().len(), 24);
+    assert_eq!(adv_val["profiles"].as_array().unwrap().len(), 32);
 
     let (st_ml, _, body_ml) = raw_http(
         srv_addr,

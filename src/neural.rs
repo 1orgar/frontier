@@ -15,7 +15,7 @@ use crate::polymorph::{
 pub const NEURAL_FEATURES: usize = 16;
 pub const NEURAL_HIDDEN: usize = 24;
 pub const NEURAL_KNOB_OUTPUTS: usize = 6;
-pub const NEURAL_TOTAL_OUTPUTS: usize = NUM_PROFILES + NEURAL_KNOB_OUTPUTS; // 24 + 6 = 30
+pub const NEURAL_TOTAL_OUTPUTS: usize = NUM_PROFILES + NEURAL_KNOB_OUTPUTS; // 32 + 6 = 38
 
 /// Hidden transit regime decoded by `HMM + Viterbi` in `frontier-analytics`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -178,7 +178,7 @@ impl SocketContext {
 }
 
 /// Cache-line-aligned quantized `Int8 Residual MLP` (`y = W_lin·x + W_out·ReLU(W_hid·x + b_hid) + b_out`).
-/// Total footprint: `384 + 96 + 576 + 384 + 96 = 1,536 bytes` — fits completely inside L1d CPU cache!
+/// Weight footprint: `608 + 384 + 48 + 912 + 76 = 2,028 bytes` — fits completely inside L1d CPU cache!
 #[derive(Clone, Copy)]
 #[repr(C, align(64))]
 pub struct CompiledInt8Model {
@@ -193,17 +193,17 @@ pub struct CompiledInt8Model {
     pub b_out: [i16; NEURAL_TOTAL_OUTPUTS],
 }
 
-/// Stack-only result of a `< 120 ns` quantized forward pass (`0` heap allocations).
+/// Stack-only result of a `< 140 ns` quantized forward pass (`0` heap allocations).
 #[derive(Debug, Clone, Copy)]
 pub struct NeuralInference {
-    /// Logits in Q6-ish integer scale for all `24` profiles (`0..12` base + `12..16` anchors + `16..24` live generative slots).
+    /// Logits in Q6-ish integer scale for all `32` profiles (`0..12` base + `12..16` anchors + `16..32` live generative slots).
     pub profile_logits: [i32; NUM_PROFILES],
     /// Synthesized dynamic `MicroKnobs` adapted to this exact socket & transit regime.
     pub knobs: MicroKnobs,
 }
 
 impl NeuralInference {
-    /// Scores ANY `HybridProfile` (`0..12` base, `12..16` topological anchor, `16..24` live generative slot,
+    /// Scores ANY `HybridProfile` (`0..12` base, `12..16` topological anchor, `16..32` live generative slot,
     /// or `255` custom scope-specialized `gen_<p1>_<p2>_<d>_<p4>`) in `< 15 ns` (`0` heap allocations).
     #[inline]
     pub fn score_hybrid(
@@ -307,26 +307,26 @@ pub struct QuantizedModelBundle {
     pub temperature_q6: u8,
     #[serde(default = "default_source")]
     pub source: String,
-    /// Flattened `NEURAL_TOTAL_OUTPUTS * NEURAL_FEATURES` (`24 * 16 = 384`) `i8` linear skip weights.
+    /// Flattened `NEURAL_TOTAL_OUTPUTS * NEURAL_FEATURES` (`38 * 16 = 608`) `i8` linear skip weights.
     pub w_lin: Vec<i8>,
     /// Flattened `NEURAL_HIDDEN * NEURAL_FEATURES` (`24 * 16 = 384`) `i8` hidden layer weights.
     pub w_hid: Vec<i8>,
     /// `NEURAL_HIDDEN` (`24`) `i16` hidden biases.
     pub b_hid: Vec<i16>,
-    /// Flattened `NEURAL_TOTAL_OUTPUTS * NEURAL_HIDDEN` (`24 * 24 = 576`) `i8` output residual weights.
+    /// Flattened `NEURAL_TOTAL_OUTPUTS * NEURAL_HIDDEN` (`38 * 24 = 912`) `i8` output residual weights.
     pub w_out: Vec<i8>,
-    /// `NEURAL_TOTAL_OUTPUTS` (`24`) `i16` output biases.
+    /// `NEURAL_TOTAL_OUTPUTS` (`38`) `i16` output biases.
     pub b_out: Vec<i16>,
-    /// Per-profile ETC statistical mimicry scores (`0..=100` for `24` profiles).
+    /// Per-profile ETC statistical mimicry scores (`0..=100` for `32` profiles).
     #[serde(default)]
     pub profile_mimicry_pct: Vec<u8>,
-    /// Packed `HybridProfile(u32)` encodings occupying live evolved generative slots `16..24`.
+    /// Packed `HybridProfile(u32)` encodings occupying live evolved generative slots `16..32`.
     #[serde(
         default = "default_generative_slots",
         deserialize_with = "deserialize_generative_slots"
     )]
     pub generative_slots: [u32; NUM_GEN_SLOTS],
-    /// Canonical `gen_<p1>_<p2>_<d>_<p4>` slugs corresponding to `generative_slots` (`16..24`).
+    /// Canonical `gen_<p1>_<p2>_<d>_<p4>` slugs corresponding to `generative_slots` (`16..32`).
     #[serde(default = "default_generative_slot_names")]
     pub generative_slot_names: Vec<String>,
 }
@@ -363,7 +363,7 @@ impl QuantizedModelBundle {
         let mut b_out = [0i16; NEURAL_TOTAL_OUTPUTS];
 
         // Baseline prior biases favoring proven anti-freeze & structural TLS-record profiles
-        // Indices 0..12: S1..S12; 12..16: 4 topological anchors; 16..24: 8 live generative seeds
+        // Indices 0..12: S1..S12; 12..16: 4 topological anchors; 16..32: 16 live generative seeds
         let base_priors: [i16; NUM_PROFILES] = [
             -20, // 0: single_hole
             10,  // 1: disorder_reverse
@@ -389,28 +389,34 @@ impl QuantizedModelBundle {
             36, // 21: gen_wc_cg_fp_jm (WinCascade + CcsGate + PAWS + JitterMorph)
             36, // 22: gen_jm_dr_fp_psd (JitterMorph + DisorderReverse + PAWS + PSD)
             35, // 23: gen_wc_ir_fp_ijm (WinCascade + InorderStep + PAWS + InorderMorph)
+            36, // 24: gen_rg_pc_fp_psd (Guillotine + Checkerboard + PAWS + PSD)
+            36, // 25: gen_ms_cg_fp_psd (MultiSlice + CcsGate + PAWS + PSD)
+            36, // 26: gen_cg_pc_bt_psd (WideGate + Checkerboard + BoundedTtl + PSD, TSopt-free)
+            36, // 27: gen_ms_rg_nd_psd (MultiSlice + Guillotine + NoDecoy + PSD, Short-IX & TSopt-free)
+            36, // 28: gen_pc_jm_nd_psd (Checkerboard + JitterMorph + NoDecoy + PSD, Short-IX & TSopt-free)
+            36, // 29: gen_dr_rg_fp_psd (DisorderReverse + Guillotine + PAWS + PSD)
+            36, // 30: gen_wc_ir_fp_psd (WinCascade + InorderStep + PAWS + PSD, PEP-compatible)
+            36, // 31: gen_wc_ir_nd_psd (WinCascade + InorderStep + NoDecoy + PSD, PEP & TSopt-free)
         ];
         b_out[..NUM_PROFILES].copy_from_slice(&base_priors);
 
         // Linear skip-connection physics (`f1` = has_tsopt, `f3` = carrier_proxy_ttl, `f4` = short_ix,
         // `f5` = rtt, `f10` = h2_alpn, `f13` = pep_mode, `f14` = boost_128k, `f15` = decoy_suppressed)
-        for &paws_idx in &[6usize, 16, 17, 21, 22, 23] {
+        for &paws_idx in &[6usize, 16, 17, 21, 22, 23, 24, 25, 29, 30] {
             w_lin[paws_idx][1] = 26; // requires TSopt
         }
-        for &pep_idx in &[11usize, 12, 15, 23] {
+        for &pep_idx in &[11usize, 12, 15, 23, 30, 31] {
             w_lin[pep_idx][3] = 24;
             w_lin[pep_idx][13] = 44;
         }
         // Specialist narrow-window Short-IX profiles (`decoy_free_microslice`, `hybrid_ix_guillotine`);
-        // all-weather Wide-Gate zero-decoy profiles (`14: hybrid_bng_wide_psd`, `20: gen_cg_pc_nd_psd`)
+        // all-weather Wide-Gate zero-decoy profiles (`14: hybrid_bng_wide_psd`, `20, 27, 28`)
         // receive their Short-IX boost via ReLU Neuron 0 so non-IX BNG flows suffer zero bipolar penalty!
         for &ix_idx in &[8usize, 13] {
             w_lin[ix_idx][4] = 26;
             w_lin[ix_idx][15] = 40;
         }
-        for &morph_idx in &[
-            4usize, 5, 10, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
-        ] {
+        for morph_idx in [4usize, 5, 10].into_iter().chain(12..NUM_PROFILES) {
             w_lin[morph_idx][10] = 14;
             w_lin[morph_idx][14] = 24;
         }
@@ -423,6 +429,8 @@ impl QuantizedModelBundle {
         w_out[14][0] = 26; // boosts `hybrid_bng_wide_psd`
         w_out[15][0] = 16; // boosts `hybrid_pep_psd`
         w_out[20][0] = 22; // boosts `gen_cg_pc_nd_psd`
+        w_out[27][0] = 22; // boosts `gen_ms_rg_nd_psd`
+        w_out[28][0] = 22; // boosts `gen_pc_jm_nd_psd`
         w_out[8][0] = 18; // boosts `decoy_free_microslice`
         w_out[6][0] = -20;
 
@@ -432,6 +440,8 @@ impl QuantizedModelBundle {
         w_hid[1][13] = 28;
         w_out[12][1] = 30; // boosts `hybrid_pep_morph`
         w_out[15][1] = 30; // boosts `hybrid_pep_psd`
+        w_out[30][1] = 24; // boosts `gen_wc_ir_fp_psd`
+        w_out[31][1] = 26; // boosts `gen_wc_ir_nd_psd`
         w_out[11][1] = 24; // boosts `inorder_record_step`
         w_out[0][1] = -28; // suppresses SACK single_hole
 
@@ -439,27 +449,27 @@ impl QuantizedModelBundle {
         w_hid[2][1] = 24;
         w_hid[2][10] = 24;
         w_hid[2][14] = 24;
-        for &g_idx in &[14usize, 15, 16, 17, 18, 19, 20, 21, 22, 23] {
-            w_out[g_idx][2] = 18;
+        for row in w_out.iter_mut().take(NUM_PROFILES).skip(14) {
+            row[2] = 18;
         }
         w_out[10][2] = 18; // `jitter_frame_morph`
 
         // Neuron 3: `Active injector / stateful regime (f12 > 0) AND TSopt (f1 > 0)` -> ACK-gated PAWS generative hybrids
         w_hid[3][1] = 24;
         w_hid[3][12] = 28;
-        w_out[16][3] = 18;
-        w_out[17][3] = 18;
-        w_out[21][3] = 22;
-        w_out[22][3] = 18;
-        w_out[23][3] = 18;
+        for &inj_idx in &[16usize, 17, 21, 22, 23, 24, 25, 29, 30] {
+            w_out[inj_idx][3] = if inj_idx == 21 { 22 } else { 18 };
+        }
 
         // Neuron 4: `Windows / no-TSopt (f1 < 0) AND H2 stream (f10 > 0)` -> TSopt-free anchors & generative slots
         w_hid[4][1] = -28;
         w_hid[4][10] = 28;
-        w_out[18][4] = 24; // `gen_ms_rg_bt_psd`
-        w_out[19][4] = 24; // `gen_pc_jm_bt_psd`
-        w_out[20][4] = 22; // `gen_cg_pc_nd_psd`
-        w_out[14][4] = 22; // `hybrid_bng_wide_psd`
+        for &win_idx in &[18usize, 19, 26, 31] {
+            w_out[win_idx][4] = 24;
+        }
+        for &nd_idx in &[14usize, 20, 27, 28] {
+            w_out[nd_idx][4] = 22;
+        }
         w_out[13][4] = 18; // `hybrid_ix_guillotine`
 
         // Knob outputs (`NUM_PROFILES .. NUM_PROFILES + 6`):
@@ -495,10 +505,50 @@ impl QuantizedModelBundle {
             b_out: b_out.to_vec(),
             profile_mimicry_pct: vec![
                 68, 74, 72, 84, 93, 91, 89, 86, 88, 87, 96, 85, 95, 96, 98, 97, 98, 97, 97, 97, 97,
-                94, 96, 93,
+                94, 96, 93, 97, 97, 97, 97, 97, 96, 96, 96,
             ],
             generative_slots: default_generative_slots(),
             generative_slot_names: default_generative_slot_names(),
+        }
+    }
+
+    /// Losslessly upgrades legacy `18`-profile (`24` outputs) or `24`-profile (`30` outputs) persisted bundles
+    /// to the `32`-profile (`38` outputs) layout, preserving all trained profile and MicroKnob weights.
+    pub fn upgrade_legacy_outputs(&mut self) {
+        let old_total = self.b_out.len();
+        if (old_total != 24 && old_total != 30)
+            || self.w_lin.len() != old_total * NEURAL_FEATURES
+            || self.w_out.len() != old_total * NEURAL_HIDDEN
+        {
+            return;
+        }
+        let old_profiles = old_total - NEURAL_KNOB_OUTPUTS;
+        let def = Self::physics_default();
+
+        let mut new_w_lin = def.w_lin.clone();
+        new_w_lin[..old_profiles * NEURAL_FEATURES]
+            .copy_from_slice(&self.w_lin[..old_profiles * NEURAL_FEATURES]);
+        new_w_lin[NUM_PROFILES * NEURAL_FEATURES..]
+            .copy_from_slice(&self.w_lin[old_profiles * NEURAL_FEATURES..]);
+
+        let mut new_w_out = def.w_out.clone();
+        new_w_out[..old_profiles * NEURAL_HIDDEN]
+            .copy_from_slice(&self.w_out[..old_profiles * NEURAL_HIDDEN]);
+        new_w_out[NUM_PROFILES * NEURAL_HIDDEN..]
+            .copy_from_slice(&self.w_out[old_profiles * NEURAL_HIDDEN..]);
+
+        let mut new_b_out = def.b_out.clone();
+        new_b_out[..old_profiles].copy_from_slice(&self.b_out[..old_profiles]);
+        new_b_out[NUM_PROFILES..].copy_from_slice(&self.b_out[old_profiles..]);
+
+        self.w_lin = new_w_lin;
+        self.w_out = new_w_out;
+        self.b_out = new_b_out;
+        if self.profile_mimicry_pct.len() < NUM_PROFILES {
+            let mut mim = def.profile_mimicry_pct;
+            let copy_n = self.profile_mimicry_pct.len().min(old_profiles);
+            mim[..copy_n].copy_from_slice(&self.profile_mimicry_pct[..copy_n]);
+            self.profile_mimicry_pct = mim;
         }
     }
 
@@ -635,14 +685,14 @@ pub struct NeuralTelemetrySnapshot {
 }
 
 const W_LIN_WORD_OFF: usize = 3;
-const W_HID_WORD_OFF: usize = W_LIN_WORD_OFF + NEURAL_TOTAL_OUTPUTS * (NEURAL_FEATURES / 8); // 3 + 60 = 63
-const B_HID_WORD_OFF: usize = W_HID_WORD_OFF + NEURAL_HIDDEN * (NEURAL_FEATURES / 8); // 63 + 48 = 111
+const W_HID_WORD_OFF: usize = W_LIN_WORD_OFF + NEURAL_TOTAL_OUTPUTS * (NEURAL_FEATURES / 8); // 3 + 76 = 79
+const B_HID_WORD_OFF: usize = W_HID_WORD_OFF + NEURAL_HIDDEN * (NEURAL_FEATURES / 8); // 79 + 48 = 127
 const B_HID_WORDS: usize = (NEURAL_HIDDEN * 2).div_ceil(8); // 6
-const W_OUT_WORD_OFF: usize = B_HID_WORD_OFF + B_HID_WORDS; // 111 + 6 = 117
-const B_OUT_WORD_OFF: usize = W_OUT_WORD_OFF + NEURAL_TOTAL_OUTPUTS * (NEURAL_HIDDEN / 8); // 117 + 90 = 207
-const B_OUT_WORDS: usize = (NEURAL_TOTAL_OUTPUTS * 2).div_ceil(8); // ceil(60 / 8) = 8
-const MODEL_PACKED_WORDS: usize = B_OUT_WORD_OFF + B_OUT_WORDS; // 215
-const MODEL_PACKED_BYTES: usize = MODEL_PACKED_WORDS * 8; // 1720 B (< 1.7 KiB, L1-resident)
+const W_OUT_WORD_OFF: usize = B_HID_WORD_OFF + B_HID_WORDS; // 127 + 6 = 133
+const B_OUT_WORD_OFF: usize = W_OUT_WORD_OFF + NEURAL_TOTAL_OUTPUTS * (NEURAL_HIDDEN / 8); // 133 + 114 = 247
+const B_OUT_WORDS: usize = (NEURAL_TOTAL_OUTPUTS * 2).div_ceil(8); // ceil(76 / 8) = 10
+const MODEL_PACKED_WORDS: usize = B_OUT_WORD_OFF + B_OUT_WORDS; // 257
+const MODEL_PACKED_BYTES: usize = MODEL_PACKED_WORDS * 8; // 2056 B (~2.0 KiB, L1-resident)
 const NUM_MODEL_BANKS: usize = 4;
 
 impl CompiledInt8Model {
@@ -702,7 +752,7 @@ impl CompiledInt8Model {
         let mut profile_logits = [0i32; NUM_PROFILES];
         profile_logits.copy_from_slice(&raw_out[..NUM_PROFILES]);
 
-        // Enforce hard dynamic physical masks across all 24 profiles (12 base + 4 anchors + 8 live generative slots)
+        // Enforce hard dynamic physical masks across all 32 profiles (12 base + 4 anchors + 16 live generative slots)
         for (idx, score) in profile_logits.iter_mut().enumerate() {
             let hp = if idx < FIRST_GEN_SLOT {
                 HybridProfile::from_profile_index(idx)
@@ -998,6 +1048,7 @@ impl NeuralEngine {
         if incoming.version == 0 {
             incoming.version = guard.version.saturating_add(1);
         }
+        incoming.upgrade_legacy_outputs();
         let defaults = default_generative_slots();
         for (k, slot) in incoming.generative_slots.iter_mut().enumerate() {
             if *slot == 0 {
@@ -1186,5 +1237,59 @@ mod tests {
         bad.w_lin.pop();
         assert!(engine2.apply_bundle(bad, None).is_err());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_legacy_18_and_24_profile_bundle_upgrade_to_32_profiles() {
+        let def = QuantizedModelBundle::physics_default();
+        assert_eq!(def.b_out.len(), NEURAL_TOTAL_OUTPUTS);
+        assert_eq!(def.generative_slots.len(), NUM_GEN_SLOTS);
+
+        // Simulate persisted v1.3.2 24-profile JSON bundle (30 outputs = 24 profiles + 6 knobs, 8 gen slots)
+        let mut legacy_24_json = serde_json::to_value(&def).unwrap();
+        legacy_24_json["generative_slots"] = serde_json::json!(&def.generative_slots[..8]);
+        legacy_24_json["generative_slot_names"] =
+            serde_json::json!(&def.generative_slot_names[..8]);
+        let mut b_out_24: Vec<i16> = def.b_out[..24]
+            .iter()
+            .chain(&def.b_out[32..38])
+            .copied()
+            .collect();
+        b_out_24[0] = 777;
+        b_out_24[24] = -111; // first knob in legacy 24-profile layout
+        legacy_24_json["b_out"] = serde_json::json!(b_out_24);
+        let w_lin_24: Vec<i8> = (0..24)
+            .chain(32..38)
+            .flat_map(|r| {
+                let s = r * NEURAL_FEATURES;
+                def.w_lin[s..s + NEURAL_FEATURES].iter().copied()
+            })
+            .collect();
+        legacy_24_json["w_lin"] = serde_json::json!(w_lin_24);
+        let w_out_24: Vec<i8> = (0..24)
+            .chain(32..38)
+            .flat_map(|r| {
+                let s = r * NEURAL_HIDDEN;
+                def.w_out[s..s + NEURAL_HIDDEN].iter().copied()
+            })
+            .collect();
+        legacy_24_json["w_out"] = serde_json::json!(w_out_24);
+        legacy_24_json["profile_mimicry_pct"] = serde_json::json!(&def.profile_mimicry_pct[..24]);
+
+        let legacy_24: QuantizedModelBundle =
+            serde_json::from_value(legacy_24_json).expect("deserialize legacy 8-slot JSON");
+        let engine = NeuralEngine::new();
+        let upgraded = engine
+            .apply_bundle(legacy_24, None)
+            .expect("24-profile legacy bundle must upgrade losslessly to 32 profiles");
+        assert_eq!(upgraded.b_out.len(), NEURAL_TOTAL_OUTPUTS);
+        assert_eq!(upgraded.generative_slots.len(), NUM_GEN_SLOTS);
+        assert_eq!(upgraded.generative_slot_names.len(), NUM_GEN_SLOTS);
+        assert_eq!(upgraded.profile_mimicry_pct.len(), NUM_PROFILES);
+        assert_eq!(upgraded.b_out[0], 777);
+        assert_eq!(
+            upgraded.b_out[32], -111,
+            "MicroKnob head must shift cleanly from index 24 to index 32"
+        );
     }
 }

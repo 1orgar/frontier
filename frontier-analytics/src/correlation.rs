@@ -1,9 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::models::{
-    CrossAsnCorrelationReport, CrossAsnCorrelationWave, EnsembleSlot, FREEZE_BUCKET_LABELS,
-    ForensicChRow, StrategyPlaybook, freeze_bucket_index, is_effective_failure_event, is_ok_kind,
-    is_scanner_kind, now_unix_ms,
+    ALL_PROFILES, CrossAsnCorrelationReport, CrossAsnCorrelationWave, EnsembleSlot, FIRST_GEN_SLOT,
+    FREEZE_BUCKET_LABELS, ForensicChRow, MAX_ENSEMBLE_SLOTS, StrategyPlaybook, freeze_bucket_index,
+    is_effective_failure_event, is_ok_kind, is_scanner_kind, now_unix_ms,
+    rescale_ensemble_to_budget,
 };
 
 const CORRELATION_WINDOW_MS: u64 = 2 * 3_600_000; // 2h synchronized wave correlation window
@@ -331,6 +332,9 @@ pub fn resolve_live_wave_profile(seed_profile: &str, active_gen_hybrids: &[Strin
     if valid_gen.is_empty() {
         return seed_profile.to_string();
     }
+    if valid_gen.contains(&seed_profile) {
+        return seed_profile.to_string();
+    }
     match seed_profile {
         "gen_cg_rg_fp_psd" => valid_gen[0].to_string(),
         "gen_pc_cg_fp_psd" => valid_gen
@@ -382,7 +386,16 @@ pub fn resolve_live_wave_profile(seed_profile: &str, active_gen_hybrids: &[Strin
             .or_else(|| valid_gen.get(3).copied())
             .unwrap_or("gen_wc_ir_fp_ijm")
             .to_string(),
-        other => other.to_string(),
+        other => {
+            if let Some(slot_k) = ALL_PROFILES[FIRST_GEN_SLOT..]
+                .iter()
+                .position(|&p| p == other)
+                && let Some(&mapped) = valid_gen.get(slot_k)
+            {
+                return mapped.to_string();
+            }
+            other.to_string()
+        }
     }
 }
 
@@ -404,7 +417,7 @@ pub fn immunize_playbook_with_correlations_and_slots(
     active_gen_hybrids: &[String],
 ) {
     const WAVE_WEIGHT_PCT: u8 = 22;
-    const KEEP_BUDGET_PCT: u16 = 78;
+    const KEEP_BUDGET_PCT: u8 = 78;
 
     if report.waves.is_empty() {
         return;
@@ -438,20 +451,10 @@ pub fn immunize_playbook_with_correlations_and_slots(
                 resolve_live_wave_profile(&wave.recommended_profile, active_gen_hybrids);
             if !rule.ensemble.is_empty() && !rule.ensemble.iter().any(|s| s.profile == wave_profile)
             {
-                if rule.ensemble.len() >= 3 {
+                if rule.ensemble.len() >= MAX_ENSEMBLE_SLOTS {
                     rule.ensemble.pop();
                 }
-                if rule.ensemble.len() == 1 {
-                    rule.ensemble[0].weight_pct = KEEP_BUDGET_PCT as u8;
-                } else if rule.ensemble.len() == 2 {
-                    let raw0 = rule.ensemble[0].weight_pct.max(1) as u16;
-                    let raw1 = rule.ensemble[1].weight_pct.max(1) as u16;
-                    let raw_sum = raw0 + raw1;
-                    let w0 =
-                        ((raw0 * KEEP_BUDGET_PCT + (raw_sum / 2)) / raw_sum).clamp(15, 63) as u8;
-                    rule.ensemble[0].weight_pct = w0;
-                    rule.ensemble[1].weight_pct = (KEEP_BUDGET_PCT as u8) - w0;
-                }
+                rescale_ensemble_to_budget(&mut rule.ensemble, KEEP_BUDGET_PCT);
                 rule.ensemble.push(EnsembleSlot {
                     profile: wave_profile,
                     weight_pct: WAVE_WEIGHT_PCT,

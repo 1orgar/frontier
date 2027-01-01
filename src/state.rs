@@ -5,6 +5,7 @@ use std::sync::Mutex;
 use crate::config::QuicProfile;
 use crate::packet::TcpOsClass;
 use crate::polymorph::{ConcreteStrategy, HybridProfile, MicroKnobs};
+use crate::tls::{Ja4Anatomy, MAX_TLS_TAIL_STITCH};
 
 pub const NUM_SHARDS: usize = 16;
 pub const PREFIX_BUF_CAP: usize = 256;
@@ -205,12 +206,46 @@ pub struct FlowState {
     pub real_client_ip: IpAddr,
     /// Creation timestamp in monotonic milliseconds.
     pub created_ms: u64,
+    /// Monotonic timestamp (`ms`) when the TLS handshake completed (`0` while pre-ServerHello).
+    pub hs_completed_ms: u64,
     /// Declared full TLS record size (`5 + record_len`) when known across split segments.
     pub tls_total_hint: u16,
     /// Stream offset where the next TLS extension begins (allows skipping 1216B PQ `key_share` across segments).
     pub tls_next_ext_offset: u16,
     /// Stream offset where the TLS extensions block ends.
     pub tls_ext_end_offset: u16,
+    /// Partial JA4 TLS anatomy accumulated across multi-segment `ClientHello` fragments (`0` heap allocations).
+    pub partial_ja4: Ja4Anatomy,
+    /// Trailing `1..=31` bytes of a split extension header or compact metadata extension (`ALPN`) at the end of Segment 1.
+    pub tail_ext_hdr: [u8; MAX_TLS_TAIL_STITCH],
+    /// Length (`0..=31`) of `tail_ext_hdr`.
+    pub tail_ext_hdr_len: u8,
+    /// True when a recognized `FastPath` (`bypass_sni_domains`) truncated PQ `ClientHello` awaits Segment 2 for `ALPN h2`.
+    pub fastpath_awaiting_tail: bool,
+    /// True when a long-lived (`10+ min`) session finished its current morphed burst and coasts zero-copy (`Accept`).
+    pub coasting_after_burst: bool,
+    /// Current dynamic non-stationary profile/PSD drift epoch index (`0, 1, 2, ...`).
+    pub drift_epoch: u16,
+    /// Number of dynamic long-session re-morph pulses triggered after initial post-handshake burst.
+    pub remorph_pulses: u16,
+    /// Aperiodic idle quiet-gap threshold (`ms`, `1500..=5200`) before an `Idle -> Burst` transition triggers a morphed pulse.
+    pub idle_remorph_gap_ms: u16,
+    /// Cumulative `shaped_outbound_bytes` threshold at which the next aperiodic intra-flow epoch shift fires.
+    pub next_epoch_at_bytes: u32,
+    /// Monotonic timestamp (`ms`) at which the next time-driven aperiodic epoch shift fires.
+    pub next_epoch_at_ms: u64,
+    /// Remaining zero-copy coasting byte allowance (`278..=933 KiB`) before a stochastic morphed volume pulse fires.
+    pub coast_bytes_remaining: u32,
+    /// Byte budget (`18..=45 KiB`) of the currently active re-morph pulse (`remorph_pulses > 0`).
+    pub active_pulse_budget_bytes: u32,
+    /// Packet budget (`14..=32`) of the currently active re-morph pulse (`remorph_pulses > 0`).
+    pub active_pulse_budget_pkts: u16,
+    /// Monotonic timestamp (`ms`) of the most recent outbound data packet on this session.
+    pub last_outbound_data_ms: u64,
+    /// Outbound bytes shaped within the current re-morph pulse.
+    pub pulse_shaped_bytes: u32,
+    /// Outbound packets shaped within the current re-morph pulse.
+    pub pulse_shaped_pkts: u16,
     /// Number of initial TLS/PROXY prefix bytes buffered from multi-stage window splits (`<= 256B`).
     pub prefix_len: u16,
     /// Inline zero-allocation prefix buffer for reassembling client-split TLS headers & SNI across segments.
@@ -385,6 +420,30 @@ impl ShardedFlowTable {
         now_ms: u64,
         handshake_ttl_ms: u64,
         shaping_ttl_ms: u64,
+        on_expired: F,
+    ) -> usize
+    where
+        F: FnMut(FlowKey, FlowState),
+    {
+        self.sweep_expired_with_long_session_ttl(
+            now_ms,
+            handshake_ttl_ms,
+            shaping_ttl_ms,
+            shaping_ttl_ms,
+            false,
+            on_expired,
+        )
+    }
+
+    /// Sweeps expired handshake entries (`!shaping_outbound`), transient shaping flows (`shaping_ttl_ms`),
+    /// and long-lived (`10+ min`) drift-supervised tunnels (`long_session_ttl_ms`, e.g. `1h`).
+    pub fn sweep_expired_with_long_session_ttl<F>(
+        &self,
+        now_ms: u64,
+        handshake_ttl_ms: u64,
+        shaping_ttl_ms: u64,
+        long_session_ttl_ms: u64,
+        long_session_drift_enabled: bool,
         mut on_expired: F,
     ) -> usize
     where
@@ -397,7 +456,13 @@ impl ShardedFlowTable {
                 let mut guard = shard.lock().unwrap();
                 guard.map.retain(|k, v| {
                     let eff_ttl = if v.shaping_outbound {
-                        shaping_ttl_ms
+                        if v.coasting_after_burst
+                            || (long_session_drift_enabled && v.shaped_outbound_bytes > 0)
+                        {
+                            long_session_ttl_ms
+                        } else {
+                            shaping_ttl_ms
+                        }
                     } else {
                         handshake_ttl_ms
                     };
@@ -714,9 +779,26 @@ mod tests {
             decoy_ttl_sent: 0,
             real_client_ip: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1)),
             created_ms,
+            hs_completed_ms: 0,
             tls_total_hint: 0,
             tls_next_ext_offset: 0,
             tls_ext_end_offset: 0,
+            partial_ja4: Ja4Anatomy::default(),
+            tail_ext_hdr: [0u8; MAX_TLS_TAIL_STITCH],
+            tail_ext_hdr_len: 0,
+            fastpath_awaiting_tail: false,
+            coasting_after_burst: false,
+            drift_epoch: 0,
+            remorph_pulses: 0,
+            idle_remorph_gap_ms: 0,
+            next_epoch_at_bytes: 0,
+            next_epoch_at_ms: 0,
+            coast_bytes_remaining: 0,
+            active_pulse_budget_bytes: 0,
+            active_pulse_budget_pkts: 0,
+            last_outbound_data_ms: 0,
+            pulse_shaped_bytes: 0,
+            pulse_shaped_pkts: 0,
             prefix_len: 0,
             prefix_buf: [0u8; PREFIX_BUF_CAP],
             has_h2_alpn: false,

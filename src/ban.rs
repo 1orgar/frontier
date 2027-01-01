@@ -1009,6 +1009,31 @@ impl BanManager {
         };
     }
 
+    /// Upgrades an existing `SniStatSlot` with an `ALPN h2` hit when TCP Segment 2+ of a
+    /// truncated post-quantum `ClientHello` reveals `h2` without double-counting `handshakes`.
+    #[inline]
+    pub fn upgrade_sni_h2_hit(&self, sni: Option<&str>) {
+        let raw_name = match sni {
+            Some(h) if !h.is_empty() => h.as_bytes(),
+            _ => b"<no-sni>",
+        };
+        let mut norm = [0u8; 64];
+        let len = raw_name.len().min(64);
+        for i in 0..len {
+            norm[i] = raw_name[i].to_ascii_lowercase();
+        }
+        let mut table = self.sni_stats.lock().unwrap();
+        for slot in table.iter_mut() {
+            if slot.active
+                && slot.domain_len as usize == len
+                && slot.domain_bytes[..len] == norm[..len]
+            {
+                slot.h2_count = slot.h2_count.saturating_add(1);
+                return;
+            }
+        }
+    }
+
     /// Hot-path suspect strike recorder (`0` heap allocations).
     /// Returns `Some(BanSource)` when the strike threshold is reached and the IP is newly auto-banned.
     pub fn record_suspect_strike(

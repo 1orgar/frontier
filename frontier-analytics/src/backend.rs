@@ -10,12 +10,12 @@ use crate::models::{
     ALL_PROFILES, ALL_STRATEGIES, ALL_STRATEGIES_MASK, ANTI_FREEZE_MASK, AsnFacet,
     CarrierRegimeReport, DecisionChRow, DiscoveredPattern, EnsembleSlot, FREEZE_BUCKET_LABELS,
     FacetsResponse, ForensicChRow, FreezeBucketRow, GroupByDim, GroupedRow, HwmChRow, HwmState,
-    KindCountRow, MicroKnobsConfig, NUM_PROFILES, NUM_STRATEGIES, PlaybookConfig, PlaybookRule,
-    QueryRequest, QueryResponse, QuerySummary, StrategyPerfRow, StrategyPlaybook, TimelineBucket,
-    TtlClusterRow, choose_timeline_step_ms, classify_ttl_delta, freeze_bucket_index,
-    is_effective_failure_event, is_hybrid_profile_name, is_ok_kind, is_pre_3whs_scanner_probe,
-    is_pre_sni_failure_event, is_scanner_kind, now_unix_ms, parse_hybrid_4phase,
-    profile_index_from_name,
+    KindCountRow, MAX_ENSEMBLE_SLOTS, MicroKnobsConfig, NUM_PROFILES, NUM_STRATEGIES,
+    PlaybookConfig, PlaybookRule, QueryRequest, QueryResponse, QuerySummary, StrategyPerfRow,
+    StrategyPlaybook, TimelineBucket, TtlClusterRow, choose_timeline_step_ms, classify_ttl_delta,
+    freeze_bucket_index, is_effective_failure_event, is_hybrid_profile_name, is_ok_kind,
+    is_pre_3whs_scanner_probe, is_pre_sni_failure_event, is_scanner_kind, now_unix_ms,
+    parse_hybrid_4phase, profile_index_from_name, rescale_ensemble_to_budget,
 };
 
 const PLAYBOOK_RULE_TTL_MS: u64 = 48 * 3_600_000;
@@ -117,13 +117,21 @@ fn map_hybrid_to_base_strategy_idx(p_idx: usize) -> usize {
         19 => 10, // gen_pc_jm_bt_psd -> jitter_frame_morph
         20 => 9,  // gen_cg_pc_nd_psd -> ccs_ack_gate
         21 => 7,  // gen_wc_cg_fp_jm -> window_cascade
-        22 => 10, // gen_jm_dr_fp_psd -> jitter_frame_morph (PSD immune to ANTI_FREEZE_MASK)
-        _ => 11,  // gen_wc_ir_fp_ijm -> inorder_record_step
+        22 => 10, // gen_jm_dr_fp_psd -> jitter_frame_morph
+        23 => 11, // gen_wc_ir_fp_ijm -> inorder_record_step
+        24 => 4,  // gen_rg_pc_fp_psd -> record_guillotine
+        25 => 3,  // gen_ms_cg_fp_psd -> multi_slice
+        26 => 9,  // gen_cg_pc_bt_psd -> ccs_ack_gate
+        27 => 3,  // gen_ms_rg_nd_psd -> multi_slice
+        28 => 5,  // gen_pc_jm_nd_psd -> paced_checkerboard
+        29 => 4,  // gen_dr_rg_fp_psd -> record_guillotine
+        30 => 11, // gen_wc_ir_fp_psd -> inorder_record_step
+        _ => 11,  // gen_wc_ir_nd_psd -> inorder_record_step
     }
 }
 
 fn normalize_ensemble_weights(mut slots: Vec<(String, f64)>) -> Vec<EnsembleSlot> {
-    slots.truncate(3);
+    slots.truncate(MAX_ENSEMBLE_SLOTS);
     if slots.is_empty() {
         return Vec::new();
     }
@@ -244,10 +252,10 @@ impl ScopeAcc {
             .map(|(name, _)| name)
             .or_else(|| ranked_candidates.first().map(|(name, _, _)| name.clone()));
 
-        // Build diverse Top-3 Ensemble (injecting complementary 4-phase hybrid counterpart when monoculture detected)
+        // Build diverse Top-5 Ensemble (injecting complementary 4-phase hybrid counterparts across the 32-profile pool)
         let mut ensemble_raw: Vec<(String, f64)> = ranked_candidates
             .iter()
-            .take(3)
+            .take(MAX_ENSEMBLE_SLOTS)
             .map(|(name, _, sc)| (name.clone(), sc * sc))
             .collect();
 
@@ -268,7 +276,7 @@ impl ScopeAcc {
             scope_hash ^= b as u64;
             scope_hash = scope_hash.wrapping_mul(0x0100_0000_01b3);
         }
-        const TRANSPARENT_HYBRID_RING: [&str; 10] = [
+        const TRANSPARENT_HYBRID_RING: [&str; 18] = [
             "hybrid_bng_wide_psd",
             "gen_cg_rg_fp_psd",
             "gen_pc_cg_fp_psd",
@@ -279,48 +287,86 @@ impl ScopeAcc {
             "gen_jm_dr_fp_psd",
             "gen_wc_ir_fp_ijm",
             "hybrid_ix_guillotine",
+            "gen_rg_pc_fp_psd",
+            "gen_ms_cg_fp_psd",
+            "gen_cg_pc_bt_psd",
+            "gen_ms_rg_nd_psd",
+            "gen_pc_jm_nd_psd",
+            "gen_dr_rg_fp_psd",
+            "gen_wc_ir_fp_psd",
+            "gen_wc_ir_nd_psd",
         ];
-        const ETC_SHAPER_RING: [&str; 4] = [
+        const ETC_SHAPER_RING: [&str; 10] = [
             "gen_cg_rg_fp_psd",
             "hybrid_bng_wide_psd",
             "gen_pc_cg_fp_psd",
             "gen_ms_rg_bt_psd",
+            "gen_rg_pc_fp_psd",
+            "gen_ms_cg_fp_psd",
+            "gen_cg_pc_bt_psd",
+            "gen_pc_jm_bt_psd",
+            "gen_dr_rg_fp_psd",
+            "gen_cg_pc_nd_psd",
         ];
-        let companion = match inferred_regime {
-            "post_hs_etc_shaper" => ETC_SHAPER_RING[(scope_hash as usize) % ETC_SHAPER_RING.len()],
-            "split_tcp_pep" => {
-                if (scope_hash & 1) == 0 {
-                    "hybrid_pep_morph"
-                } else {
-                    "hybrid_pep_psd"
-                }
-            }
-            "short_ix_no_decoy" => {
-                if (scope_hash & 1) == 0 {
-                    "hybrid_ix_guillotine"
-                } else {
-                    "hybrid_bng_wide_psd"
-                }
-            }
-            _ => TRANSPARENT_HYBRID_RING[(scope_hash as usize) % TRANSPARENT_HYBRID_RING.len()],
+        const PEP_RING: [&str; 5] = [
+            "hybrid_pep_morph",
+            "hybrid_pep_psd",
+            "gen_wc_ir_fp_ijm",
+            "gen_wc_ir_fp_psd",
+            "gen_wc_ir_nd_psd",
+        ];
+        const SHORT_IX_RING: [&str; 5] = [
+            "hybrid_ix_guillotine",
+            "hybrid_bng_wide_psd",
+            "gen_cg_pc_nd_psd",
+            "gen_ms_rg_nd_psd",
+            "gen_pc_jm_nd_psd",
+        ];
+        let active_ring: &[&str] = match inferred_regime {
+            "post_hs_etc_shaper" => &ETC_SHAPER_RING,
+            "split_tcp_pep" => &PEP_RING,
+            "short_ix_no_decoy" => &SHORT_IX_RING,
+            _ => &TRANSPARENT_HYBRID_RING,
         };
 
-        let hybrid_count_in_raw = ensemble_raw
-            .iter()
-            .filter(|(n, _)| is_hybrid_profile_name(n))
-            .count();
-        if !ensemble_raw.is_empty() && !ensemble_raw.iter().any(|(n, _)| n == companion) {
-            if hybrid_count_in_raw == 0 {
-                // Inject diversified 4-phase hybrid companion (~22% share) even when 2-3 base strategies exist
-                if ensemble_raw.len() >= 3 {
+        if !ensemble_raw.is_empty() {
+            let lead_score = ensemble_raw[0].1;
+            let mut hybrid_count_in_raw = ensemble_raw
+                .iter()
+                .filter(|(n, _)| is_hybrid_profile_name(n))
+                .count();
+            let target_hybrids = if total_samples >= 24 { 2 } else { 1 };
+            let target_min_slots = if total_samples >= 30 { 4 } else { 2 };
+            let mut step = 0usize;
+            while step < active_ring.len()
+                && (hybrid_count_in_raw < target_hybrids || ensemble_raw.len() < target_min_slots)
+            {
+                let cand =
+                    active_ring[((scope_hash as usize).wrapping_add(step * 5)) % active_ring.len()];
+                step += 1;
+                if ensemble_raw.iter().any(|(n, _)| n == cand) {
+                    continue;
+                }
+                if let Some(p_idx) = profile_index_from_name(cand) {
+                    let base = map_hybrid_to_base_strategy_idx(p_idx);
+                    if (allowed_mask & (1u16 << base)) == 0 {
+                        continue;
+                    }
+                }
+                if ensemble_raw.len() >= MAX_ENSEMBLE_SLOTS {
                     ensemble_raw.pop();
                 }
-                let c_score = ensemble_raw[0].1 * 0.42;
-                ensemble_raw.push((companion.to_string(), c_score));
-            } else if hybrid_count_in_raw == 1 && total_samples >= 30 && ensemble_raw.len() < 3 {
-                // Prevent single-hybrid monopoly inside mature scopes by pairing a second distinct hybrid
-                let c_score = ensemble_raw[0].1 * 0.30;
-                ensemble_raw.push((companion.to_string(), c_score));
+                let factor = match hybrid_count_in_raw {
+                    0 => 0.42,
+                    1 => 0.30,
+                    _ => 0.22,
+                };
+                ensemble_raw.push((cand.to_string(), lead_score * factor));
+                hybrid_count_in_raw += 1;
+                if ensemble_raw.len() >= MAX_ENSEMBLE_SLOTS && hybrid_count_in_raw >= target_hybrids
+                {
+                    break;
+                }
             }
         }
         let ensemble = normalize_ensemble_weights(ensemble_raw);
@@ -403,7 +449,7 @@ pub fn enrich_playbook_with_viterbi_regimes_and_slots(
     active_gen_hybrids: &[String],
 ) {
     const VITERBI_WEIGHT_PCT: u8 = 24;
-    const KEEP_BUDGET_PCT: u16 = 76;
+    const KEEP_BUDGET_PCT: u8 = 76;
 
     let mut by_asn: HashMap<u32, &CarrierRegimeReport> = HashMap::new();
     let mut by_key: HashMap<&str, &CarrierRegimeReport> = HashMap::new();
@@ -487,24 +533,14 @@ pub fn enrich_playbook_with_viterbi_regimes_and_slots(
                             .ensemble
                             .iter()
                             .rposition(|e| is_hybrid_profile_name(&e.profile))
-                            && rule.ensemble.len() >= 3
+                            && rule.ensemble.len() >= MAX_ENSEMBLE_SLOTS
                             && pos > 0
                         {
                             rule.ensemble.remove(pos);
-                        } else if rule.ensemble.len() >= 3 {
+                        } else if rule.ensemble.len() >= MAX_ENSEMBLE_SLOTS {
                             rule.ensemble.pop();
                         }
-                        if rule.ensemble.len() == 1 {
-                            rule.ensemble[0].weight_pct = KEEP_BUDGET_PCT as u8;
-                        } else if rule.ensemble.len() == 2 {
-                            let raw0 = rule.ensemble[0].weight_pct.max(1) as u16;
-                            let raw1 = rule.ensemble[1].weight_pct.max(1) as u16;
-                            let raw_sum = raw0 + raw1;
-                            let w0 = ((raw0 * KEEP_BUDGET_PCT + (raw_sum / 2)) / raw_sum)
-                                .clamp(15, 61) as u8;
-                            rule.ensemble[0].weight_pct = w0;
-                            rule.ensemble[1].weight_pct = (KEEP_BUDGET_PCT as u8) - w0;
-                        }
+                        rescale_ensemble_to_budget(&mut rule.ensemble, KEEP_BUDGET_PCT);
                         rule.ensemble.push(EnsembleSlot {
                             profile: rec_profile,
                             weight_pct: VITERBI_WEIGHT_PCT,

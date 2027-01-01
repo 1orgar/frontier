@@ -24,44 +24,56 @@ pub fn regime_index_from_name(name: &str) -> usize {
         .unwrap_or(0)
 }
 
-/// Returns the canonical co-optimal weighted ensemble (`Top-3`) tailored to a decoded transit regime.
+/// Returns the canonical co-optimal weighted ensemble (`Top-5`) tailored to a decoded transit regime.
 pub fn recommended_ensemble_for_regime(regime_idx: usize) -> Vec<EnsembleSlot> {
     let pairs: &[(&str, u8)] = match regime_idx % NUM_REGIMES {
-        // 0: transparent — low-overhead balanced in-order & record-aligned diversity
+        // 0: transparent — low-overhead balanced 5-arm diversity (HHI = 21.2%)
         0 => &[
-            ("record_guillotine", 50),
-            ("multi_slice", 30),
-            ("inorder_record_step", 20),
+            ("record_guillotine", 28),
+            ("multi_slice", 22),
+            ("gen_cg_pc_nd_psd", 20),
+            ("inorder_record_step", 16),
+            ("gen_ms_rg_nd_psd", 14),
         ],
         // 1: tls_record_parser — SNI & TLS record header boundary desynchronization
         1 => &[
-            ("record_guillotine", 45),
-            ("window_cascade", 35),
-            ("paced_checkerboard", 20),
+            ("record_guillotine", 28),
+            ("window_cascade", 22),
+            ("gen_rg_pc_fp_psd", 20),
+            ("paced_checkerboard", 16),
+            ("gen_ms_cg_fp_psd", 14),
         ],
         // 2: active_injector — PAWS teardown + ACK-gated record guillotine generative hybrids
         2 => &[
-            ("gen_wc_cg_fp_jm", 45),
-            ("paws_teardown", 35),
-            ("gen_wc_ir_fp_ijm", 20),
+            ("gen_wc_cg_fp_jm", 28),
+            ("paws_teardown", 22),
+            ("gen_dr_rg_fp_psd", 20),
+            ("gen_wc_ir_fp_ijm", 16),
+            ("gen_rg_pc_fp_psd", 14),
         ],
         // 3: post_hs_etc_shaper — 128 KiB PSD histogram morphing against statistical flow shapers
         3 => &[
-            ("gen_cg_rg_fp_psd", 45),
-            ("hybrid_bng_wide_psd", 35),
+            ("gen_cg_rg_fp_psd", 28),
+            ("hybrid_bng_wide_psd", 22),
             ("gen_ms_rg_bt_psd", 20),
+            ("gen_pc_cg_fp_psd", 16),
+            ("gen_cg_pc_bt_psd", 14),
         ],
         // 4: split_tcp_pep — 100% strictly ascending in-order sequence profiles for carrier PEP gateways
         4 => &[
-            ("hybrid_pep_morph", 50),
-            ("hybrid_pep_psd", 30),
+            ("hybrid_pep_morph", 28),
+            ("hybrid_pep_psd", 24),
             ("gen_wc_ir_fp_ijm", 20),
+            ("gen_wc_ir_fp_psd", 16),
+            ("gen_wc_ir_nd_psd", 12),
         ],
         // 5: short_ix_no_decoy — zero fake TTL decoys to prevent H14 self-poisoning on short IX hops
         _ => &[
-            ("hybrid_ix_guillotine", 45),
-            ("hybrid_bng_wide_psd", 35),
-            ("decoy_free_microslice", 20),
+            ("hybrid_ix_guillotine", 28),
+            ("hybrid_bng_wide_psd", 24),
+            ("gen_cg_pc_nd_psd", 18),
+            ("gen_ms_rg_nd_psd", 16),
+            ("decoy_free_microslice", 14),
         ],
     };
     pairs

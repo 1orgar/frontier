@@ -1,4 +1,4 @@
-# Frontier Analytics v1.3.2 (`frontier-analytics`)
+# Frontier Analytics v1.4.0 (`frontier-analytics`)
 
 > **Language:** **English** · [Русский](README.ru.md)
 
@@ -20,7 +20,7 @@ Standalone headless retrospective analytics, **`HMM + Viterbi` regime decoder**,
 
 1. **Zero-Impact HWM Ingestion over Binary Native TCP (`:9000`, `klickhouse`) + `hourly_strategy_rollup`**:
    - Reads only atomically sealed `seg-*.jsonl` and `dec-*.jsonl` files from the shared `/var/lib/frontier` spool volume (never contending with the `frontier` packet daemon over `active.jsonl`).
-   - Runs idempotent DDL schema migrations for `forensic_events`, `strategy_decisions`, `hourly_strategy_rollup` (`SummingMergeTree`), and `hourly_strategy_mv` on startup (`MergeTree`, `toYYYYMM(ts)` partitioning, retention TTLs, `knobs_digest UInt32`, and all 24 profiles).
+   - Runs idempotent DDL schema migrations for `forensic_events`, `strategy_decisions`, `hourly_strategy_rollup` (`SummingMergeTree`), and `hourly_strategy_mv` on startup (`MergeTree`, `toYYYYMM(ts)` partitioning, retention TTLs, `knobs_digest UInt32`, and all 32 profiles).
    - Persists its `analytics-hwm.json` cursor for duplicate-free restarts and automatically prunes aged local spool segments once ClickHouse block commits succeed.
 2. **Offline `.mmdb` Enrichment with Parent BGP Supernet Extraction (`src/mmdb.rs`)**:
    - Queries local `GeoLite2-ASN.mmdb` / `dbip-asn-lite.mmdb` and `GeoLite2-Country.mmdb` files (`0` external network requests).
@@ -29,7 +29,7 @@ Standalone headless retrospective analytics, **`HMM + Viterbi` regime decoder**,
    - `GET /healthz` reports liveness without executing `SELECT` queries on ClickHouse; analytical aggregations run strictly on operator request (`POST /api/v1/query`, `POST /api/v1/export`).
    - Decodes 6 hidden carrier transit regimes (`transparent`, `tls_record_parser`, `active_injector`, `post_hs_etc_shaper`, `split_tcp_pep`, `short_ix_no_decoy`) via a log-space Viterbi trellis, absorbing single LTE radio drops while pinpointing exact policy `change_point_ms` timestamps.
 4. **3-Level Weighted Ensemble Playbook & Scheduled Online `Int8` Retraining (`src/backend.rs`, `src/ml.rs`)**:
-   - Generates three hierarchical rule tiers (`subnet_24`, `bgp_umbrella`, `global_preferred_strategy`) equipped with Weighted `Top-3 + Canary` strategy/hybrid ensembles, 4-Tier QUIC stratification (`passthrough`, `standard_decoy`, `multi_decoy`), and dynamic `MicroKnobs` hints.
+   - Generates three hierarchical rule tiers (`subnet_24`, `bgp_umbrella`, `global_preferred_strategy`) equipped with Weighted `Top-5 + Canary` strategy/hybrid ensembles across the 32-profile pool (`12` base + `4` anchors + `16` generative hybrids), 4-Tier QUIC stratification (`passthrough`, `standard_decoy`, `multi_decoy`), and dynamic `MicroKnobs` hints.
    - During scheduled `Auto-Sync` (or on-demand `POST /api/v1/ml/train-push`), truncates pre-`change_point_ms` stale rows, trains an `L2`-regularized `Int8 Residual MLP` audited by an Adversarial `ETC` Mimicry Discriminator (`HHI` dispersion), and hot-pushes weights to `frontier` (`PUT /api/v1/neural-model`).
 
 ---

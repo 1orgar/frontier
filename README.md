@@ -1,11 +1,11 @@
 <p align="center">
-  <img src="docs/assets/social-preview.png" alt="Frontier v1.3.2 — Active L3/L4 Network Perimeter Defense, 24-Profile Generative 4-Phase Hybrids, Lossless PSD Shaping & Transport Session Integrity Engine" width="100%" />
+  <img src="docs/assets/social-preview.png" alt="Frontier v1.4.0 — Active L3/L4 Network Perimeter Defense, 32-Profile Generative 4-Phase Hybrids, Dynamic Long-Session Drift, Lossless PSD Shaping & Transport Session Integrity Engine" width="100%" />
 </p>
 
-<h1 align="center">Frontier v1.3.2</h1>
+<h1 align="center">Frontier v1.4.0</h1>
 
 <p align="center">
-  <b>Active L3/L4 Network Perimeter Defense, 24-Profile Hybrid Ensemble Middlebox Resilience, Zero-Alloc Int8 ML, Read-Only MCP Telemetry &amp; Transport Session Integrity Engine for HAProxy (<code>NFQUEUE</code> + <code>SOCK_RAW</code> + <code>nftables</code> + <code>QUIC / HTTP/3</code> + <code>ClickHouse Native TCP</code> + <code>MCP</code>)</b>
+  <b>Active L3/L4 Network Perimeter Defense, 32-Profile Hybrid Ensemble Middlebox Resilience, Dynamic Long-Session Drift, Zero-Alloc Int8 ML, Read-Only MCP Telemetry &amp; Transport Session Integrity Engine for HAProxy (<code>NFQUEUE</code> + <code>SOCK_RAW</code> + <code>nftables</code> + <code>QUIC / HTTP/3</code> + <code>ClickHouse Native TCP</code> + <code>MCP</code>)</b>
 </p>
 
 <p align="center">
@@ -15,8 +15,8 @@
 <p align="center">
   <img src="https://img.shields.io/badge/Rust-2024_Edition-C8A468?style=flat-square&logo=rust" alt="Rust 2024" />
   <img src="https://img.shields.io/badge/Hot--Path_Allocs-0_B_%2F_pkt-82C49C?style=flat-square" alt="Zero Alloc" />
-  <img src="https://img.shields.io/badge/Profiles-24_(12_Base_%2B_4_Anchors_%2B_8_Generative)-E5CA97?style=flat-square" alt="24 Profiles" />
-  <img src="https://img.shields.io/badge/ML_Engine-Int8_Residual_MLP_(%3C120_ns)-C8A468?style=flat-square" alt="Int8 ML" />
+  <img src="https://img.shields.io/badge/Profiles-32_(12_Base_%2B_4_Anchors_%2B_16_Generative)-E5CA97?style=flat-square" alt="32 Profiles" />
+  <img src="https://img.shields.io/badge/ML_Engine-Int8_Residual_MLP_(%3C140_ns)-C8A468?style=flat-square" alt="Int8 ML" />
   <img src="https://img.shields.io/badge/MCP-Read--Only_Streamable_HTTP_%2B_stdio-E5CA97?style=flat-square" alt="MCP Server" />
   <img src="https://img.shields.io/badge/Coverage_(llvm--cov)-90%25%2B_(4_crates)-82C49C?style=flat-square" alt="Coverage 90%+" />
   <img src="https://img.shields.io/badge/Dual--Stack-IPv4_%2B_IPv6_%2B_QUIC-A7B0C0?style=flat-square" alt="Dual Stack" />
@@ -27,36 +27,36 @@
 **Frontier** is a high-performance server-side **L3/L4 network perimeter defense**, **middlebox resilience**, and **transport session integrity** engine written in **Rust**. It operates transparently in front of **HAProxy** (TLS 1.2/1.3, post-quantum `X25519MLKEM768`, `TLS ECH 0xfe0d`, WebSocket over RFC 8441 HTTP/2, pass-through TLS streams, and QUIC/HTTP/3) on a unified public port `:443` (`TCP` + `UDP`) without requiring client-side agents.
 
 The stack is composed of four isolated pure-Rust microservices:
-1. **`frontier` (data-plane engine, `:9104`)** — drops scanners and malformed probes in the Linux kernel **prior to `conntrack` state allocation**, orchestrates **24 adaptive L3/L4 shaping profiles (`S1–S12` + 4 topological anchors + 8 generative 4-phase hybrids)** with a deterministic Causal Escalation DAG, **4-tier QUIC stratification**, **Zero-Alloc `Int8 Residual NeuralEngine`**, and **24 transport anomaly detectors (`H1–H24`)** (**`0` heap allocations** on the hot packet path, `p50 ~ 417 ns`, `p99 ~ 2.4 µs`), hands verified connections over to the direct kernel **fast-path** (`ct_bypass_mark = 0x40000`) while maintaining a lifetime guard against forged `TCP RST / FIN` teardown packets, and writes segmented forensic passports (`seg-*.jsonl`) and reflex decisions (`dec-*.jsonl`).
+1. **`frontier` (data-plane engine, `:9104`)** — drops scanners and malformed probes in the Linux kernel **prior to `conntrack` state allocation**, orchestrates **32 adaptive L3/L4 shaping profiles (`S1–S12` + 4 topological anchors + 16 generative 4-phase hybrids)** with a deterministic Causal Escalation DAG, **aperiodic `ActiveMorph <-> Coasting` drift across `10+ min` sessions**, **multi-segment post-quantum `ClientHello` tail continuation (`ALPN h2` / `ECH`)**, **4-tier QUIC stratification**, **Zero-Alloc `Int8 Residual NeuralEngine`**, and **24 transport anomaly detectors (`H1–H24`)** (**`0` heap allocations** on the hot packet path, `p50 ~ 417 ns`, `p99 ~ 2.4 µs`), hands verified fast-path connections over to the direct kernel **fast-path** (`ct_bypass_mark = 0x40000`) while maintaining a lifetime guard against forged `TCP RST / FIN` teardown packets, and writes segmented forensic passports (`seg-*.jsonl`) and reflex decisions (`dec-*.jsonl`).
 2. **[`frontier-analytics`](frontier-analytics/) (optional retrospective analytics daemon, `:9910`)** — ingests sealed `seg` / `dec` segments by `High-Water Mark (HWM)` into **ClickHouse over binary Native TCP (`:9000`)** with offline MaxMind `.mmdb` enrichment (`ASN`, `Country`, and parent `BGP` supernet prefix), serves a Query-Driven investigation API (`0` background `SELECT` polling), decodes carrier `HMM + Viterbi` transit regimes, trains `Int8` weights online, and synthesizes a **3-Level Cross-ASN Weighted Ensemble Playbook**.
 3. **[`frontier-web`](frontier-web/) (control plane & BFF console, `:9900`)** — responsive desktop and mobile PWA console with **OIDC / SSO (`Authorization Code + PKCE S256`)**, `HS256 JWT`, **4-tier RBAC (`admin` / `editor` / `viewer` / `none` Access-Restricted overlay)**, automatic browser-locale detection (**`EN` default** + `RU`), real-time Retina oscillograms over `SSE`, byte-level `Packet X-Ray`, kernel firewall control, and conditional ClickHouse Analytics & Playbook views.
 4. **[`frontier-mcp`](frontier-mcp/) (optional Read-Only Model Context Protocol server, `:9920` / `--stdio`)** — exposes pre-aggregated operational intelligence across **9 `readOnlyHint: true` MCP tools**, 4 prompts, and 3 resources over MCP **`Streamable HTTP` (`POST /mcp` + `MCP-Session-Id`)** and `--stdio` to AI assistants (Antigravity, Claude Desktop / Claude Code, Cursor, MCP Inspector) with automatic Subscriber-vs-Scanner Win-Rate separation, carrier root-cause diagnosis & timeline spike detection, check-to-check telemetry deltas, constant-time Bearer/`X-API-Key` auth, and progressive IP brute-force lockout (`AuthBruteForceGuard`, `HTTP 429` + `Retry-After`).
 
 ---
 
-## System Architecture & Intelligence Pipelines (`v1.3.2`)
+## System Architecture & Intelligence Pipelines (`v1.4.0`)
 
 ### 1. Component Topology & Hot Packet Data-Plane
-![Frontier v1.3.2 System Component Topology & Hot Packet Pipeline](docs/assets/arch-01-system-topology.png)
+![Frontier System Component Topology & Hot Packet Pipeline](docs/assets/arch-01-system-topology.png)
 
-### 2. Online `Int8 Residual NeuralEngine` & 8-Slot Generative Hybrid Loop
-![Frontier v1.3.2 Online Int8 NeuralEngine & 8-Slot Hybrid Synthesis](docs/assets/arch-02-ml-neural-engine.png)
+### 2. Online `Int8 Residual NeuralEngine` & 16-Slot Generative Hybrid Loop
+![Frontier Online Int8 NeuralEngine & Generative Hybrid Synthesis](docs/assets/arch-02-ml-neural-engine.png)
 
 ### 3. Regional Carrier Transit Regime Decoder (`HMM + Viterbi`)
-![Frontier v1.3.2 Regional Carrier Regime Decoder (HMM + Viterbi)](docs/assets/arch-03-hmm-viterbi.png)
+![Frontier Regional Carrier Regime Decoder (HMM + Viterbi)](docs/assets/arch-03-hmm-viterbi.png)
 
 ### 4. ClickHouse Analytics, Cross-ASN Waves & 3-Level `StrategyPlaybook`
-![Frontier v1.3.2 Analytics, Cross-ASN Waves & 3-Level Playbook](docs/assets/arch-04-analytics-playbook.png)
+![Frontier Analytics, Cross-ASN Waves & 3-Level Playbook](docs/assets/arch-04-analytics-playbook.png)
 
 ---
 
-## Management Console `frontier-web` (`v1.3.2`)
+## Management Console `frontier-web` (`v1.4.0`)
 
-| Node Overview, Real-Time Oscilloscope, 24 Profiles (`S1–S12 + 12 Hybrids`) & 24 Detectors (`H1–H24`) | Live Byte-Level Handshake Segmentation (`Packet X-Ray`) |
+| Node Overview, Real-Time Oscilloscope, 32 Profiles (`S1–S12 + 20 Hybrids`) & 24 Detectors (`H1–H24`) | Live Byte-Level Handshake Segmentation (`Packet X-Ray`) |
 | :---: | :---: |
 | ![Overview](docs/assets/ui-overview.png) | ![Packet X-Ray](docs/assets/ui-xray.png) |
 
-| ClickHouse Retrospective Analytics, `HMM + Viterbi` Regimes & `H14–H18` Patterns | 3-Level Playbook, Weighted `Top-3` Ensembles & `Int8 NeuralEngine` Control |
+| ClickHouse Retrospective Analytics, `HMM + Viterbi` Regimes & `H14–H18` Patterns | 3-Level Playbook, Weighted `Top-5` Ensembles & `Int8 NeuralEngine` Control |
 | :---: | :---: |
 | ![ClickHouse Analytics](docs/assets/ui-analytics.png) | ![Cross-ASN Playbook](docs/assets/ui-playbook.png) |
 
@@ -66,9 +66,13 @@ The stack is composed of four isolated pure-Rust microservices:
 
 ---
 
-## Core Security & Transport Subsystems (`v1.3.2`)
+## Core Security & Transport Subsystems (`v1.4.0`)
 
-### 0. `v1.3.2` Highlights: 24-Profile Architecture (`4` Topological Anchors + `8` Generative Slots with Champion/Challenger Wilson-LCB Elitism), `SYN+ACK` Retransmit Idempotency, Zero-FP Post-Quantum `H18` & Lossless `PSD` Shaping
+### 0. `v1.4.0` Highlights: 32-Profile Pool (`16` Generative Slots) + Weighted `Top-5` Ensembles, Dynamic Aperiodic Profile & Epoch Drift on `10+ min` Sessions, and Multi-Segment Post-Quantum `ClientHello` Tail Continuation
+
+- **`v1.4.0` 32-Profile Hybrid Pool (`12` Base + `4` Topological Anchors + `16` Generative Slots) & Weighted `Top-5 + Canary` Ensembles**: Doubles live `Int8 NeuralEngine` generative slots from `8` (`16..24`) to `16` (`16..32`, `NEURAL_TOTAL_OUTPUTS = 38`, lossless upgrade of legacy `18`- and `24`-profile `neural-model.json` bundles) and upgrades `StrategyPlaybook`, `HMM + Viterbi` specialist overlays, and Cross-ASN wave immunization from `Top-3` to **`Top-5` weighted ensembles**, cutting statistical monoculture `HHI` below `10%` while maintaining `>= 95%` `ETC` mimicry.
+- **`v1.4.0` Dynamic Aperiodic Profile & Epoch Drift Across Long-Lived (`10+ min`) Sessions (`desync.long_session_drift_enabled: true`)**: Replaces fixed `16 KiB` intra-flow stepping with non-stationary Weyl + `splitmix32` byte (`9..42 KiB`) and temporal (`4.2..26.8 s`) epoch shifts rotating multimodal `PSD` personas (`PostHsMode`) and `MicroKnobs` (`frame_profile`, `pace_scale_pct`, `sni_cut_offset`). Keeps established `sni_domains` tunnels supervised across `10–60+ min` via a zero-copy `ActiveMorph <-> Coasting` automaton (`278..933 KiB` wire-speed `Accept` coasting, waking into compact `18..45 KiB` morphed pulses on `1.5..5.2 s` idle-to-burst transitions, coasting volume exhaustion, or `>= 2` server retransmissions / `H15` `rwnd` clamps) while isolating late (`> 10 s`) periodic middlebox keepalive `RST`/`FIN` drops from false strategy penalties.
+- **`v1.4.0` Lossless Multi-Segment (`2+` Packet) Post-Quantum `ClientHello` Tail Continuation (`ALPN h2` / `ECH` / `JA4`)**: Zero-allocation (`32 B` stack stitch) extension continuation across arbitrary TCP segment splits (`1500..2200 B` `X25519MLKEM768` handshakes where `SNI` lands in Segment 1 and `ALPN h2` / `TLS ECH 0xfe0d` land in Segment 2+), accurately updating `h2_alpn_seen`, `ech_handshakes`, `SniStatSlot::h2_count`, `JA4`, and `NeuralEngine` `MicroKnobs` on both `Desync` and `FastPath` flows.
 
 - **`v1.3.2` Expanded 24-Profile Pool (`4` Topological Anchors + `8` Orthogonal Generative Slots)**: Adds two all-weather zero-decoy `PSD` topological anchors — **`hybrid_bng_wide_psd`** (`cg + rg + nd + psd`: wide `32..64 B` `CcsAckGate` + `RecordGuillotine` + `0` decoys + `PsdHistogramMorph`, 100% compatible with narrow-window BNGs, Windows `No-TSopt`, and `H14 Short-IX`) and **`hybrid_pep_psd`** (`ir + ir + nd + psd`: strict `Split-TCP / LTE-PEP` in-order `InorderRecordStep` + `PsdHistogramMorph`) alongside `hybrid_pep_morph` and `hybrid_ix_guillotine` — and doubles the live `Int8 NeuralEngine` generative slots from `4` to `8` (`16..24`: `2` Wide PAWS+PSD, `2` Windows No-TSopt+PSD, `1` Zero-Decoy Wide+PSD, `2` Active-Injector/High-Entropy Morph, `1` PEP In-Order PAWS) governed by **Champion/Challenger Wilson-LCB Elitism** (`>= 10 ok / 0 fail` incumbents preserved against thrashing).
 - **`v1.3.1` Live Forensics Hardening (`SYN+ACK` Idempotency, Post-Quantum `H18` Guard & `78%/22%` Wave Balance)**: Idempotent `SYN+ACK` retransmission handling preserves buffered `Stage-1 ClientHello` bytes and `RTT` anchors; zero-alloc `is_stalled_browser_client_hello_stage` protects modern `TLS 1.3 / X25519MLKEM768` (`480..=4096 B`) and verified subscriber IPs against false `H18 IncompleteChDrip` strikes; pre-3WHS `spoofed_rst`/`spoofed_fin` events no longer pollute TLS strategy matrices; Playbook ensembles enforce a `180 s` failed-phase cooldown and exact `78% / 22%` live-slot Cross-ASN wave immunization; and `frontier-mcp` aggregates regional `(ASN, BGP)` Viterbi states by highest severity while strictly isolating `scanners_only` perimeter ASNs.
@@ -196,9 +200,9 @@ All four containers (`frontier`, `frontier-analytics`, `frontier-web`, `frontier
 ### Core Data-Plane `frontier` (`:9104`)
 | Method & Path | Description |
 | :--- | :--- |
-| `GET /healthz` | Daemon status, version `1.3.2`, `active_flows`, `rst_guards_active`, `active_bans`, `ram_patched`, and `nft_table_present` |
-| `GET /metrics` | Prometheus metrics (`frontier_*`, covering all 12 base + 12 hybrid profiles, 4 QUIC strata, and 24 `H1–H24` detectors) |
-| `GET /api/v1/stats` | Full JSON snapshot of packet counters, all 24 profiles (`S1–S12` + 4 anchors + 8 generative hybrids), `MicroPacer`, 4-tier `QUIC`, and 24 anomaly counters |
+| `GET /healthz` | Daemon status, version `1.4.0`, `active_flows`, `rst_guards_active`, `active_bans`, `ram_patched`, and `nft_table_present` |
+| `GET /metrics` | Prometheus metrics (`frontier_*`, covering all 12 base + 20 hybrid profiles, `long_session_drift_pulses_total`, 4 QUIC strata, and 24 `H1–H24` detectors) |
+| `GET /api/v1/stats` | Full JSON snapshot of packet counters, all 32 profiles (`S1–S12` + 4 anchors + 16 generative hybrids), `MicroPacer`, 4-tier `QUIC`, and 24 anomaly counters |
 | `GET /api/v1/heuristics` | Interference index (`0..2`), Playbook version/rule count, top `/24` & `/48` subnets (`active_hybrid`, IP/OS/RTT), `NeuralEngine` stats, and event feed |
 | `GET / PUT /api/v1/neural-model` | Read and atomically hot-swap quantized `Int8 Residual NeuralEngine` weights (`neural-model.json`) into the 4-bank seqlock |
 | `GET /api/v1/decisions` | Ring journal of causal reflex profile transitions (`dec_seq`, `local_veto_mask`) |

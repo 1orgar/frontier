@@ -104,6 +104,9 @@ pub struct ClientHelloInfo<'a> {
     pub is_truncated: bool,
     /// Zero-allocation JA4 TLS anatomy metadata.
     pub ja4: Ja4Anatomy,
+    /// When `is_truncated` is `true`, optional `(next_ext_pos, ext_block_end)` relative to `payload`
+    /// allowing zero-allocation tail extension continuation (`ALPN h2` / `ECH` / `JA4`) in Segment 2+.
+    pub next_ext_bounds: Option<(usize, usize)>,
 }
 
 /// Streaming zero-allocation classification of an initial TCP payload prefix on `:443`.
@@ -112,11 +115,12 @@ pub enum TlsStreamOutcome<'a> {
     /// Either `SNI` was already located, or the entire `ClientHello` record arrived completely.
     Complete(ClientHelloInfo<'a>),
     /// Valid TLS `ClientHello` prefix, but truncated before `SNI` and before `tls_total_len`.
-    /// When `next_ext_offset` is `Some((next_ext_pos, ext_block_end))`, a large preceding
+    /// When `next_ext_bounds` is `Some((next_ext_pos, ext_block_end))`, a large preceding
     /// extension (e.g. 1216B `X25519MLKEM768` `key_share`) can be skipped across TCP segments.
     NeedMoreBytes {
         tls_total_len: u32,
         next_ext_bounds: Option<(usize, usize)>,
+        partial_ja4: Ja4Anatomy,
     },
     /// Payload is definitively NOT a TLS 1.0–1.3 `ClientHello`.
     NotTlsClientHello,
@@ -129,16 +133,19 @@ pub enum TlsStreamOutcome<'a> {
 pub fn parse_tls_client_hello(payload: &[u8]) -> Option<ClientHelloInfo<'_>> {
     match parse_tls_client_hello_streaming(payload) {
         TlsStreamOutcome::Complete(info) => Some(info),
-        TlsStreamOutcome::NeedMoreBytes { tls_total_len, .. } if payload.len() >= 43 => {
-            Some(ClientHelloInfo {
-                tls_total_len,
-                sni: None,
-                sni_span: None,
-                has_h2_alpn: false,
-                is_truncated: true,
-                ja4: Ja4Anatomy::default(),
-            })
-        }
+        TlsStreamOutcome::NeedMoreBytes {
+            tls_total_len,
+            next_ext_bounds,
+            partial_ja4,
+        } if payload.len() >= 43 => Some(ClientHelloInfo {
+            tls_total_len,
+            sni: None,
+            sni_span: None,
+            has_h2_alpn: partial_ja4.has_h2_alpn,
+            is_truncated: true,
+            ja4: partial_ja4,
+            next_ext_bounds,
+        }),
         _ => None,
     }
 }
@@ -150,6 +157,7 @@ pub fn parse_tls_client_hello_streaming(payload: &[u8]) -> TlsStreamOutcome<'_> 
         return TlsStreamOutcome::NeedMoreBytes {
             tls_total_len: 0,
             next_ext_bounds: None,
+            partial_ja4: Ja4Anatomy::default(),
         };
     }
     if payload[0] != 0x16 {
@@ -165,6 +173,7 @@ pub fn parse_tls_client_hello_streaming(payload: &[u8]) -> TlsStreamOutcome<'_> 
         return TlsStreamOutcome::NeedMoreBytes {
             tls_total_len: 0,
             next_ext_bounds: None,
+            partial_ja4: Ja4Anatomy::default(),
         };
     }
 
@@ -184,6 +193,7 @@ pub fn parse_tls_client_hello_streaming(payload: &[u8]) -> TlsStreamOutcome<'_> 
         return TlsStreamOutcome::NeedMoreBytes {
             tls_total_len,
             next_ext_bounds: None,
+            partial_ja4: Ja4Anatomy::default(),
         };
     }
 
@@ -202,6 +212,7 @@ pub fn parse_tls_client_hello_streaming(payload: &[u8]) -> TlsStreamOutcome<'_> 
             TlsStreamOutcome::NeedMoreBytes {
                 tls_total_len,
                 next_ext_bounds: None,
+                partial_ja4: ja4,
             }
         } else {
             TlsStreamOutcome::Complete(ClientHelloInfo {
@@ -211,6 +222,7 @@ pub fn parse_tls_client_hello_streaming(payload: &[u8]) -> TlsStreamOutcome<'_> 
                 has_h2_alpn: false,
                 is_truncated: false,
                 ja4,
+                next_ext_bounds: None,
             })
         };
     }
@@ -256,7 +268,7 @@ pub fn parse_tls_client_hello_streaming(payload: &[u8]) -> TlsStreamOutcome<'_> 
         .saturating_add(ext_block_len)
         .min(tls_total_len as usize);
 
-    scan_tls_extensions_slice(payload, pos, declared_ext_end, tls_total_len, ja4)
+    scan_tls_extensions_slice_with_tail(payload, pos, declared_ext_end, tls_total_len, ja4, &[])
 }
 
 /// Resumes scanning a TLS `ClientHello` extensions block inside a subsequent TCP segment
@@ -274,34 +286,251 @@ pub fn resume_tls_extensions_streaming(
         cipher_count: 16,
         ..Ja4Anatomy::default()
     };
-    scan_tls_extensions_slice(
+    resume_tls_extensions_with_ja4(
         segment_payload,
         ext_slice_offset,
         ext_slice_end,
         tls_total_len,
         ja4,
+        &[],
     )
 }
 
-fn scan_tls_extensions_slice<'a>(
+/// Maximum inline stitch buffer for a split TLS extension header or compact metadata extension (`ALPN`, `supported_versions`, `supported_groups`).
+pub const MAX_TLS_TAIL_STITCH: usize = 32;
+
+/// Resumes scanning a multi-segment TLS `ClientHello` extensions block (`0` heap allocations),
+/// preserving `partial_ja4` accumulated in earlier TCP segments and stitching an optional `1..=31`
+/// byte split extension prefix (`tail_hdr`) across segment boundaries.
+pub fn resume_tls_extensions_with_ja4<'a>(
+    segment_payload: &'a [u8],
+    ext_slice_offset: usize,
+    ext_slice_end: usize,
+    tls_total_len: u32,
+    partial_ja4: Ja4Anatomy,
+    tail_hdr: &[u8],
+) -> TlsStreamOutcome<'a> {
+    scan_tls_extensions_slice_with_tail(
+        segment_payload,
+        ext_slice_offset,
+        ext_slice_end,
+        tls_total_len,
+        partial_ja4,
+        tail_hdr,
+    )
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn inspect_complete_tls_ext_body<'a>(
+    buf: &'a [u8],
+    ext_type: u16,
+    ext_len: usize,
+    body_start: usize,
+    next_ext: usize,
+    sni: &mut Option<&'a str>,
+    sni_span: &mut Option<(usize, usize)>,
+    has_h2_alpn: &mut bool,
+    ja4: &mut Ja4Anatomy,
+) {
+    if ext_type == 0x0000 && ext_len >= 5 && sni.is_none() {
+        let list_len = u16::from_be_bytes([buf[body_start], buf[body_start + 1]]) as usize;
+        if 2 + list_len <= ext_len && buf[body_start + 2] == 0x00 {
+            let name_len = u16::from_be_bytes([buf[body_start + 3], buf[body_start + 4]]) as usize;
+            let name_start = body_start + 5;
+            let name_end = name_start + name_len;
+            if 5 + name_len <= ext_len && name_len > 0 {
+                let slice = &buf[name_start..name_end];
+                if slice.is_ascii()
+                    && let Ok(host) = std::str::from_utf8(slice)
+                {
+                    *sni = Some(host);
+                    *sni_span = Some((name_start, name_end));
+                }
+            }
+        }
+    } else if ext_type == 0x0010 && ext_len >= 3 {
+        ja4.has_alpn = true;
+        let list_len = u16::from_be_bytes([buf[body_start], buf[body_start + 1]]) as usize;
+        let mut p = body_start + 2;
+        let p_end = (body_start + 2 + list_len).min(next_ext);
+        while p < p_end {
+            let proto_len = buf[p] as usize;
+            p += 1;
+            if p + proto_len > p_end {
+                break;
+            }
+            if &buf[p..p + proto_len] == b"h2" {
+                *has_h2_alpn = true;
+                ja4.has_h2_alpn = true;
+            }
+            p += proto_len;
+        }
+    } else if ext_type == 0x002b && ext_len >= 3 {
+        let list_len = buf[body_start] as usize;
+        let mut p = body_start + 1;
+        let p_end = (body_start + 1 + list_len).min(next_ext);
+        while p + 2 <= p_end {
+            let v = u16::from_be_bytes([buf[p], buf[p + 1]]);
+            if is_tls_grease(v) {
+                ja4.has_grease = true;
+            } else if v > ja4.tls_version {
+                ja4.tls_version = v;
+            }
+            p += 2;
+        }
+    } else if ext_type == 0x000a && ext_len >= 4 {
+        let list_len = u16::from_be_bytes([buf[body_start], buf[body_start + 1]]) as usize;
+        let mut p = body_start + 2;
+        let p_end = (body_start + 2 + list_len).min(next_ext);
+        while p + 2 <= p_end {
+            let g = u16::from_be_bytes([buf[p], buf[p + 1]]);
+            if is_tls_grease(g) {
+                ja4.has_grease = true;
+            } else if g == 0x11ec || g == 0x6399 {
+                ja4.has_pq_mlkem = true;
+            }
+            p += 2;
+        }
+    }
+}
+
+fn scan_tls_extensions_slice_with_tail<'a>(
     buf: &'a [u8],
     mut pos: usize,
     declared_ext_end: usize,
     tls_total_len: u32,
     mut ja4: Ja4Anatomy,
+    tail_hdr: &[u8],
 ) -> TlsStreamOutcome<'a> {
     let avail_end = declared_ext_end.min(buf.len());
     let mut sni: Option<&'a str> = None;
     let mut sni_span: Option<(usize, usize)> = None;
-    let mut has_h2_alpn = false;
+    let mut has_h2_alpn = ja4.has_h2_alpn;
     let mut hit_truncation = buf.len() < declared_ext_end;
     let mut next_ext_bounds: Option<(usize, usize)> = None;
+    let mut broke_mid_body = false;
 
-    while pos + 4 <= avail_end {
+    if !tail_hdr.is_empty() {
+        if tail_hdr.len() >= MAX_TLS_TAIL_STITCH {
+            return TlsStreamOutcome::NotTlsClientHello;
+        }
+        let need_for_hdr = 4usize.saturating_sub(tail_hdr.len());
+        if pos.saturating_add(need_for_hdr) > avail_end {
+            return TlsStreamOutcome::NeedMoreBytes {
+                tls_total_len,
+                next_ext_bounds: None,
+                partial_ja4: ja4,
+            };
+        }
+        let mut hdr = [0u8; 4];
+        let from_tail = tail_hdr.len().min(4);
+        hdr[..from_tail].copy_from_slice(&tail_hdr[..from_tail]);
+        if from_tail < 4 {
+            hdr[from_tail..4].copy_from_slice(&buf[pos..pos + (4 - from_tail)]);
+        }
+        let ext_type = u16::from_be_bytes([hdr[0], hdr[1]]);
+        let ext_len = u16::from_be_bytes([hdr[2], hdr[3]]) as usize;
+        let total_ext_len = 4usize.saturating_add(ext_len);
+        if total_ext_len < tail_hdr.len() {
+            return TlsStreamOutcome::NotTlsClientHello;
+        }
+        let rem_total = total_ext_len - tail_hdr.len();
+        let next_ext = pos.saturating_add(rem_total);
+
+        if is_tls_grease(ext_type) {
+            ja4.has_grease = true;
+        } else {
+            ja4.ext_count = ja4.ext_count.saturating_add(1);
+        }
+        if ext_type == 0xfe0d {
+            ja4.has_ech = true;
+        }
+
+        if total_ext_len <= MAX_TLS_TAIL_STITCH && next_ext <= avail_end {
+            let mut stitched = [0u8; MAX_TLS_TAIL_STITCH];
+            stitched[..tail_hdr.len()].copy_from_slice(tail_hdr);
+            stitched[tail_hdr.len()..total_ext_len].copy_from_slice(&buf[pos..next_ext]);
+            if ext_type == 0x0033 && total_ext_len >= 8 {
+                let group = u16::from_be_bytes([stitched[6], stitched[7]]);
+                if group == 0x11ec || group == 0x6399 {
+                    ja4.has_pq_mlkem = true;
+                }
+            }
+            let mut dummy_sni: Option<&str> = None;
+            let mut dummy_span: Option<(usize, usize)> = None;
+            inspect_complete_tls_ext_body(
+                &stitched[..total_ext_len],
+                ext_type,
+                ext_len,
+                4,
+                total_ext_len,
+                &mut dummy_sni,
+                &mut dummy_span,
+                &mut has_h2_alpn,
+                &mut ja4,
+            );
+            pos = next_ext;
+        } else if tail_hdr.len() <= 4 {
+            let body_start = pos + (4 - tail_hdr.len());
+            if ext_type == 0x0033 && body_start + 4 <= avail_end {
+                let group = u16::from_be_bytes([buf[body_start + 2], buf[body_start + 3]]);
+                if group == 0x11ec || group == 0x6399 {
+                    ja4.has_pq_mlkem = true;
+                }
+            }
+            if next_ext > avail_end {
+                hit_truncation = true;
+                broke_mid_body = true;
+                if next_ext <= declared_ext_end && ext_type != 0x0000 {
+                    next_ext_bounds = Some((next_ext, declared_ext_end));
+                }
+                pos = avail_end;
+            } else {
+                inspect_complete_tls_ext_body(
+                    buf,
+                    ext_type,
+                    ext_len,
+                    body_start,
+                    next_ext,
+                    &mut sni,
+                    &mut sni_span,
+                    &mut has_h2_alpn,
+                    &mut ja4,
+                );
+                pos = next_ext;
+            }
+        } else if next_ext > avail_end {
+            hit_truncation = true;
+            broke_mid_body = true;
+            if next_ext <= declared_ext_end && ext_type != 0x0000 {
+                next_ext_bounds = Some((next_ext, declared_ext_end));
+            }
+            pos = avail_end;
+        } else {
+            pos = next_ext;
+        }
+    }
+
+    while !broke_mid_body && pos + 4 <= avail_end {
         let ext_type = u16::from_be_bytes([buf[pos], buf[pos + 1]]);
         let ext_len = u16::from_be_bytes([buf[pos + 2], buf[pos + 3]]) as usize;
         let body_start = pos + 4;
         let next_ext = body_start.saturating_add(ext_len);
+
+        // If a compact metadata extension (`ALPN`, `supported_versions`, `supported_groups`, `<= 32 B`)
+        // is split mid-body across TCP segments, defer it intact into `tail_hdr` (`1..=31 B`) so
+        // Segment 2 stitches and parses its complete body without losing `h2`!
+        if next_ext > avail_end
+            && next_ext <= declared_ext_end
+            && 4usize.saturating_add(ext_len) <= MAX_TLS_TAIL_STITCH
+            && matches!(ext_type, 0x0010 | 0x002b | 0x000a)
+        {
+            hit_truncation = true;
+            broke_mid_body = true;
+            next_ext_bounds = Some((pos, declared_ext_end));
+            break;
+        }
 
         if is_tls_grease(ext_type) {
             ja4.has_grease = true;
@@ -321,7 +550,27 @@ fn scan_tls_extensions_slice<'a>(
         }
 
         if next_ext > avail_end {
+            // Best-effort prefix scan of oversized (>32B) truncated ALPN list before skipping remainder
+            if ext_type == 0x0010 && body_start + 3 <= avail_end {
+                ja4.has_alpn = true;
+                let list_len = u16::from_be_bytes([buf[body_start], buf[body_start + 1]]) as usize;
+                let mut p = body_start + 2;
+                let p_end = (body_start + 2 + list_len).min(avail_end);
+                while p < p_end {
+                    let proto_len = buf[p] as usize;
+                    p += 1;
+                    if p + proto_len > p_end {
+                        break;
+                    }
+                    if &buf[p..p + proto_len] == b"h2" {
+                        has_h2_alpn = true;
+                        ja4.has_h2_alpn = true;
+                    }
+                    p += proto_len;
+                }
+            }
             hit_truncation = true;
+            broke_mid_body = true;
             if next_ext <= declared_ext_end && ext_type != 0x0000 {
                 // Non-SNI oversized extension (e.g. X25519MLKEM768 key_share 0x0033):
                 // caller can skip straight to `next_ext` in the next TCP segment!
@@ -330,73 +579,26 @@ fn scan_tls_extensions_slice<'a>(
             break;
         }
 
-        if ext_type == 0x0000 && ext_len >= 5 && sni.is_none() {
-            let list_len = u16::from_be_bytes([buf[body_start], buf[body_start + 1]]) as usize;
-            if 2 + list_len <= ext_len && buf[body_start + 2] == 0x00 {
-                let name_len =
-                    u16::from_be_bytes([buf[body_start + 3], buf[body_start + 4]]) as usize;
-                let name_start = body_start + 5;
-                let name_end = name_start + name_len;
-                if 5 + name_len <= ext_len && name_len > 0 {
-                    let slice = &buf[name_start..name_end];
-                    if slice.is_ascii()
-                        && let Ok(host) = std::str::from_utf8(slice)
-                    {
-                        sni = Some(host);
-                        sni_span = Some((name_start, name_end));
-                    }
-                }
-            }
-        } else if ext_type == 0x0010 && ext_len >= 3 {
-            ja4.has_alpn = true;
-            let list_len = u16::from_be_bytes([buf[body_start], buf[body_start + 1]]) as usize;
-            let mut p = body_start + 2;
-            let p_end = (body_start + 2 + list_len).min(next_ext);
-            while p < p_end {
-                let proto_len = buf[p] as usize;
-                p += 1;
-                if p + proto_len > p_end {
-                    break;
-                }
-                if &buf[p..p + proto_len] == b"h2" {
-                    has_h2_alpn = true;
-                    ja4.has_h2_alpn = true;
-                }
-                p += proto_len;
-            }
-        } else if ext_type == 0x002b && ext_len >= 3 {
-            let list_len = buf[body_start] as usize;
-            let mut p = body_start + 1;
-            let p_end = (body_start + 1 + list_len).min(next_ext);
-            while p + 2 <= p_end {
-                let v = u16::from_be_bytes([buf[p], buf[p + 1]]);
-                if is_tls_grease(v) {
-                    ja4.has_grease = true;
-                } else if v > ja4.tls_version {
-                    ja4.tls_version = v;
-                }
-                p += 2;
-            }
-        } else if ext_type == 0x000a && ext_len >= 4 {
-            let list_len = u16::from_be_bytes([buf[body_start], buf[body_start + 1]]) as usize;
-            let mut p = body_start + 2;
-            let p_end = (body_start + 2 + list_len).min(next_ext);
-            while p + 2 <= p_end {
-                let g = u16::from_be_bytes([buf[p], buf[p + 1]]);
-                if is_tls_grease(g) {
-                    ja4.has_grease = true;
-                } else if g == 0x11ec || g == 0x6399 {
-                    ja4.has_pq_mlkem = true;
-                }
-                p += 2;
-            }
-        }
+        inspect_complete_tls_ext_body(
+            buf,
+            ext_type,
+            ext_len,
+            body_start,
+            next_ext,
+            &mut sni,
+            &mut sni_span,
+            &mut has_h2_alpn,
+            &mut ja4,
+        );
 
         pos = next_ext;
     }
 
-    if pos < declared_ext_end && pos + 4 > avail_end {
+    if !broke_mid_body && pos < declared_ext_end {
         hit_truncation = true;
+        if next_ext_bounds.is_none() {
+            next_ext_bounds = Some((pos, declared_ext_end));
+        }
     }
 
     if sni.is_some() || !hit_truncation {
@@ -407,11 +609,13 @@ fn scan_tls_extensions_slice<'a>(
             has_h2_alpn,
             is_truncated: hit_truncation,
             ja4,
+            next_ext_bounds,
         })
     } else {
         TlsStreamOutcome::NeedMoreBytes {
             tls_total_len,
             next_ext_bounds,
+            partial_ja4: ja4,
         }
     }
 }
@@ -426,6 +630,7 @@ fn truncated_or_complete_empty(
         TlsStreamOutcome::NeedMoreBytes {
             tls_total_len,
             next_ext_bounds: None,
+            partial_ja4: ja4,
         }
     } else {
         TlsStreamOutcome::Complete(ClientHelloInfo {
@@ -435,6 +640,7 @@ fn truncated_or_complete_empty(
             has_h2_alpn: false,
             is_truncated: false,
             ja4,
+            next_ext_bounds: None,
         })
     }
 }
@@ -504,6 +710,95 @@ pub fn build_permuted_pq_client_hello_fixture(
     target_len: usize,
 ) -> Vec<u8> {
     build_client_hello_fixture_internal(sni, include_h2_alpn, target_len.max(1500), true)
+}
+
+/// Constructs a realistic `1600..2200 B` post-quantum `ClientHello` where `SNI` appears early in
+/// Segment 1 (near byte `125`), followed by the 1216-byte `X25519MLKEM768` `key_share`, pushing
+/// `ALPN (h2)` and optional `ECH (0xfe0d)` past byte `1380` into TCP Segment 2.
+pub fn build_pq_client_hello_tail_alpn_fixture(
+    sni: &str,
+    include_h2_alpn: bool,
+    include_ech: bool,
+    target_len: usize,
+) -> Vec<u8> {
+    let sni_bytes = sni.as_bytes();
+    let eff_target = target_len.max(1620);
+    let mut extensions = Vec::with_capacity(eff_target);
+
+    // 0. GREASE extension (0x2a2a)
+    extensions.extend_from_slice(&[0x2a, 0x2a, 0x00, 0x00]);
+    // 1. supported_versions (0x002b)
+    extensions.extend_from_slice(&[0x00, 0x2b, 0x00, 0x03, 0x02, 0x03, 0x04]);
+    // 2. server_name (0x0000) in Segment 1
+    let sni_list_len = (1 + 2 + sni_bytes.len()) as u16;
+    let sni_ext_len = 2 + sni_list_len;
+    extensions.extend_from_slice(&0x0000u16.to_be_bytes());
+    extensions.extend_from_slice(&sni_ext_len.to_be_bytes());
+    extensions.extend_from_slice(&sni_list_len.to_be_bytes());
+    extensions.push(0x00);
+    extensions.extend_from_slice(&(sni_bytes.len() as u16).to_be_bytes());
+    extensions.extend_from_slice(sni_bytes);
+
+    // 3. 1216-byte X25519MLKEM768 key_share (0x0033) spanning across Segment 1 -> Segment 2
+    let ke_len = 1216u16;
+    let ks_client_len = 2 + 2 + ke_len;
+    let ks_ext_len = 2 + ks_client_len;
+    extensions.extend_from_slice(&0x0033u16.to_be_bytes());
+    extensions.extend_from_slice(&ks_ext_len.to_be_bytes());
+    extensions.extend_from_slice(&ks_client_len.to_be_bytes());
+    extensions.extend_from_slice(&0x11ecu16.to_be_bytes());
+    extensions.extend_from_slice(&ke_len.to_be_bytes());
+    extensions.extend((0..ke_len as usize).map(|i| ((i * 37 + 13) & 0xFF) as u8));
+
+    // 4. Tail ALPN (0x0010) in Segment 2
+    if include_h2_alpn {
+        let alpn_body = b"\x02h2\x08http/1.1";
+        let list_len = alpn_body.len() as u16;
+        extensions.extend_from_slice(&0x0010u16.to_be_bytes());
+        extensions.extend_from_slice(&(2 + list_len).to_be_bytes());
+        extensions.extend_from_slice(&list_len.to_be_bytes());
+        extensions.extend_from_slice(alpn_body);
+    }
+
+    // 5. Optional ECH outer extension (0xfe0d) in Segment 2
+    if include_ech {
+        let ech_body = [0x00u8; 32];
+        extensions.extend_from_slice(&0xfe0du16.to_be_bytes());
+        extensions.extend_from_slice(&(ech_body.len() as u16).to_be_bytes());
+        extensions.extend_from_slice(&ech_body);
+    }
+
+    let base_prefix = 114usize;
+    let after_tail = base_prefix + extensions.len();
+    if eff_target >= after_tail + 4 {
+        let pad_len = eff_target - after_tail - 4;
+        extensions.extend_from_slice(&0x0015u16.to_be_bytes());
+        extensions.extend_from_slice(&(pad_len as u16).to_be_bytes());
+        extensions.resize(extensions.len() + pad_len, 0x00);
+    }
+
+    let mut body = Vec::with_capacity(eff_target);
+    body.extend_from_slice(&[0x03, 0x03]);
+    body.extend_from_slice(&[0x42; 32]);
+    body.push(32);
+    body.extend_from_slice(&[0x77; 32]);
+    body.extend_from_slice(&32u16.to_be_bytes());
+    body.extend_from_slice(&[0x13, 0x01, 0x13, 0x02, 0x13, 0x03, 0xc0, 0x2b].repeat(4));
+    body.extend_from_slice(&[0x01, 0x00]);
+    body.extend_from_slice(&(extensions.len() as u16).to_be_bytes());
+    body.extend_from_slice(&extensions);
+
+    let hs_len = body.len() as u32;
+    let record_len = (4 + body.len()) as u16;
+    let mut record = Vec::with_capacity(5 + record_len as usize);
+    record.extend_from_slice(&[0x16, 0x03, 0x01]);
+    record.extend_from_slice(&record_len.to_be_bytes());
+    record.push(0x01);
+    record.push(((hs_len >> 16) & 0xFF) as u8);
+    record.push(((hs_len >> 8) & 0xFF) as u8);
+    record.push((hs_len & 0xFF) as u8);
+    record.extend_from_slice(&body);
+    record
 }
 
 fn build_client_hello_fixture_internal(
@@ -652,15 +947,18 @@ mod tests {
             TlsStreamOutcome::NeedMoreBytes {
                 tls_total_len,
                 next_ext_bounds: Some((next_ext, ext_end)),
+                partial_ja4,
             } => {
                 assert_eq!(tls_total_len, 1600);
                 // Resume in Segment 2 (`permuted[1200..]`) without buffering the 1216B key_share!
                 let seg2 = &permuted[1200..];
-                let resumed = resume_tls_extensions_streaming(
+                let resumed = resume_tls_extensions_with_ja4(
                     seg2,
                     next_ext - 1200,
                     ext_end - 1200,
                     tls_total_len,
+                    partial_ja4,
+                    &[],
                 );
                 let TlsStreamOutcome::Complete(info2) = resumed else {
                     panic!("must complete SNI extraction in segment 2");
@@ -673,6 +971,80 @@ mod tests {
 
         let sh = build_server_hello_flight_fixture(320);
         assert_eq!(inspect_tls_server_hello(&sh), Some(95));
+    }
+
+    #[test]
+    fn test_pq_client_hello_sni_in_seg1_tail_alpn_and_ech_in_seg2_every_split_byte() {
+        let pq = build_pq_client_hello_tail_alpn_fixture("ha.example.com", true, true, 1680);
+        let full_info = parse_tls_client_hello(&pq).expect("full PQ ClientHello must parse");
+        assert_eq!(full_info.sni, Some("ha.example.com"));
+        assert!(full_info.has_h2_alpn);
+        assert!(full_info.ja4.has_ech);
+        assert!(full_info.ja4.has_pq_mlkem);
+        assert!(full_info.ja4.has_grease);
+
+        // Test EVERY byte split from 200 (right after SNI) up to 1679 (covers mid-key_share body,
+        // exact extension boundary before ALPN/ECH, and 1..=3 byte split [ext_type, ext_len] headers!)
+        for split in 200..pq.len() {
+            let seg1 = &pq[..split];
+            let seg2 = &pq[split..];
+            let TlsStreamOutcome::Complete(info1) = parse_tls_client_hello_streaming(seg1) else {
+                panic!("SNI is at byte ~125 so split={split} must return Complete on Seg 1");
+            };
+            assert_eq!(info1.sni, Some("ha.example.com"));
+            assert!(info1.is_truncated);
+
+            let (final_h2, final_ja4) = if let Some((n_off, n_end)) = info1.next_ext_bounds {
+                if n_off >= seg1.len() {
+                    let rel_start = n_off - seg1.len();
+                    let rel_end = n_end - seg1.len();
+                    match resume_tls_extensions_with_ja4(
+                        seg2,
+                        rel_start,
+                        rel_end,
+                        info1.tls_total_len,
+                        info1.ja4,
+                        &[],
+                    ) {
+                        TlsStreamOutcome::Complete(info2) => {
+                            (info1.has_h2_alpn || info2.has_h2_alpn, info2.ja4)
+                        }
+                        other => panic!("split={split} body/boundary resume failed: {other:?}"),
+                    }
+                } else {
+                    let tail_hdr = &seg1[n_off..];
+                    assert!(
+                        (1..MAX_TLS_TAIL_STITCH).contains(&tail_hdr.len()),
+                        "split={split} invalid tail_hdr len={}",
+                        tail_hdr.len()
+                    );
+                    let rel_end = n_end - seg1.len();
+                    match resume_tls_extensions_with_ja4(
+                        seg2,
+                        0,
+                        rel_end,
+                        info1.tls_total_len,
+                        info1.ja4,
+                        tail_hdr,
+                    ) {
+                        TlsStreamOutcome::Complete(info2) => {
+                            (info1.has_h2_alpn || info2.has_h2_alpn, info2.ja4)
+                        }
+                        other => panic!("split={split} header-stitch resume failed: {other:?}"),
+                    }
+                }
+            } else {
+                (info1.has_h2_alpn, info1.ja4)
+            };
+
+            assert!(final_h2, "split={split} lost ALPN h2");
+            assert!(final_ja4.has_h2_alpn, "split={split} lost JA4 h2");
+            assert!(final_ja4.has_ech, "split={split} lost JA4 ECH");
+            assert_eq!(
+                final_ja4, full_info.ja4,
+                "split={split} JA4 anatomy diverged from single-buffer parse"
+            );
+        }
     }
 
     #[test]

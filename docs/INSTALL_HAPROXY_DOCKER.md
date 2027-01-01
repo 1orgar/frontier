@@ -1,4 +1,4 @@
-# Step-by-Step Deployment Guide: Frontier v1.3.2 with HAProxy 3.2, ClickHouse, MCP & Docker Compose
+# Step-by-Step Deployment Guide: Frontier v1.4.0 with HAProxy 3.2, ClickHouse, MCP & Docker Compose
 
 > **Language:** **English** · [Русский](INSTALL_HAPROXY_DOCKER.ru.md)
 
@@ -158,4 +158,4 @@ docker compose up -d --build
   docker exec haproxy haproxy -c -f /usr/local/etc/haproxy/haproxy.cfg && \
   docker kill -s USR2 haproxy
   ```
-- **Prometheus & Grafana**: scrape `:9104/metrics` with `Authorization: Bearer <FRONTIER_API_TOKEN>` and import [`deploy/grafana/frontier-dashboard.json`](../deploy/grafana/frontier-dashboard.json) (`v1.3.2`, covering all 24 profiles `S1–S12 + 4 anchors + 8 generative hybrids`, 4-tier QUIC, and 24 detectors `H1–H24`).
+- **Prometheus & Grafana**: scrape `:9104/metrics` with `Authorization: Bearer <FRONTIER_API_TOKEN>` and import [`deploy/grafana/frontier-dashboard.json`](../deploy/grafana/frontier-dashboard.json) (`v1.4.0`, covering all 32 profiles `S1–S12 + 4 anchors + 16 generative hybrids`, dynamic long-session drift, 4-tier QUIC, and 24 detectors `H1–H24`).

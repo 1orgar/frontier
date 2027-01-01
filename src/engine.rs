@@ -25,8 +25,10 @@ use crate::polymorph::{
     ConcreteStrategy, FastRng, HybridProfile, MicroKnobs, choose_cascade_ack_window_with_offset,
     choose_clamped_ack_window, choose_stage2_ack_window_with_offset,
     choose_synack_window_for_strategy, choose_synack_window_with_knobs,
-    plan_client_hello_slicing_with_offset, plan_outbound_burst_shaping_hybrid_drift,
-    plan_server_hello_slicing_payload, resolve_strategy,
+    next_aperiodic_epoch_step_bytes, next_aperiodic_epoch_step_ms, next_coasting_window_bytes,
+    next_idle_remorph_gap_ms, next_remorph_pulse_budget, plan_client_hello_slicing_with_offset,
+    plan_outbound_burst_shaping_epoch_drift, plan_server_hello_slicing_payload, resolve_strategy,
+    rotate_hybrid_for_dynamic_epoch, splitmix32,
 };
 use crate::proxy_proto::{PP2_SIGNATURE, parse_proxy_protocol};
 use crate::state::{
@@ -35,9 +37,91 @@ use crate::state::{
     ShardedFlowTable, ShardedRstGuardTable, ShardedUdpFlowTable,
 };
 use crate::tls::{
-    Ja4Anatomy, TlsStreamOutcome, inspect_tls_server_hello, parse_tls_client_hello_streaming,
-    resume_tls_extensions_streaming, should_desync_sni,
+    Ja4Anatomy, MAX_TLS_TAIL_STITCH, TlsStreamOutcome, inspect_tls_server_hello,
+    parse_tls_client_hello_streaming, resume_tls_extensions_with_ja4, should_desync_sni,
 };
+
+#[derive(Debug, Clone, Copy)]
+struct TlsTailResume {
+    next_ext_stream_offset: u16,
+    ext_end_stream_offset: u16,
+    tail_hdr: [u8; MAX_TLS_TAIL_STITCH],
+    tail_hdr_len: u8,
+}
+
+#[inline]
+fn compute_tls_tail_resume(
+    buf_len: usize,
+    buf_slice: &[u8],
+    buf_stream_base: usize,
+    is_truncated: bool,
+    next_ext_bounds: Option<(usize, usize)>,
+) -> Option<TlsTailResume> {
+    if !is_truncated {
+        return None;
+    }
+    let (n_off, n_end) = next_ext_bounds?;
+    if n_off >= n_end {
+        return None;
+    }
+    let ext_end_abs = buf_stream_base.saturating_add(n_end);
+    if ext_end_abs > u16::MAX as usize {
+        return None;
+    }
+    if n_off >= buf_len {
+        let next_abs = buf_stream_base.saturating_add(n_off);
+        if next_abs > u16::MAX as usize {
+            return None;
+        }
+        Some(TlsTailResume {
+            next_ext_stream_offset: next_abs as u16,
+            ext_end_stream_offset: ext_end_abs as u16,
+            tail_hdr: [0u8; MAX_TLS_TAIL_STITCH],
+            tail_hdr_len: 0,
+        })
+    } else {
+        let rem = buf_len - n_off;
+        if !(1..MAX_TLS_TAIL_STITCH).contains(&rem) || n_end > buf_slice.len().max(n_end) {
+            return None;
+        }
+        let next_abs = buf_stream_base.saturating_add(buf_len);
+        if next_abs > u16::MAX as usize || n_off + rem > buf_slice.len() {
+            return None;
+        }
+        let mut tail_hdr = [0u8; MAX_TLS_TAIL_STITCH];
+        tail_hdr[..rem].copy_from_slice(&buf_slice[n_off..n_off + rem]);
+        Some(TlsTailResume {
+            next_ext_stream_offset: next_abs as u16,
+            ext_end_stream_offset: ext_end_abs as u16,
+            tail_hdr,
+            tail_hdr_len: rem as u8,
+        })
+    }
+}
+
+#[inline]
+fn flow_drift_seed(key: &FlowKey, ack0: u32) -> u32 {
+    let ip_mix = u32::from_ne_bytes([
+        key.client_ip[0],
+        key.client_ip[1],
+        key.client_ip[2],
+        key.client_ip[3],
+    ]);
+    let ports = ((key.client_port as u32) << 16) | (key.target_port as u32);
+    splitmix32(ack0 ^ ip_mix ^ ports)
+}
+
+#[inline]
+fn compute_ja4_bucket(ja4: Ja4Anatomy, has_sni: bool) -> u8 {
+    let mut ja4_buf = [0u8; 24];
+    let ja4_len = ja4.format_tag(has_sni, &mut ja4_buf) as usize;
+    let mut ja4_h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in &ja4_buf[..ja4_len] {
+        ja4_h ^= b as u64;
+        ja4_h = ja4_h.wrapping_mul(0x0100_0000_01b3);
+    }
+    1 + ((ja4_h as u8) & 15)
+}
 use crate::xray::{
     MAX_XRAY_SLICES, PacketXRayRegistry, XRayAction, XRayProto, XRayRecordInput, XRaySliceSpec,
 };
@@ -207,137 +291,142 @@ impl FrontierEngine {
         let guard_ttl_ms = cfg.rst_guard_ttl_duration().as_millis() as u64;
 
         let unix_ms = now_unix_ms();
-        let swept =
-            self.flows
-                .sweep_expired_with_shaping_ttl(now_ms, ttl_ms, shaping_ttl_ms, |key, st| {
-                    if st.shaping_outbound {
-                        // Handshake already succeeded; preserve post-handshake RST guard without blackhole penalty
-                        self.promote_to_rst_guard(key, &st, now_ms);
-                    } else if !self.bans.is_banned_readonly(st.real_client_ip, unix_ms) {
-                        let browser_stage_stall = !st.desynced
-                            && st.client_ack_seen
-                            && st.prefix_len >= 4
-                            && st.tls_next_ext_offset == 0
-                            && self.is_stalled_browser_client_hello_stage(&st);
-                        // Heuristic H18: incomplete TLS ClientHello drip scanner (sent partial bytes < synack_win or stalled after Stage-2)
-                        let is_drip_scanner = !st.desynced
-                            && st.client_ack_seen
-                            && st.prefix_len > 0
-                            && st.tls_next_ext_offset == 0
-                            && !browser_stage_stall
-                            && (st.prefix_len < st.synack_win
-                                || (st.two_stage_done && st.prefix_len <= 96));
-                        if is_drip_scanner {
-                            let sample_end = (st.prefix_len as usize).min(32);
-                            if self.heuristics.observe_incomplete_ch_drip(
-                                st.real_client_ip,
-                                st.prefix_len,
-                                st.synack_win,
-                                &cfg.heuristics,
-                                now_ms,
-                            ) {
-                                self.metrics
-                                    .inc_anomaly(DpiAnomalyKind::IncompleteChDripScanner);
-                            }
-                            self.forensics.record_hot(
-                                &cfg.forensics,
-                                ForensicKind::IncompleteChDrip,
-                                st.real_client_ip,
-                                st.client_os,
-                                None,
-                                st.client_ttl,
-                                0,
-                                st.syn_rtt_ms,
-                                st.synack_win,
-                                st.prefix_len as u32,
-                                0,
-                                0,
-                                Self::flow_forensic_flags(&st),
-                                None,
-                                &st.prefix_buf[..sample_end],
-                            );
+        let swept = self.flows.sweep_expired_with_long_session_ttl(
+            now_ms,
+            ttl_ms,
+            shaping_ttl_ms,
+            guard_ttl_ms,
+            cfg.desync.long_session_drift_enabled,
+            |key, st| {
+                if st.shaping_outbound || st.fastpath_awaiting_tail {
+                    // Handshake / routing already decided; preserve post-handshake RST guard without blackhole penalty
+                    self.promote_to_rst_guard(key, &st, now_ms);
+                } else if !self.bans.is_banned_readonly(st.real_client_ip, unix_ms) {
+                    let browser_stage_stall = !st.desynced
+                        && st.client_ack_seen
+                        && st.prefix_len >= 4
+                        && st.tls_next_ext_offset == 0
+                        && self.is_stalled_browser_client_hello_stage(&st);
+                    // Heuristic H18: incomplete TLS ClientHello drip scanner (sent partial bytes < synack_win or stalled after Stage-2)
+                    let is_drip_scanner = !st.desynced
+                        && st.client_ack_seen
+                        && st.prefix_len > 0
+                        && st.tls_next_ext_offset == 0
+                        && !browser_stage_stall
+                        && (st.prefix_len < st.synack_win
+                            || (st.two_stage_done && st.prefix_len <= 96));
+                    if is_drip_scanner {
+                        let sample_end = (st.prefix_len as usize).min(32);
+                        if self.heuristics.observe_incomplete_ch_drip(
+                            st.real_client_ip,
+                            st.prefix_len,
+                            st.synack_win,
+                            &cfg.heuristics,
+                            now_ms,
+                        ) {
+                            self.metrics
+                                .inc_anomaly(DpiAnomalyKind::IncompleteChDripScanner);
+                        }
+                        self.forensics.record_hot(
+                            &cfg.forensics,
+                            ForensicKind::IncompleteChDrip,
+                            st.real_client_ip,
+                            st.client_os,
+                            None,
+                            st.client_ttl,
+                            0,
+                            st.syn_rtt_ms,
+                            st.synack_win,
+                            st.prefix_len as u32,
+                            0,
+                            0,
+                            Self::flow_forensic_flags(&st),
+                            None,
+                            &st.prefix_buf[..sample_end],
+                        );
+                        self.metrics.record_log(
+                            TrafficLogKind::IncompleteChDripDetected,
+                            st.real_client_ip,
+                            None,
+                            None,
+                            st.prefix_len,
+                            st.synack_win,
+                        );
+                        if let Some(ban_src) = self.bans.record_suspect_strike(
+                            st.real_client_ip,
+                            SuspectKind::IncompleteTlsDrip,
+                            &st.prefix_buf[..sample_end],
+                            &cfg,
+                            unix_ms,
+                        ) {
                             self.metrics.record_log(
-                                TrafficLogKind::IncompleteChDripDetected,
+                                TrafficLogKind::IpBanned,
                                 st.real_client_ip,
+                                Some(ban_src.as_str()),
                                 None,
-                                None,
-                                st.prefix_len,
-                                st.synack_win,
-                            );
-                            if let Some(ban_src) = self.bans.record_suspect_strike(
-                                st.real_client_ip,
-                                SuspectKind::IncompleteTlsDrip,
-                                &st.prefix_buf[..sample_end],
-                                &cfg,
-                                unix_ms,
-                            ) {
-                                self.metrics.record_log(
-                                    TrafficLogKind::IpBanned,
-                                    st.real_client_ip,
-                                    Some(ban_src.as_str()),
-                                    None,
-                                    0,
-                                    0,
-                                );
-                            }
-                        } else if st.client_ack_seen && !st.desynced && st.prefix_len == 0 {
-                            // Unused 0-byte browser speculative TCP 3WHS preconnect (e.g. Safari/iOS):
-                            // client completed 3WHS, never transmitted a single ClientHello byte, and
-                            // allowed the spare socket to expire idle. Evict without logging a false PostChBlackhole.
-                        } else {
-                            let eff_desynced = st.desynced || browser_stage_stall;
-                            let eff_strat = if !st.desynced {
-                                st.hybrid.inbound_strategy()
-                            } else {
-                                st.strategy
-                            };
-                            let kind = self.heuristics.observe_expired_handshake(
-                                st.real_client_ip,
-                                st.client_ack_seen,
-                                eff_desynced,
-                                eff_strat,
-                                &cfg.heuristics,
-                                now_ms,
-                            );
-                            if eff_desynced {
-                                self.heuristics.record_anomaly_sni_trace(
-                                    st.real_client_ip,
-                                    st.sni_str(),
-                                    now_ms,
-                                );
-                            }
-                            self.metrics.inc_anomaly(kind);
-                            let f_kind = match kind {
-                                DpiAnomalyKind::PostClientHelloBlackhole => {
-                                    ForensicKind::PostChBlackhole
-                                }
-                                _ => ForensicKind::SynAckBlackhole,
-                            };
-                            self.forensics.record_hot_hybrid(
-                                &cfg.forensics,
-                                f_kind,
-                                st.real_client_ip,
-                                st.client_os,
-                                eff_desynced.then_some(st.hybrid),
-                                if eff_desynced {
-                                    st.knobs.digest_u32()
-                                } else {
-                                    0
-                                },
-                                st.client_ttl,
                                 0,
-                                st.syn_rtt_ms,
-                                st.synack_win,
-                                st.shaped_outbound_bytes,
-                                st.hole_retransmits,
-                                st.ja4_bucket,
-                                Self::flow_forensic_flags(&st),
-                                st.sni_str(),
-                                &[],
+                                0,
                             );
                         }
+                    } else if st.client_ack_seen && !st.desynced && st.prefix_len == 0 {
+                        // Unused 0-byte browser speculative TCP 3WHS preconnect (e.g. Safari/iOS):
+                        // client completed 3WHS, never transmitted a single ClientHello byte, and
+                        // allowed the spare socket to expire idle. Evict without logging a false PostChBlackhole.
+                    } else {
+                        let eff_desynced = st.desynced || browser_stage_stall;
+                        let eff_strat = if !st.desynced {
+                            st.hybrid.inbound_strategy()
+                        } else {
+                            st.strategy
+                        };
+                        let kind = self.heuristics.observe_expired_handshake(
+                            st.real_client_ip,
+                            st.client_ack_seen,
+                            eff_desynced,
+                            eff_strat,
+                            &cfg.heuristics,
+                            now_ms,
+                        );
+                        if eff_desynced {
+                            self.heuristics.record_anomaly_sni_trace(
+                                st.real_client_ip,
+                                st.sni_str(),
+                                now_ms,
+                            );
+                        }
+                        self.metrics.inc_anomaly(kind);
+                        let f_kind = match kind {
+                            DpiAnomalyKind::PostClientHelloBlackhole => {
+                                ForensicKind::PostChBlackhole
+                            }
+                            _ => ForensicKind::SynAckBlackhole,
+                        };
+                        self.forensics.record_hot_hybrid(
+                            &cfg.forensics,
+                            f_kind,
+                            st.real_client_ip,
+                            st.client_os,
+                            eff_desynced.then_some(st.hybrid),
+                            if eff_desynced {
+                                st.knobs.digest_u32()
+                            } else {
+                                0
+                            },
+                            st.client_ttl,
+                            0,
+                            st.syn_rtt_ms,
+                            st.synack_win,
+                            st.shaped_outbound_bytes,
+                            st.hole_retransmits,
+                            st.ja4_bucket,
+                            Self::flow_forensic_flags(&st),
+                            st.sni_str(),
+                            &[],
+                        );
                     }
-                });
+                }
+            },
+        );
         let _ = self.rst_guards.sweep_expired(now_ms, guard_ttl_ms);
         self.udp_flows.sweep_expired_with(now_ms, ttl_ms, |st| {
             if !st.saw_short_hdr
@@ -421,7 +510,11 @@ impl FrontierEngine {
                     syn_rtt_ms: state.syn_rtt_ms,
                     last_decoy_sent_ms: state.last_decoy_sent_ms,
                     decoy_ttl_sent: state.decoy_ttl_sent,
-                    hs_completed_ms: state.created_ms,
+                    hs_completed_ms: if state.hs_completed_ms > 0 {
+                        state.hs_completed_ms
+                    } else {
+                        state.created_ms
+                    },
                     updated_ms: now_ms,
                 },
             );
@@ -1112,9 +1205,26 @@ impl FrontierEngine {
                     decoy_ttl_sent: 0,
                     real_client_ip: meta.dst_ip,
                     created_ms: now_ms,
+                    hs_completed_ms: 0,
                     tls_total_hint: 0,
                     tls_next_ext_offset: 0,
                     tls_ext_end_offset: 0,
+                    partial_ja4: Ja4Anatomy::default(),
+                    tail_ext_hdr: [0u8; MAX_TLS_TAIL_STITCH],
+                    tail_ext_hdr_len: 0,
+                    fastpath_awaiting_tail: false,
+                    coasting_after_burst: false,
+                    drift_epoch: 0,
+                    remorph_pulses: 0,
+                    idle_remorph_gap_ms: 0,
+                    next_epoch_at_bytes: 0,
+                    next_epoch_at_ms: 0,
+                    coast_bytes_remaining: 0,
+                    active_pulse_budget_bytes: 0,
+                    active_pulse_budget_pkts: 0,
+                    last_outbound_data_ms: 0,
+                    pulse_shaped_bytes: 0,
+                    pulse_shaped_pkts: 0,
                     prefix_len: 0,
                     prefix_buf: [0u8; PREFIX_BUF_CAP],
                     has_h2_alpn: false,
@@ -1138,13 +1248,34 @@ impl FrontierEngine {
                 return NfVerdict::Accept;
             };
 
+            let acked = meta.ack.wrapping_sub(state.ack0);
+            if state.fastpath_awaiting_tail {
+                if acked < state.tls_total_hint as u32 {
+                    self.metrics.out_accept.fetch_add(1, Ordering::Relaxed);
+                    return NfVerdict::Accept;
+                }
+                self.flows.remove(&key);
+                self.promote_to_rst_guard(key, &state, now_ms);
+                self.metrics.out_bypass_mark.fetch_add(1, Ordering::Relaxed);
+                return NfVerdict::AcceptWithMark {
+                    mark: cfg.nfqueue.ct_bypass_mark,
+                };
+            }
+
             if state.awaiting_server_hello || state.shaping_outbound {
                 self.metrics.out_accept.fetch_add(1, Ordering::Relaxed);
                 return NfVerdict::Accept;
             }
 
-            let acked = meta.ack.wrapping_sub(state.ack0);
             if acked >= state.release_offset || state.clamped_acks >= 28 {
+                if state.desynced
+                    && state.tls_next_ext_offset > 0
+                    && acked < state.tls_total_hint as u32
+                {
+                    // Pass unclamped server ACK while awaiting Segment 2+ tail extensions (`ALPN h2` / `ECH`)
+                    self.metrics.out_accept.fetch_add(1, Ordering::Relaxed);
+                    return NfVerdict::Accept;
+                }
                 if state.desynced
                     && acked >= state.release_offset
                     && cfg.desync.desync_server_hello
@@ -1299,6 +1430,14 @@ impl FrontierEngine {
         if meta.payload_len > 0
             && let Some(state) = self.flows.get(&key)
         {
+            if state.fastpath_awaiting_tail {
+                self.flows.remove(&key);
+                self.promote_to_rst_guard(key, &state, now_ms);
+                self.metrics.out_bypass_mark.fetch_add(1, Ordering::Relaxed);
+                return NfVerdict::AcceptWithMark {
+                    mark: cfg.nfqueue.ct_bypass_mark,
+                };
+            }
             if state.shaping_outbound {
                 return self.handle_outbound_burst_shaping(
                     pkt, meta, raw_buf, cfg, now_ms, key, &state, inject_raw,
@@ -1312,11 +1451,32 @@ impl FrontierEngine {
 
             let sh_seq_end = meta.seq.wrapping_add(meta.payload_len as u32);
             if arm_burst_shaping {
+                let drift_seed = flow_drift_seed(&key, state.ack0);
                 self.flows.update_or_remove(&key, |s| {
                     s.awaiting_server_hello = false;
+                    s.tls_next_ext_offset = 0;
+                    s.tail_ext_hdr_len = 0;
                     s.shaping_outbound = true;
+                    s.coasting_after_burst = false;
                     s.shaped_outbound_bytes = 0;
                     s.shaped_outbound_pkts = 0;
+                    s.drift_epoch = 0;
+                    s.remorph_pulses = 0;
+                    s.idle_remorph_gap_ms = next_idle_remorph_gap_ms(drift_seed, 0, s.syn_rtt_ms);
+                    s.next_epoch_at_bytes =
+                        next_aperiodic_epoch_step_bytes(drift_seed, 0, s.syn_rtt_ms);
+                    s.next_epoch_at_ms = now_ms.saturating_add(next_aperiodic_epoch_step_ms(
+                        drift_seed,
+                        0,
+                        s.syn_rtt_ms,
+                    ));
+                    s.coast_bytes_remaining = 0;
+                    s.active_pulse_budget_bytes = 0;
+                    s.active_pulse_budget_pkts = 0;
+                    s.last_outbound_data_ms = now_ms;
+                    s.pulse_shaped_bytes = 0;
+                    s.pulse_shaped_pkts = 0;
+                    s.hs_completed_ms = now_ms;
                     if !s.server_seq_tracked
                         || (sh_seq_end.wrapping_sub(s.server_max_snd_nxt) as i32) > 0
                     {
@@ -1327,8 +1487,10 @@ impl FrontierEngine {
                     (true, ())
                 });
             } else {
+                let mut completed_state = state;
+                completed_state.hs_completed_ms = now_ms;
                 self.flows.remove(&key);
-                self.promote_to_rst_guard(key, &state, now_ms);
+                self.promote_to_rst_guard(key, &completed_state, now_ms);
             }
 
             if state.desynced {
@@ -1619,6 +1781,23 @@ impl FrontierEngine {
             };
         }
 
+        if cfg.desync.long_session_drift_enabled
+            && meta.payload_len > 0
+            && (meta.flags & crate::packet::TCP_SYN) == 0
+            && !meta.is_fin_or_rst()
+            && !self
+                .rst_guards
+                .get(&key)
+                .is_some_and(|g| now_ms.saturating_sub(g.hs_completed_ms) <= 5_000)
+        {
+            // Pre-restart or >1h idle-expired established TCP session no longer in `ShardedFlowTable`:
+            // stamp `ct_bypass_mark` once so kernel `nftables` fast-paths subsequent pure ACK/data frames.
+            self.metrics.out_bypass_mark.fetch_add(1, Ordering::Relaxed);
+            return NfVerdict::AcceptWithMark {
+                mark: cfg.nfqueue.ct_bypass_mark,
+            };
+        }
+
         self.metrics.out_accept.fetch_add(1, Ordering::Relaxed);
         NfVerdict::Accept
     }
@@ -1635,16 +1814,138 @@ impl FrontierEngine {
         state: &FlowState,
         inject_raw: &mut dyn FnMut(&[u8], IpAddr, bool) -> bool,
     ) -> NfVerdict {
-        let boost = self.heuristics.has_byte_freeze_boost(state.real_client_ip)
-            || state.knobs.shaping_budget_kib() >= 128;
+        let drift_enabled = cfg.desync.long_session_drift_enabled
+            && self.outbound_raw_enabled()
+            && cfg.desync.outbound_shaping_bytes > 0
+            && cfg.desync.outbound_shaping_packets > 0;
+        if state.coasting_after_burst && !drift_enabled {
+            self.flows.remove(&key);
+            self.promote_to_rst_guard(key, state, now_ms);
+            self.metrics.out_bypass_mark.fetch_add(1, Ordering::Relaxed);
+            return NfVerdict::AcceptWithMark {
+                mark: cfg.nfqueue.ct_bypass_mark,
+            };
+        }
+
+        let drift_seed = flow_drift_seed(&key, state.ack0);
+        let polymorphic_mode = cfg.desync.strategy == crate::config::StrategyMode::Polymorphic;
         let pep_now = self.heuristics.has_pep_mode(state.real_client_ip);
         let decoy_sup = self.heuristics.is_decoy_suppressed(state.real_client_ip);
-        let knob_budget = (state.knobs.shaping_budget_kib() as u32).saturating_mul(1024);
+
+        let seq_end = meta.seq.wrapping_add(meta.payload_len as u32);
+        let is_retransmit =
+            state.out_seq_base_set && (seq_end.wrapping_sub(state.out_max_seq_end) as i32) <= 0;
+
+        let mut cur_hybrid = state.hybrid;
+        let mut cur_knobs = state.knobs;
+        let mut cur_epoch = state.drift_epoch;
+        let mut cur_remorph_pulses = state.remorph_pulses;
+        let mut cur_next_epoch_bytes = state.next_epoch_at_bytes;
+        let mut cur_next_epoch_ms = state.next_epoch_at_ms;
+        let mut cur_pulse_budget_bytes = state.active_pulse_budget_bytes;
+        let mut cur_pulse_budget_pkts = state.active_pulse_budget_pkts;
+        let mut base_pulse_bytes = state.pulse_shaped_bytes;
+        let mut base_pulse_pkts = state.pulse_shaped_pkts;
+        let mut just_woke_from_coast = false;
+        let mut clear_rwnd_hits = false;
+
+        if state.coasting_after_burst {
+            let next_retrans = if is_retransmit {
+                state.shaping_retransmits.saturating_add(1)
+            } else {
+                0
+            };
+            let next_max_seq = if is_retransmit {
+                state.out_max_seq_end
+            } else {
+                seq_end
+            };
+            let idle_triggered = state.last_outbound_data_ms > 0
+                && state.idle_remorph_gap_ms > 0
+                && now_ms.saturating_sub(state.last_outbound_data_ms)
+                    >= state.idle_remorph_gap_ms as u64;
+            let volume_triggered = (meta.payload_len as u32) >= state.coast_bytes_remaining;
+            let degradation_triggered =
+                (is_retransmit && next_retrans >= 2) || state.rwnd_clamp_hits >= 2;
+
+            if !idle_triggered && !volume_triggered && !degradation_triggered {
+                self.flows.update_or_remove(&key, |s| {
+                    if !is_retransmit {
+                        s.coast_bytes_remaining = s
+                            .coast_bytes_remaining
+                            .saturating_sub(meta.payload_len as u32);
+                    }
+                    s.out_max_seq_end = next_max_seq;
+                    s.out_seq_base_set = true;
+                    if !s.server_seq_tracked
+                        || (next_max_seq.wrapping_sub(s.server_max_snd_nxt) as i32) > 0
+                    {
+                        s.server_max_snd_nxt = next_max_seq;
+                    }
+                    s.server_seq_tracked = true;
+                    s.shaping_retransmits = next_retrans;
+                    s.last_outbound_data_ms = now_ms;
+                    s.created_ms = now_ms;
+                    (true, ())
+                });
+                self.metrics.out_accept.fetch_add(1, Ordering::Relaxed);
+                return NfVerdict::Accept;
+            }
+
+            just_woke_from_coast = true;
+            clear_rwnd_hits = degradation_triggered;
+            cur_remorph_pulses = state.remorph_pulses.saturating_add(1);
+            cur_epoch = state.drift_epoch.saturating_add(1);
+            let (p_bytes, p_pkts) = next_remorph_pulse_budget(drift_seed, cur_remorph_pulses);
+            cur_pulse_budget_bytes = p_bytes;
+            cur_pulse_budget_pkts = p_pkts;
+            base_pulse_bytes = 0;
+            base_pulse_pkts = 0;
+            if polymorphic_mode {
+                let (rh, rk) = rotate_hybrid_for_dynamic_epoch(
+                    cur_hybrid,
+                    cur_knobs,
+                    drift_seed,
+                    cur_epoch,
+                    state.client_has_tsopt,
+                    pep_now,
+                    decoy_sup,
+                );
+                cur_hybrid = if degradation_triggered && !rh.post_hs_mode().is_anti_freeze() {
+                    rh.repair_phase(4, state.client_has_tsopt, pep_now, decoy_sup)
+                } else {
+                    rh
+                };
+                cur_knobs = rk;
+            } else if degradation_triggered && !cur_hybrid.post_hs_mode().is_anti_freeze() {
+                cur_hybrid = cur_hybrid.repair_phase(4, state.client_has_tsopt, pep_now, decoy_sup);
+            }
+            cur_next_epoch_bytes = state
+                .shaped_outbound_bytes
+                .saturating_add(meta.payload_len as u32)
+                .saturating_add(next_aperiodic_epoch_step_bytes(
+                    drift_seed,
+                    cur_epoch,
+                    state.syn_rtt_ms,
+                ));
+            cur_next_epoch_ms = now_ms.saturating_add(next_aperiodic_epoch_step_ms(
+                drift_seed,
+                cur_epoch,
+                state.syn_rtt_ms,
+            ));
+            self.metrics
+                .long_session_drift_pulses
+                .fetch_add(1, Ordering::Relaxed);
+        }
+
+        let boost = self.heuristics.has_byte_freeze_boost(state.real_client_ip)
+            || cur_knobs.shaping_budget_kib() >= 128;
+        let knob_budget = (cur_knobs.shaping_budget_kib() as u32).saturating_mul(1024);
         let eff_budget_bytes = if cfg.desync.outbound_shaping_bytes == 0 {
             0
         } else if boost {
             cfg.desync.outbound_shaping_bytes.max(131_072)
-        } else if state.hybrid.is_hybrid() && knob_budget > 0 {
+        } else if cur_hybrid.is_hybrid() && knob_budget > 0 {
             knob_budget.max(cfg.desync.outbound_shaping_bytes)
         } else {
             cfg.desync.outbound_shaping_bytes
@@ -1654,26 +1955,13 @@ impl FrontierEngine {
         } else {
             cfg.desync.outbound_shaping_packets
         };
-        // Phase-Targeted Causal Repair: if boost or PEP activates mid-connection, upgrade ONLY Phase IV!
-        let eff_hybrid = if (boost || pep_now) && !state.hybrid.post_hs_mode().is_anti_freeze() {
-            state
-                .hybrid
-                .repair_phase(4, state.client_has_tsopt, pep_now, decoy_sup)
-        } else {
-            state
-                .hybrid
-                .enforce_invariants(state.client_has_tsopt, pep_now, decoy_sup)
-        };
-        let eff_strategy = eff_hybrid.primary_strategy();
 
-        let seq_end = meta.seq.wrapping_add(meta.payload_len as u32);
-        let is_retransmit =
-            state.out_seq_base_set && (seq_end.wrapping_sub(state.out_max_seq_end) as i32) <= 0;
         let (new_bytes, next_max_seq, next_retrans) = if is_retransmit {
             let r = state.shaping_retransmits.saturating_add(1);
             if !boost
+                && cur_remorph_pulses == 0
                 && r == 3
-                && state.shaped_outbound_bytes >= 2_048
+                && (2_048..=262_144).contains(&state.shaped_outbound_bytes)
                 && self.heuristics.observe_byte_budget_freeze(
                     state.real_client_ip,
                     state.strategy,
@@ -1693,8 +1981,8 @@ impl FrontierEngine {
                     ForensicKind::ByteBudgetFreeze,
                     state.real_client_ip,
                     state.client_os,
-                    Some(state.hybrid),
-                    state.knobs.digest_u32(),
+                    Some(cur_hybrid),
+                    cur_knobs.digest_u32(),
                     state.client_ttl,
                     0,
                     state.syn_rtt_ms,
@@ -1722,27 +2010,86 @@ impl FrontierEngine {
         } else {
             (state.shaped_outbound_pkts as u32).saturating_add(1)
         };
+        let new_pulse_bytes = if is_retransmit {
+            base_pulse_bytes
+        } else {
+            base_pulse_bytes.saturating_add(meta.payload_len as u32)
+        };
+        let new_pulse_pkts = if is_retransmit {
+            base_pulse_pkts
+        } else {
+            base_pulse_pkts.saturating_add(1)
+        };
+
+        // Dynamic aperiodic intra-flow epoch shift (byte window, wall-clock window, or post-idle burst)
+        if drift_enabled && !just_woke_from_coast {
+            let idle_gap_crossed = state.last_outbound_data_ms > 0
+                && state.idle_remorph_gap_ms > 0
+                && now_ms.saturating_sub(state.last_outbound_data_ms)
+                    >= state.idle_remorph_gap_ms as u64;
+            let bytes_crossed = cur_next_epoch_bytes > 0 && new_bytes >= cur_next_epoch_bytes;
+            let time_crossed = cur_next_epoch_ms > 0 && now_ms >= cur_next_epoch_ms;
+            if idle_gap_crossed || bytes_crossed || time_crossed {
+                cur_epoch = cur_epoch.saturating_add(1);
+                if polymorphic_mode {
+                    let (rh, rk) = rotate_hybrid_for_dynamic_epoch(
+                        cur_hybrid,
+                        cur_knobs,
+                        drift_seed,
+                        cur_epoch,
+                        state.client_has_tsopt,
+                        pep_now,
+                        decoy_sup,
+                    );
+                    cur_hybrid = rh;
+                    cur_knobs = rk;
+                }
+                cur_next_epoch_bytes = new_bytes.saturating_add(next_aperiodic_epoch_step_bytes(
+                    drift_seed,
+                    cur_epoch,
+                    state.syn_rtt_ms,
+                ));
+                cur_next_epoch_ms = now_ms.saturating_add(next_aperiodic_epoch_step_ms(
+                    drift_seed,
+                    cur_epoch,
+                    state.syn_rtt_ms,
+                ));
+            }
+        }
+
+        // Phase-Targeted Causal Repair: if boost or PEP activates mid-connection, upgrade ONLY Phase IV!
+        let eff_hybrid = if (boost || pep_now) && !cur_hybrid.post_hs_mode().is_anti_freeze() {
+            cur_hybrid.repair_phase(4, state.client_has_tsopt, pep_now, decoy_sup)
+        } else {
+            cur_hybrid.enforce_invariants(state.client_has_tsopt, pep_now, decoy_sup)
+        };
+        let eff_strategy = eff_hybrid.primary_strategy();
+
         let budget_done = !self.outbound_raw_enabled()
             || eff_budget_bytes == 0
             || eff_budget_pkts == 0
-            || new_bytes >= eff_budget_bytes
-            || new_pkts >= eff_budget_pkts;
+            || if cur_remorph_pulses == 0 {
+                new_bytes >= eff_budget_bytes || new_pkts >= eff_budget_pkts
+            } else {
+                new_pulse_bytes >= cur_pulse_budget_bytes
+                    || (new_pulse_pkts as u32) >= (cur_pulse_budget_pkts as u32)
+            };
 
         if self.outbound_raw_enabled()
             && meta.payload_len >= cfg.desync.outbound_split_min_payload
-            && let Some(plan) = plan_outbound_burst_shaping_hybrid_drift(
+            && let Some(plan) = plan_outbound_burst_shaping_epoch_drift(
                 &pkt[meta.payload_offset..meta.total_len],
                 &cfg.desync,
                 eff_hybrid,
-                state.knobs,
-                state.shaped_outbound_bytes,
+                cur_knobs,
+                cur_epoch as usize,
                 &self.rng,
             )
         {
             // Periodic 4 KiB Full-TTL PAWS TLS-Alert (`close_notify`) decoy resets middlebox byte-freeze trackers
             if plan.emit_paws_alert
                 && !is_retransmit
-                && !self.heuristics.is_decoy_suppressed(state.real_client_ip)
+                && !decoy_sup
                 && (state.shaped_outbound_bytes / 4_096) != (new_bytes / 4_096)
                 && let Some((decoy_len, eff_ttl, _paws_ok)) = build_tcp_paws_alert_decoy_ip(
                     pkt,
@@ -1774,7 +2121,7 @@ impl FrontierEngine {
                 if idx > 0 && pace_burst {
                     let raw_d_us =
                         (idx.min(4) as u64).saturating_mul(self.rng.range_usize(350, 850) as u64);
-                    let d_us = state.knobs.scale_delay_us(raw_d_us as u32) as u64;
+                    let d_us = cur_knobs.scale_delay_us(raw_d_us as u32) as u64;
                     if self
                         .pacer
                         .try_enqueue(&raw_buf[..seg_len], meta.dst_ip, d_us)
@@ -1812,7 +2159,7 @@ impl FrontierEngine {
                     .fetch_add(meta.payload_len as u64, Ordering::Relaxed);
                 self.metrics.out_altered.fetch_add(1, Ordering::Relaxed);
 
-                if budget_done {
+                if budget_done && !drift_enabled {
                     self.flows.remove(&key);
                     self.promote_to_rst_guard(key, state, now_ms);
                     self.metrics.out_bypass_mark.fetch_add(1, Ordering::Relaxed);
@@ -1830,7 +2177,46 @@ impl FrontierEngine {
                     };
                 }
 
+                if budget_done && cur_remorph_pulses == 0 {
+                    self.metrics.record_log_profile(
+                        TrafficLogKind::OutboundBurstShaped,
+                        state.real_client_ip,
+                        None,
+                        Some(eff_hybrid),
+                        new_pkts.min(u16::MAX as u32) as u16,
+                        (new_bytes / 1024).max(1).min(u16::MAX as u32) as u16,
+                    );
+                }
+
+                let next_coast_win = if budget_done {
+                    next_coasting_window_bytes(drift_seed, cur_remorph_pulses)
+                } else {
+                    0
+                };
+                let next_idle_gap = if budget_done {
+                    next_idle_remorph_gap_ms(drift_seed, cur_remorph_pulses, state.syn_rtt_ms)
+                } else {
+                    state.idle_remorph_gap_ms
+                };
                 self.flows.update_or_remove(&key, |s| {
+                    s.hybrid = eff_hybrid;
+                    s.knobs = cur_knobs;
+                    s.drift_epoch = cur_epoch;
+                    s.remorph_pulses = cur_remorph_pulses;
+                    s.next_epoch_at_bytes = cur_next_epoch_bytes;
+                    s.next_epoch_at_ms = cur_next_epoch_ms;
+                    s.active_pulse_budget_bytes = cur_pulse_budget_bytes;
+                    s.active_pulse_budget_pkts = cur_pulse_budget_pkts;
+                    s.pulse_shaped_bytes = new_pulse_bytes;
+                    s.pulse_shaped_pkts = new_pulse_pkts;
+                    s.coasting_after_burst = budget_done;
+                    if budget_done {
+                        s.coast_bytes_remaining = next_coast_win;
+                        s.idle_remorph_gap_ms = next_idle_gap;
+                    }
+                    if clear_rwnd_hits {
+                        s.rwnd_clamp_hits = 0;
+                    }
                     s.shaped_outbound_bytes = new_bytes;
                     s.shaped_outbound_pkts = new_pkts.min(u16::MAX as u32) as u16;
                     s.out_max_seq_end = next_max_seq;
@@ -1842,6 +2228,7 @@ impl FrontierEngine {
                     }
                     s.server_seq_tracked = true;
                     s.shaping_retransmits = next_retrans;
+                    s.last_outbound_data_ms = now_ms;
                     s.created_ms = now_ms;
                     (true, ())
                 });
@@ -1849,7 +2236,7 @@ impl FrontierEngine {
             }
         }
 
-        if budget_done {
+        if budget_done && !drift_enabled {
             self.flows.remove(&key);
             self.promote_to_rst_guard(key, state, now_ms);
             self.metrics.out_bypass_mark.fetch_add(1, Ordering::Relaxed);
@@ -1866,7 +2253,35 @@ impl FrontierEngine {
             };
         }
 
+        let next_coast_win = if budget_done {
+            next_coasting_window_bytes(drift_seed, cur_remorph_pulses)
+        } else {
+            0
+        };
+        let next_idle_gap = if budget_done {
+            next_idle_remorph_gap_ms(drift_seed, cur_remorph_pulses, state.syn_rtt_ms)
+        } else {
+            state.idle_remorph_gap_ms
+        };
         self.flows.update_or_remove(&key, |s| {
+            s.hybrid = eff_hybrid;
+            s.knobs = cur_knobs;
+            s.drift_epoch = cur_epoch;
+            s.remorph_pulses = cur_remorph_pulses;
+            s.next_epoch_at_bytes = cur_next_epoch_bytes;
+            s.next_epoch_at_ms = cur_next_epoch_ms;
+            s.active_pulse_budget_bytes = cur_pulse_budget_bytes;
+            s.active_pulse_budget_pkts = cur_pulse_budget_pkts;
+            s.pulse_shaped_bytes = new_pulse_bytes;
+            s.pulse_shaped_pkts = new_pulse_pkts;
+            s.coasting_after_burst = budget_done;
+            if budget_done {
+                s.coast_bytes_remaining = next_coast_win;
+                s.idle_remorph_gap_ms = next_idle_gap;
+            }
+            if clear_rwnd_hits {
+                s.rwnd_clamp_hits = 0;
+            }
             s.shaped_outbound_bytes = new_bytes;
             s.shaped_outbound_pkts = new_pkts.min(u16::MAX as u32) as u16;
             s.out_max_seq_end = next_max_seq;
@@ -1877,9 +2292,11 @@ impl FrontierEngine {
             }
             s.server_seq_tracked = true;
             s.shaping_retransmits = next_retrans;
+            s.last_outbound_data_ms = now_ms;
             s.created_ms = now_ms;
             (true, ())
         });
+
         self.metrics.out_accept.fetch_add(1, Ordering::Relaxed);
         NfVerdict::Accept
     }
@@ -2053,9 +2470,26 @@ impl FrontierEngine {
                     decoy_ttl_sent: 0,
                     real_client_ip: meta.src_ip,
                     created_ms: now_ms,
+                    hs_completed_ms: 0,
                     tls_total_hint: 0,
                     tls_next_ext_offset: 0,
                     tls_ext_end_offset: 0,
+                    partial_ja4: Ja4Anatomy::default(),
+                    tail_ext_hdr: [0u8; MAX_TLS_TAIL_STITCH],
+                    tail_ext_hdr_len: 0,
+                    fastpath_awaiting_tail: false,
+                    coasting_after_burst: false,
+                    drift_epoch: 0,
+                    remorph_pulses: 0,
+                    idle_remorph_gap_ms: 0,
+                    next_epoch_at_bytes: 0,
+                    next_epoch_at_ms: 0,
+                    coast_bytes_remaining: 0,
+                    active_pulse_budget_bytes: 0,
+                    active_pulse_budget_pkts: 0,
+                    last_outbound_data_ms: 0,
+                    pulse_shaped_bytes: 0,
+                    pulse_shaped_pkts: 0,
                     prefix_len: 0,
                     prefix_buf: [0u8; PREFIX_BUF_CAP],
                     has_h2_alpn: false,
@@ -2146,7 +2580,12 @@ impl FrontierEngine {
                 }
 
                 // Do NOT rotate/penalize subnet strategies on pre-3WHS unestablished scanner sockets (`rtt_ms == 0`)
-                let penalize_rst = state.client_ack_seen || state.desynced;
+                // or on late periodic middlebox keepalive RSTs (`> 10 s` after handshake completion on 10+ min sessions).
+                let is_post_hs = state.shaping_outbound && state.hs_completed_ms > 0;
+                let within_early_window = !is_post_hs
+                    || now_ms.saturating_sub(state.hs_completed_ms)
+                        <= EARLY_POST_HS_PENALTY_WINDOW_MS;
+                let penalize_rst = (state.client_ack_seen || state.desynced) && within_early_window;
                 let active_phase_strat = if state.desynced {
                     state.strategy
                 } else {
@@ -2169,8 +2608,14 @@ impl FrontierEngine {
                     self.xray
                         .annotate_spoofed_rst(state.real_client_ip, meta.ttl);
                     self.metrics.inc_anomaly(DpiAnomalyKind::SpoofedRstDropped);
+                    if is_post_hs {
+                        self.metrics
+                            .anomaly_post_handshake_rst
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
                     self.metrics.in_drop_rst.fetch_add(1, Ordering::Relaxed);
-                    let has_tls_stage = state.desynced || state.sni_len > 0;
+                    let has_tls_stage =
+                        (state.desynced || state.sni_len > 0) && within_early_window;
                     self.forensics.record_hot_hybrid(
                         &cfg.forensics,
                         ForensicKind::SpoofedRst,
@@ -2321,7 +2766,11 @@ impl FrontierEngine {
         if meta.is_fin() {
             let fin_has_ts = has_tcp_tsopt(&pkt[meta.l3_header_len + 20..meta.payload_offset]);
             if let Some(state) = self.flows.get(&key) {
-                let penalize_fin = state.client_ack_seen || state.desynced;
+                let is_post_hs = state.shaping_outbound && state.hs_completed_ms > 0;
+                let within_early_window = !is_post_hs
+                    || now_ms.saturating_sub(state.hs_completed_ms)
+                        <= EARLY_POST_HS_PENALTY_WINDOW_MS;
+                let penalize_fin = (state.client_ack_seen || state.desynced) && within_early_window;
                 let active_phase_strat = if state.desynced {
                     state.strategy
                 } else {
@@ -2347,7 +2796,8 @@ impl FrontierEngine {
                         .annotate_spoofed_rst(state.real_client_ip, meta.ttl);
                     self.metrics.inc_anomaly(DpiAnomalyKind::SpoofedFinDropped);
                     self.metrics.in_drop_rst.fetch_add(1, Ordering::Relaxed);
-                    let has_tls_stage = state.desynced || state.sni_len > 0;
+                    let has_tls_stage =
+                        (state.desynced || state.sni_len > 0) && within_early_window;
                     self.forensics.record_hot_hybrid(
                         &cfg.forensics,
                         ForensicKind::SpoofedFin,
@@ -2569,13 +3019,18 @@ impl FrontierEngine {
 
         // Post-handshake client requests pass straight through with zero overhead while burst-shaping
         if state.shaping_outbound {
-            if state.shaping_retransmits > 0
+            let clear_retrans = state.shaping_retransmits > 0
                 && state.out_seq_base_set
                 && (meta.flags & TCP_ACK) != 0
-                && (meta.ack.wrapping_sub(state.out_max_seq_end) as i32) >= 0
-            {
+                && (meta.ack.wrapping_sub(state.out_max_seq_end) as i32) >= 0;
+            if clear_retrans || meta.payload_len > 0 {
                 self.flows.update_or_remove(&key, |s| {
-                    s.shaping_retransmits = 0;
+                    if clear_retrans {
+                        s.shaping_retransmits = 0;
+                    }
+                    if meta.payload_len > 0 {
+                        s.created_ms = now_ms;
+                    }
                     (true, ())
                 });
             }
@@ -2620,7 +3075,19 @@ impl FrontierEngine {
 
         let seq_offset = meta.seq.wrapping_sub(state.ack0);
 
-        // Track hole retransmission progress / stall on already-desynced connections
+        // Multi-segment PQ ClientHello tail continuation on recognized FastPath (`bypass_sni_domains`) flows
+        if state.fastpath_awaiting_tail {
+            return self.handle_fastpath_tail_segment(
+                &pkt[meta.payload_offset..meta.total_len],
+                seq_offset as usize,
+                cfg,
+                now_ms,
+                key,
+                &state,
+            );
+        }
+
+        // Track hole retransmission progress / stall & tail TLS extensions (`ALPN h2` / `ECH`) on already-desynced connections
         if state.desynced {
             if seq_offset == state.hole_start_offset as u32 {
                 let mut retrans = 0u8;
@@ -2678,6 +3145,15 @@ impl FrontierEngine {
                     }
                 }
             }
+            if state.tls_next_ext_offset > 0 {
+                self.inspect_desynced_tail_segment(
+                    &pkt[meta.payload_offset..meta.total_len],
+                    seq_offset as usize,
+                    cfg,
+                    key,
+                    &state,
+                );
+            }
             self.metrics.in_accept.fetch_add(1, Ordering::Relaxed);
             return NfVerdict::Accept;
         }
@@ -2694,12 +3170,35 @@ impl FrontierEngine {
                     self.metrics.in_accept.fetch_add(1, Ordering::Relaxed);
                     return NfVerdict::Accept;
                 }
+                let tail_hdr = &state.tail_ext_hdr
+                    [..(state.tail_ext_hdr_len as usize).min(MAX_TLS_TAIL_STITCH - 1)];
+                if !tail_hdr.is_empty() && rel_start != 0 {
+                    self.flows.remove(&key);
+                    self.promote_to_rst_guard(key, &state, now_ms);
+                    self.metrics.in_bypass_mark.fetch_add(1, Ordering::Relaxed);
+                    return NfVerdict::AcceptWithMark {
+                        mark: cfg.nfqueue.ct_bypass_mark,
+                    };
+                }
                 let rel_end = ext_end.saturating_sub(seg_start);
-                match resume_tls_extensions_streaming(
+                let init_ja4 = if state.partial_ja4.tls_version != 0 {
+                    state.partial_ja4
+                } else {
+                    Ja4Anatomy {
+                        tls_version: 0x0304,
+                        has_pq_mlkem: true,
+                        session_id_len: 32,
+                        cipher_count: 16,
+                        ..Ja4Anatomy::default()
+                    }
+                };
+                match resume_tls_extensions_with_ja4(
                     pkt_payload,
                     rel_start,
                     rel_end,
                     state.tls_total_hint as u32,
+                    init_ja4,
+                    tail_hdr,
                 ) {
                     TlsStreamOutcome::Complete(ch_info) => {
                         let tls_total_len = ch_info.tls_total_len;
@@ -2707,6 +3206,13 @@ impl FrontierEngine {
                         let has_h2_alpn = ch_info.has_h2_alpn;
                         let ja4 = ch_info.ja4;
                         let pkt_len = pkt_payload.len();
+                        let tail_resume = compute_tls_tail_resume(
+                            pkt_len,
+                            pkt_payload,
+                            seg_start,
+                            ch_info.is_truncated,
+                            ch_info.next_ext_bounds,
+                        );
                         let mut sni_buf = [0u8; 256];
                         let sni_copy_len = ch_info.sni.map(|h| {
                             let l = h.len().min(256);
@@ -2735,22 +3241,39 @@ impl FrontierEngine {
                             sni_span,
                             has_h2_alpn,
                             ja4,
+                            tail_resume,
                             inject_raw,
                         );
                     }
                     TlsStreamOutcome::NeedMoreBytes {
-                        next_ext_bounds: Some((n_off, n_end)),
+                        next_ext_bounds,
+                        partial_ja4,
                         ..
                     } => {
-                        self.flows.update_or_remove(&key, |s| {
-                            s.tls_next_ext_offset =
-                                (seg_start + n_off).min(u16::MAX as usize) as u16;
-                            s.tls_ext_end_offset =
-                                (seg_start + n_end).min(u16::MAX as usize) as u16;
-                            (true, ())
-                        });
-                        self.metrics.in_accept.fetch_add(1, Ordering::Relaxed);
-                        return NfVerdict::Accept;
+                        if let Some(tr) = compute_tls_tail_resume(
+                            pkt_payload.len(),
+                            pkt_payload,
+                            seg_start,
+                            true,
+                            next_ext_bounds,
+                        ) {
+                            self.flows.update_or_remove(&key, |s| {
+                                s.tls_next_ext_offset = tr.next_ext_stream_offset;
+                                s.tls_ext_end_offset = tr.ext_end_stream_offset;
+                                s.tail_ext_hdr = tr.tail_hdr;
+                                s.tail_ext_hdr_len = tr.tail_hdr_len;
+                                s.partial_ja4 = partial_ja4;
+                                (true, ())
+                            });
+                            self.metrics.in_accept.fetch_add(1, Ordering::Relaxed);
+                            return NfVerdict::Accept;
+                        }
+                        self.flows.remove(&key);
+                        self.promote_to_rst_guard(key, &state, now_ms);
+                        self.metrics.in_bypass_mark.fetch_add(1, Ordering::Relaxed);
+                        return NfVerdict::AcceptWithMark {
+                            mark: cfg.nfqueue.ct_bypass_mark,
+                        };
                     }
                     _ => {
                         self.flows.remove(&key);
@@ -2842,6 +3365,7 @@ impl FrontierEngine {
             TlsStreamOutcome::NeedMoreBytes {
                 tls_total_len,
                 next_ext_bounds,
+                partial_ja4,
             } => {
                 if reass_len <= PREFIX_BUF_CAP {
                     self.flows.update_or_remove(&key, |s| {
@@ -2851,6 +3375,7 @@ impl FrontierEngine {
                         }
                         s.real_client_ip = effective_client_ip;
                         s.tls_total_hint = tls_total_len.min(u16::MAX as u32) as u16;
+                        s.partial_ja4 = partial_ja4;
                         s.prefix_buf[..reass_len].copy_from_slice(full_payload);
                         s.prefix_len = reass_len as u16;
                         (true, ())
@@ -2858,7 +3383,13 @@ impl FrontierEngine {
                     self.metrics.in_accept.fetch_add(1, Ordering::Relaxed);
                     return NfVerdict::Accept;
                 }
-                if let Some((next_ext_rel, ext_end_rel)) = next_ext_bounds {
+                if let Some(tr) = compute_tls_tail_resume(
+                    tls_slice.len(),
+                    tls_slice,
+                    tls_offset,
+                    true,
+                    next_ext_bounds,
+                ) {
                     let hdr_save = tls_slice.len().min(48);
                     self.flows.update_or_remove(&key, |s| {
                         s.client_ack_seen = true;
@@ -2867,10 +3398,11 @@ impl FrontierEngine {
                         }
                         s.real_client_ip = effective_client_ip;
                         s.tls_total_hint = tls_total_len.min(u16::MAX as u32) as u16;
-                        s.tls_next_ext_offset =
-                            (tls_offset + next_ext_rel).min(u16::MAX as usize) as u16;
-                        s.tls_ext_end_offset =
-                            (tls_offset + ext_end_rel).min(u16::MAX as usize) as u16;
+                        s.tls_next_ext_offset = tr.next_ext_stream_offset;
+                        s.tls_ext_end_offset = tr.ext_end_stream_offset;
+                        s.tail_ext_hdr = tr.tail_hdr;
+                        s.tail_ext_hdr_len = tr.tail_hdr_len;
+                        s.partial_ja4 = partial_ja4;
                         s.prefix_buf[..hdr_save].copy_from_slice(&tls_slice[..hdr_save]);
                         (true, ())
                     });
@@ -2986,6 +3518,13 @@ impl FrontierEngine {
                 let sni_span = ch_info.sni_span;
                 let has_h2_alpn = ch_info.has_h2_alpn;
                 let ja4 = ch_info.ja4;
+                let tail_resume = compute_tls_tail_resume(
+                    tls_slice.len(),
+                    tls_slice,
+                    tls_offset,
+                    ch_info.is_truncated,
+                    ch_info.next_ext_bounds,
+                );
                 let mut tls_hdr = [0u8; 48];
                 let hdr_n = tls_slice.len().min(48);
                 tls_hdr[..hdr_n].copy_from_slice(&tls_slice[..hdr_n]);
@@ -3014,10 +3553,234 @@ impl FrontierEngine {
                     sni_span,
                     has_h2_alpn,
                     ja4,
+                    tail_resume,
                     inject_raw,
                 )
             }
         }
+    }
+
+    fn handle_fastpath_tail_segment(
+        &self,
+        pkt_payload: &[u8],
+        seg_start: usize,
+        cfg: &AppConfig,
+        now_ms: u64,
+        key: FlowKey,
+        state: &FlowState,
+    ) -> NfVerdict {
+        let next_ext = state.tls_next_ext_offset as usize;
+        let ext_end = state.tls_ext_end_offset as usize;
+        if next_ext >= seg_start.saturating_add(pkt_payload.len()) {
+            // Duplicate retransmit of Segment 1 or intermediate segment before next extension
+            self.metrics.in_accept.fetch_add(1, Ordering::Relaxed);
+            return NfVerdict::Accept;
+        }
+        let mut promoted = *state;
+        if next_ext >= seg_start && seg_start <= ext_end {
+            let rel_start = next_ext - seg_start;
+            let tail_hdr = &state.tail_ext_hdr
+                [..(state.tail_ext_hdr_len as usize).min(MAX_TLS_TAIL_STITCH - 1)];
+            if rel_start < pkt_payload.len() && (tail_hdr.is_empty() || rel_start == 0) {
+                let rel_end = ext_end.saturating_sub(seg_start);
+                match resume_tls_extensions_with_ja4(
+                    pkt_payload,
+                    rel_start,
+                    rel_end,
+                    state.tls_total_hint as u32,
+                    state.partial_ja4,
+                    tail_hdr,
+                ) {
+                    TlsStreamOutcome::Complete(info2) => {
+                        let ja4_after = info2.ja4;
+                        if (info2.has_h2_alpn || ja4_after.has_h2_alpn) && !state.has_h2_alpn {
+                            self.metrics.h2_alpn_seen.fetch_add(1, Ordering::Relaxed);
+                            self.bans.upgrade_sni_h2_hit(state.sni_str());
+                            promoted.has_h2_alpn = true;
+                        }
+                        if ja4_after.has_ech && !state.has_ech {
+                            self.metrics.ech_handshakes.fetch_add(1, Ordering::Relaxed);
+                            promoted.has_ech = true;
+                        }
+                        promoted.ja4_bucket = compute_ja4_bucket(ja4_after, state.sni_len > 0);
+                    }
+                    TlsStreamOutcome::NeedMoreBytes {
+                        next_ext_bounds,
+                        partial_ja4,
+                        ..
+                    } => {
+                        let new_h2 = partial_ja4.has_h2_alpn && !state.has_h2_alpn;
+                        let new_ech = partial_ja4.has_ech && !state.has_ech;
+                        if new_h2 {
+                            self.metrics.h2_alpn_seen.fetch_add(1, Ordering::Relaxed);
+                            self.bans.upgrade_sni_h2_hit(state.sni_str());
+                            promoted.has_h2_alpn = true;
+                        }
+                        if new_ech {
+                            self.metrics.ech_handshakes.fetch_add(1, Ordering::Relaxed);
+                            promoted.has_ech = true;
+                        }
+                        promoted.ja4_bucket = compute_ja4_bucket(partial_ja4, state.sni_len > 0);
+                        if !promoted.has_h2_alpn
+                            && let Some(tr) = compute_tls_tail_resume(
+                                pkt_payload.len(),
+                                pkt_payload,
+                                seg_start,
+                                true,
+                                next_ext_bounds,
+                            )
+                        {
+                            self.flows.update_or_remove(&key, |s| {
+                                s.has_h2_alpn = promoted.has_h2_alpn;
+                                s.has_ech = promoted.has_ech;
+                                s.ja4_bucket = promoted.ja4_bucket;
+                                s.partial_ja4 = partial_ja4;
+                                s.tls_next_ext_offset = tr.next_ext_stream_offset;
+                                s.tls_ext_end_offset = tr.ext_end_stream_offset;
+                                s.tail_ext_hdr = tr.tail_hdr;
+                                s.tail_ext_hdr_len = tr.tail_hdr_len;
+                                (true, ())
+                            });
+                            self.metrics.in_accept.fetch_add(1, Ordering::Relaxed);
+                            return NfVerdict::Accept;
+                        }
+                    }
+                    TlsStreamOutcome::NotTlsClientHello => {}
+                }
+            }
+        }
+        promoted.fastpath_awaiting_tail = false;
+        promoted.tls_next_ext_offset = 0;
+        promoted.tail_ext_hdr_len = 0;
+        self.flows.remove(&key);
+        self.promote_to_rst_guard(key, &promoted, now_ms);
+        self.metrics.in_bypass_mark.fetch_add(1, Ordering::Relaxed);
+        NfVerdict::AcceptWithMark {
+            mark: cfg.nfqueue.ct_bypass_mark,
+        }
+    }
+
+    fn inspect_desynced_tail_segment(
+        &self,
+        pkt_payload: &[u8],
+        seg_start: usize,
+        cfg: &AppConfig,
+        key: FlowKey,
+        state: &FlowState,
+    ) {
+        let next_ext = state.tls_next_ext_offset as usize;
+        let ext_end = state.tls_ext_end_offset as usize;
+        if next_ext >= seg_start.saturating_add(pkt_payload.len()) {
+            return;
+        }
+        if seg_start > ext_end || next_ext < seg_start {
+            self.flows.update_or_remove(&key, |s| {
+                s.tls_next_ext_offset = 0;
+                s.tail_ext_hdr_len = 0;
+                (true, ())
+            });
+            return;
+        }
+        let rel_start = next_ext - seg_start;
+        let tail_hdr =
+            &state.tail_ext_hdr[..(state.tail_ext_hdr_len as usize).min(MAX_TLS_TAIL_STITCH - 1)];
+        if rel_start >= pkt_payload.len() || (!tail_hdr.is_empty() && rel_start != 0) {
+            if !tail_hdr.is_empty() && rel_start != 0 {
+                self.flows.update_or_remove(&key, |s| {
+                    s.tls_next_ext_offset = 0;
+                    s.tail_ext_hdr_len = 0;
+                    (true, ())
+                });
+            }
+            return;
+        }
+        let rel_end = ext_end.saturating_sub(seg_start);
+        let (done, next_tail, ja4_after) = match resume_tls_extensions_with_ja4(
+            pkt_payload,
+            rel_start,
+            rel_end,
+            state.tls_total_hint as u32,
+            state.partial_ja4,
+            tail_hdr,
+        ) {
+            TlsStreamOutcome::Complete(info2) => {
+                let tr = compute_tls_tail_resume(
+                    pkt_payload.len(),
+                    pkt_payload,
+                    seg_start,
+                    info2.is_truncated,
+                    info2.next_ext_bounds,
+                );
+                (tr.is_none(), tr, info2.ja4)
+            }
+            TlsStreamOutcome::NeedMoreBytes {
+                next_ext_bounds,
+                partial_ja4,
+                ..
+            } => {
+                let tr = compute_tls_tail_resume(
+                    pkt_payload.len(),
+                    pkt_payload,
+                    seg_start,
+                    true,
+                    next_ext_bounds,
+                );
+                (tr.is_none(), tr, partial_ja4)
+            }
+            TlsStreamOutcome::NotTlsClientHello => (true, None, state.partial_ja4),
+        };
+
+        let new_h2 = ja4_after.has_h2_alpn && !state.has_h2_alpn;
+        let new_ech = ja4_after.has_ech && !state.has_ech;
+        if new_h2 {
+            self.metrics.h2_alpn_seen.fetch_add(1, Ordering::Relaxed);
+            self.bans.upgrade_sni_h2_hit(state.sni_str());
+        }
+        if new_ech {
+            self.metrics.ech_handshakes.fetch_add(1, Ordering::Relaxed);
+        }
+        let eff_h2 = state.has_h2_alpn || ja4_after.has_h2_alpn;
+        let eff_ech = state.has_ech || ja4_after.has_ech;
+        let updated_ja4_b = compute_ja4_bucket(ja4_after, state.sni_len > 0);
+        let refreshed_knobs = if (new_h2 || new_ech)
+            && cfg.desync.strategy == crate::config::StrategyMode::Polymorphic
+        {
+            let (rk, _pep, _boost, _decoy_sup) = self.heuristics.refresh_knobs_for_client_hello(
+                state.real_client_ip,
+                state.client_os,
+                state.client_has_tsopt,
+                state.client_has_sack_perm,
+                state.client_ttl,
+                state.client_syn_wscale,
+                state.syn_rtt_ms,
+                eff_h2,
+                eff_ech,
+                &self.neural,
+            );
+            Some(rk)
+        } else {
+            None
+        };
+
+        self.flows.update_or_remove(&key, |s| {
+            s.has_h2_alpn = eff_h2;
+            s.has_ech = eff_ech;
+            s.ja4_bucket = updated_ja4_b;
+            s.partial_ja4 = ja4_after;
+            if let Some(rk) = refreshed_knobs {
+                s.knobs = rk;
+            }
+            if done {
+                s.tls_next_ext_offset = 0;
+                s.tail_ext_hdr_len = 0;
+            } else if let Some(tr) = next_tail {
+                s.tls_next_ext_offset = tr.next_ext_stream_offset;
+                s.tls_ext_end_offset = tr.ext_end_stream_offset;
+                s.tail_ext_hdr = tr.tail_hdr;
+                s.tail_ext_hdr_len = tr.tail_hdr_len;
+            }
+            (true, ())
+        });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3040,6 +3803,7 @@ impl FrontierEngine {
         sni_span: Option<(usize, usize)>,
         has_h2_alpn: bool,
         ja4: Ja4Anatomy,
+        tail_resume: Option<TlsTailResume>,
         inject_raw: &mut dyn FnMut(&[u8], IpAddr, bool) -> bool,
     ) -> NfVerdict {
         if has_h2_alpn {
@@ -3166,10 +3930,12 @@ impl FrontierEngine {
 
         // SNI routing check (web/WS/HTTP2 domains go straight to kernel fast-path!)
         if !should_desync_sni(sni, &cfg.desync.bypass_sni_domains, &cfg.desync.sni_domains) {
+            let mut is_recognized_fastpath = false;
             if prober_reason.is_none()
                 && let Some(host) = sni
             {
                 let recognized = BanManager::is_recognized_sni(host, cfg);
+                is_recognized_fastpath = recognized;
                 self.bans.record_sni_hit(
                     Some(host),
                     if recognized {
@@ -3239,6 +4005,39 @@ impl FrontierEngine {
                     );
                     return NfVerdict::Drop;
                 }
+            }
+            if is_recognized_fastpath
+                && !has_h2_alpn
+                && let Some(tr) = tail_resume
+            {
+                self.flows.update_or_remove(&key, |s| {
+                    s.client_ack_seen = true;
+                    s.client_ttl = eff_ttl;
+                    s.real_client_ip = effective_client_ip;
+                    s.ja4_bucket = ja4_b;
+                    s.set_sni(sni, has_h2_alpn, ja4.has_ech);
+                    s.tls_total_hint = tls_total_len.min(u16::MAX as u32) as u16;
+                    s.tls_next_ext_offset = tr.next_ext_stream_offset;
+                    s.tls_ext_end_offset = tr.ext_end_stream_offset;
+                    s.tail_ext_hdr = tr.tail_hdr;
+                    s.tail_ext_hdr_len = tr.tail_hdr_len;
+                    s.partial_ja4 = ja4;
+                    s.fastpath_awaiting_tail = true;
+                    (true, ())
+                });
+                self.metrics
+                    .sni_fastpath_bypass
+                    .fetch_add(1, Ordering::Relaxed);
+                self.metrics.in_accept.fetch_add(1, Ordering::Relaxed);
+                self.metrics.record_log(
+                    TrafficLogKind::FastpathBypass,
+                    effective_client_ip,
+                    sni,
+                    None,
+                    0,
+                    0,
+                );
+                return NfVerdict::Accept;
             }
             let mut promoted = *state;
             promoted.real_client_ip = effective_client_ip;
@@ -3667,6 +4466,17 @@ impl FrontierEngine {
                     s.strategy = chosen_hybrid.primary_strategy();
                     s.knobs = chosen_knobs;
                     s.release_offset = s.release_offset.min(total_stream_len);
+                    s.tls_total_hint = tls_total_len.min(u16::MAX as u32) as u16;
+                    s.partial_ja4 = ja4;
+                    if let Some(tr) = tail_resume {
+                        s.tls_next_ext_offset = tr.next_ext_stream_offset;
+                        s.tls_ext_end_offset = tr.ext_end_stream_offset;
+                        s.tail_ext_hdr = tr.tail_hdr;
+                        s.tail_ext_hdr_len = tr.tail_hdr_len;
+                    } else {
+                        s.tls_next_ext_offset = 0;
+                        s.tail_ext_hdr_len = 0;
+                    }
                     s.desynced = true;
                     s.awaiting_server_hello = true;
                     (true, ())
@@ -3750,6 +4560,17 @@ impl FrontierEngine {
             s.knobs = chosen_knobs;
             s.hole_start_offset = (effective_prefix as u16).saturating_add(plan.primary_hole_start);
             s.release_offset = s.release_offset.min(total_stream_len);
+            s.tls_total_hint = tls_total_len.min(u16::MAX as u32) as u16;
+            s.partial_ja4 = ja4;
+            if let Some(tr) = tail_resume {
+                s.tls_next_ext_offset = tr.next_ext_stream_offset;
+                s.tls_ext_end_offset = tr.ext_end_stream_offset;
+                s.tail_ext_hdr = tr.tail_hdr;
+                s.tail_ext_hdr_len = tr.tail_hdr_len;
+            } else {
+                s.tls_next_ext_offset = 0;
+                s.tail_ext_hdr_len = 0;
+            }
             s.desynced = true;
             (true, ())
         });
@@ -5040,6 +5861,7 @@ mod tests {
         cfg.desync.outbound_shaping_bytes = 4_000;
         cfg.desync.outbound_shaping_packets = 10;
         cfg.desync.outbound_split_min_payload = 160;
+        cfg.desync.long_session_drift_enabled = false;
         cfg.validate().unwrap();
 
         let engine = FrontierEngine::new(cfg);
@@ -5467,5 +6289,414 @@ mod tests {
             seq_fp_before,
             "FastPath flow (where no L3/L4 shaping profile was used) must never penalize bandit arms"
         );
+    }
+
+    #[test]
+    fn test_long_session_dynamic_drift_coasting_idle_remorph_and_late_rst_shield() {
+        let mut cfg = AppConfig::default();
+        cfg.desync.sni_domains.push("ws.example.com".to_string());
+        cfg.desync
+            .bypass_sni_domains
+            .retain(|d| d != "ws.example.com");
+        cfg.desync.strategy = StrategyMode::Polymorphic;
+        cfg.desync.outbound_shaping_bytes = 4_000;
+        cfg.desync.outbound_shaping_packets = 10;
+        cfg.desync.outbound_split_min_payload = 160;
+        cfg.desync.long_session_drift_enabled = true;
+        cfg.validate().unwrap();
+
+        let engine = FrontierEngine::new(cfg.clone());
+        let mut scratch = vec![0u8; 8192];
+        let client_ip = Ipv4Addr::new(95, 165, 44, 18);
+        let target_ip = Ipv4Addr::new(172, 28, 0, 10);
+
+        let mut syn = craft_ipv4_tcp_packet(
+            client_ip,
+            54200,
+            target_ip,
+            443,
+            1000,
+            0,
+            TCP_SYN,
+            64240,
+            52,
+            &[],
+            &[],
+        );
+        engine.process_packet(&mut syn, &mut scratch, 10, |_, _| true);
+        let mut synack = craft_ipv4_tcp_packet(
+            target_ip,
+            443,
+            client_ip,
+            54200,
+            9000,
+            1001,
+            TCP_SYN | TCP_ACK,
+            65160,
+            64,
+            &[3, 3, 7, 0],
+            &[],
+        );
+        engine.process_packet(&mut synack, &mut scratch, 12, |_, _| true);
+
+        let ch = build_client_hello_fixture("ws.example.com", true, 517);
+        let mut ch_pkt = craft_ipv4_tcp_packet(
+            client_ip,
+            54200,
+            target_ip,
+            443,
+            1001,
+            9001,
+            TCP_ACK | TCP_PSH,
+            502,
+            52,
+            &[],
+            &ch,
+        );
+        assert!(matches!(
+            engine.process_packet(&mut ch_pkt, &mut scratch, 15, |_, _| true),
+            NfVerdict::AcceptAltered { .. }
+        ));
+
+        let sh = build_server_hello_flight_fixture(320);
+        let mut sh_pkt = craft_ipv4_tcp_packet(
+            target_ip,
+            443,
+            client_ip,
+            54200,
+            9001,
+            1518,
+            TCP_ACK | TCP_PSH,
+            4096,
+            64,
+            &[],
+            &sh,
+        );
+        assert!(matches!(
+            engine.process_packet(&mut sh_pkt, &mut scratch, 20, |_, _| true),
+            NfVerdict::AcceptAltered { .. }
+        ));
+
+        // 1. Initial 64-128 KiB burst finishes WITHOUT setting ct_bypass_mark -> enters zero-copy Coasting!
+        let mut srv_seq = 9321u32;
+        let mut now_ms = 25u64;
+        let mut frame = vec![0x17, 0x03, 0x03, 0x05, 0xA3];
+        frame.extend((0..1443).map(|i| ((i * 41 + 7) & 0xFF) as u8));
+        let mut entered_coasting = false;
+        for _ in 0..100 {
+            let mut out_pkt = craft_ipv4_tcp_packet(
+                target_ip,
+                443,
+                client_ip,
+                54200,
+                srv_seq,
+                1518,
+                TCP_ACK | TCP_PSH,
+                4096,
+                64,
+                &[],
+                &frame,
+            );
+            let v = engine.process_packet(&mut out_pkt, &mut scratch, now_ms, |_, _| true);
+            srv_seq = srv_seq.wrapping_add(1448);
+            now_ms += 2;
+            assert!(
+                !matches!(
+                    v,
+                    NfVerdict::AcceptAlteredWithMark { .. } | NfVerdict::AcceptWithMark { .. }
+                ),
+                "long_session_drift_enabled must keep session supervised instead of permanent ct_bypass_mark"
+            );
+            let k = FlowKey::new(client_ip, target_ip, 54200, 443);
+            if engine.flows.get(&k).unwrap().coasting_after_burst {
+                entered_coasting = true;
+                break;
+            }
+        }
+        assert!(
+            entered_coasting,
+            "must enter zero-copy coasting after initial burst"
+        );
+        assert_eq!(engine.flows.len(), 1);
+
+        // 2. Immediate next packet (only +5 ms gap) coasts zero-copy via `NfVerdict::Accept` (`0` raw slices!)
+        let mut coast_pkt = craft_ipv4_tcp_packet(
+            target_ip,
+            443,
+            client_ip,
+            54200,
+            srv_seq,
+            1518,
+            TCP_ACK | TCP_PSH,
+            4096,
+            64,
+            &[],
+            &frame,
+        );
+        let mut raw_during_coast = 0usize;
+        assert_eq!(
+            engine.process_packet(&mut coast_pkt, &mut scratch, now_ms + 5, |_, _| {
+                raw_during_coast += 1;
+                true
+            }),
+            NfVerdict::Accept
+        );
+        assert_eq!(raw_during_coast, 0);
+        srv_seq = srv_seq.wrapping_add(1448);
+
+        // 3. Session sits idle for 12 minutes (720,000 ms) -> sweep_expired_flows MUST retain it (`1h` long-session TTL)!
+        let min_12_ms = now_ms + 720_000;
+        assert_eq!(engine.sweep_expired_flows(min_12_ms), 0);
+        assert_eq!(engine.flows.len(), 1);
+
+        // 4. Periodic forged middlebox keepalive RST at minute 12 (`TTL = 63` vs `SYN TTL = 52`) is dropped
+        // WITHOUT penalizing the proven handshake strategy!
+        let dec_seq_before_rst = engine.heuristics.current_dec_seq();
+        let mut forged_rst = craft_ipv4_tcp_packet(
+            client_ip,
+            54200,
+            target_ip,
+            443,
+            1518,
+            srv_seq,
+            TCP_RST,
+            0,
+            63,
+            &[],
+            &[],
+        );
+        assert_eq!(
+            engine.process_packet(&mut forged_rst, &mut scratch, min_12_ms + 10, |_, _| true),
+            NfVerdict::Drop
+        );
+        assert_eq!(
+            engine
+                .metrics
+                .anomaly_post_handshake_rst
+                .load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(
+            engine.heuristics.current_dec_seq(),
+            dec_seq_before_rst,
+            "late 12-min periodic middlebox RST must not penalize proven handshake strategy"
+        );
+
+        // 5. Outbound burst arrives after 12-minute quiet gap -> `Idle -> Burst` re-engages dynamic morphed pulse!
+        let k = FlowKey::new(client_ip, target_ip, 54200, 443);
+        let epoch_before = engine.flows.get(&k).unwrap().drift_epoch;
+        let mut wake_pkt = craft_ipv4_tcp_packet(
+            target_ip,
+            443,
+            client_ip,
+            54200,
+            srv_seq,
+            1518,
+            TCP_ACK | TCP_PSH,
+            4096,
+            64,
+            &[],
+            &frame,
+        );
+        let mut wake_slices = 0usize;
+        let v_wake = engine.process_packet(&mut wake_pkt, &mut scratch, min_12_ms + 50, |_, _| {
+            wake_slices += 1;
+            true
+        });
+        assert!(
+            matches!(v_wake, NfVerdict::AcceptAltered { .. }),
+            "Idle -> Burst at minute 12 must re-engage morphed slicing pulse, got {v_wake:?}"
+        );
+        assert!(wake_slices >= 1);
+        let st_after = engine.flows.get(&k).unwrap();
+        assert!(st_after.drift_epoch > epoch_before);
+        assert_eq!(st_after.remorph_pulses, 1);
+        assert_eq!(
+            engine
+                .metrics
+                .long_session_drift_pulses
+                .load(Ordering::Relaxed),
+            1
+        );
+    }
+
+    #[test]
+    fn test_multi_segment_pq_client_hello_tail_alpn_h2_continuation_desync_and_fastpath() {
+        let mut cfg = AppConfig::default();
+        cfg.desync.sni_domains = vec!["pq.example.com".to_string()];
+        cfg.desync.bypass_sni_domains = vec!["ha.example.com".to_string()];
+        cfg.desync.strategy = StrategyMode::Polymorphic;
+        cfg.validate().unwrap();
+
+        let engine = FrontierEngine::new(cfg.clone());
+        let mut scratch = vec![0u8; 8192];
+        let target_ip = Ipv4Addr::new(172, 28, 0, 10);
+
+        // Case A: Desynced 1680B PQ ClientHello split at 1200B (SNI in Seg 1, ALPN h2 + ECH in Seg 2)
+        let pq_desync =
+            crate::tls::build_pq_client_hello_tail_alpn_fixture("pq.example.com", true, true, 1680);
+        let c1 = Ipv4Addr::new(95, 165, 80, 11);
+        let mut syn1 = craft_ipv4_tcp_packet(
+            c1,
+            55100,
+            target_ip,
+            443,
+            1000,
+            0,
+            TCP_SYN,
+            64240,
+            54,
+            &[],
+            &[],
+        );
+        engine.process_packet(&mut syn1, &mut scratch, 10, |_, _| true);
+        let mut synack1 = craft_ipv4_tcp_packet(
+            target_ip,
+            443,
+            c1,
+            55100,
+            7000,
+            1001,
+            TCP_SYN | TCP_ACK,
+            65160,
+            64,
+            &[3, 3, 7, 0],
+            &[],
+        );
+        engine.process_packet(&mut synack1, &mut scratch, 12, |_, _| true);
+
+        let mut seg1 = craft_ipv4_tcp_packet(
+            c1,
+            55100,
+            target_ip,
+            443,
+            1001,
+            7001,
+            TCP_ACK,
+            2048,
+            54,
+            &[],
+            &pq_desync[..1200],
+        );
+        assert!(matches!(
+            engine.process_packet(&mut seg1, &mut scratch, 15, |_, _| true),
+            NfVerdict::AcceptAltered { .. }
+        ));
+        assert_eq!(engine.metrics.h2_alpn_seen.load(Ordering::Relaxed), 0);
+
+        // Segment 2 (`1200..1680`) arrives carrying ALPN h2 + ECH -> upgrades h2_alpn_seen, ech_handshakes, & sni_stats!
+        let mut seg2 = craft_ipv4_tcp_packet(
+            c1,
+            55100,
+            target_ip,
+            443,
+            1001 + 1200,
+            7001,
+            TCP_ACK | TCP_PSH,
+            2048,
+            54,
+            &[],
+            &pq_desync[1200..],
+        );
+        assert_eq!(
+            engine.process_packet(&mut seg2, &mut scratch, 17, |_, _| true),
+            NfVerdict::Accept
+        );
+        let k1 = FlowKey::new(c1, target_ip, 55100, 443);
+        let st1 = engine.flows.get(&k1).unwrap();
+        assert!(st1.has_h2_alpn);
+        assert!(st1.has_ech);
+        assert_eq!(st1.tls_next_ext_offset, 0);
+        assert_eq!(engine.metrics.h2_alpn_seen.load(Ordering::Relaxed), 1);
+        assert_eq!(engine.metrics.ech_handshakes.load(Ordering::Relaxed), 1);
+
+        // Case B: Recognized FastPath (`ha.example.com`) 1680B PQ ClientHello split at 1200B
+        let pq_fp = crate::tls::build_pq_client_hello_tail_alpn_fixture(
+            "ha.example.com",
+            true,
+            false,
+            1680,
+        );
+        let c2 = Ipv4Addr::new(95, 165, 80, 12);
+        let mut syn2 = craft_ipv4_tcp_packet(
+            c2,
+            55101,
+            target_ip,
+            443,
+            2000,
+            0,
+            TCP_SYN,
+            64240,
+            54,
+            &[],
+            &[],
+        );
+        engine.process_packet(&mut syn2, &mut scratch, 30, |_, _| true);
+        let mut synack2 = craft_ipv4_tcp_packet(
+            target_ip,
+            443,
+            c2,
+            55101,
+            8000,
+            2001,
+            TCP_SYN | TCP_ACK,
+            65160,
+            64,
+            &[3, 3, 7, 0],
+            &[],
+        );
+        engine.process_packet(&mut synack2, &mut scratch, 32, |_, _| true);
+
+        let mut fp_seg1 = craft_ipv4_tcp_packet(
+            c2,
+            55101,
+            target_ip,
+            443,
+            2001,
+            8001,
+            TCP_ACK,
+            2048,
+            54,
+            &[],
+            &pq_fp[..1200],
+        );
+        assert_eq!(
+            engine.process_packet(&mut fp_seg1, &mut scratch, 35, |_, _| true),
+            NfVerdict::Accept,
+            "truncated FastPath PQ ClientHello Seg 1 defers ct_bypass_mark by 1 segment to capture ALPN h2"
+        );
+        let mut fp_seg2 = craft_ipv4_tcp_packet(
+            c2,
+            55101,
+            target_ip,
+            443,
+            2001 + 1200,
+            8001,
+            TCP_ACK | TCP_PSH,
+            2048,
+            54,
+            &[],
+            &pq_fp[1200..],
+        );
+        assert_eq!(
+            engine.process_packet(&mut fp_seg2, &mut scratch, 37, |_, _| true),
+            NfVerdict::AcceptWithMark {
+                mark: cfg.nfqueue.ct_bypass_mark
+            }
+        );
+        assert_eq!(engine.metrics.h2_alpn_seen.load(Ordering::Relaxed), 2);
+        let bans_snap = engine.bans.snapshot(&cfg.ban, 0, now_unix_ms());
+        let pq_stat = bans_snap
+            .sni_domains
+            .iter()
+            .find(|d| d.domain == "pq.example.com")
+            .unwrap();
+        let ha_stat = bans_snap
+            .sni_domains
+            .iter()
+            .find(|d| d.domain == "ha.example.com")
+            .unwrap();
+        assert_eq!((pq_stat.handshakes, pq_stat.h2_count), (1, 1));
+        assert_eq!((ha_stat.handshakes, ha_stat.h2_count), (1, 1));
     }
 }

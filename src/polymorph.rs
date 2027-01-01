@@ -10,11 +10,12 @@ pub const MAX_RAW_SLICES: usize = 16;
 pub const NUM_STRATEGIES: usize = 12;
 pub const NUM_ANCHORS: usize = 4;
 pub const FIRST_GEN_SLOT: usize = NUM_STRATEGIES + NUM_ANCHORS; // 16
-pub const NUM_GEN_SLOTS: usize = 8;
-pub const NUM_HYBRIDS: usize = NUM_ANCHORS + NUM_GEN_SLOTS; // 12 (4 topological anchors + 8 generative slots)
-pub const NUM_PROFILES: usize = NUM_STRATEGIES + NUM_HYBRIDS; // 24 (12 base + 4 topological anchors + 8 generative slots)
+pub const NUM_GEN_SLOTS: usize = 16;
+pub const NUM_HYBRIDS: usize = NUM_ANCHORS + NUM_GEN_SLOTS; // 20 (4 topological anchors + 16 generative slots)
+pub const NUM_PROFILES: usize = NUM_STRATEGIES + NUM_HYBRIDS; // 32 (12 base + 4 topological anchors + 16 generative slots)
+pub const MAX_ENSEMBLE_SLOTS: usize = 5;
 pub const ALL_STRATEGIES_MASK: u16 = (1u16 << NUM_STRATEGIES) - 1; // 0x0FFF
-pub const ALL_PROFILES_MASK: u32 = (1u32 << NUM_PROFILES) - 1; // 0x00FF_FFFF
+pub const ALL_PROFILES_MASK: u32 = u32::MAX >> (32 - NUM_PROFILES as u32); // 0xFFFF_FFFF
 pub const ANTI_FREEZE_MASK: u16 = 0x0FF8; // S4..S12 (excludes S1..S3 simple hole strategies)
 /// MSS-safe ceiling for `SOCK_RAW` segments so `IP_HDRINCL` / `IPV6_HDRINCL` never hits `EMSGSIZE`
 /// on 1500-byte Ethernet, 1492-byte PPPoE, or 1420-byte tunnel MTUs.
@@ -45,6 +46,14 @@ pub const ALL_PROFILE_NAMES: [&str; NUM_PROFILES] = [
     "gen_wc_cg_fp_jm",
     "gen_jm_dr_fp_psd",
     "gen_wc_ir_fp_ijm",
+    "gen_rg_pc_fp_psd",
+    "gen_ms_cg_fp_psd",
+    "gen_cg_pc_bt_psd",
+    "gen_ms_rg_nd_psd",
+    "gen_pc_jm_nd_psd",
+    "gen_dr_rg_fp_psd",
+    "gen_wc_ir_fp_psd",
+    "gen_wc_ir_nd_psd",
 ];
 
 /// Compact register-resident (`8 bytes` / `u64`, `0` heap allocations) dynamic micro-parameters
@@ -398,6 +407,14 @@ impl HybridProfile {
             Self::from_profile_index(21),
             Self::from_profile_index(22),
             Self::from_profile_index(23),
+            Self::from_profile_index(24),
+            Self::from_profile_index(25),
+            Self::from_profile_index(26),
+            Self::from_profile_index(27),
+            Self::from_profile_index(28),
+            Self::from_profile_index(29),
+            Self::from_profile_index(30),
+            Self::from_profile_index(31),
         ]
     }
 
@@ -437,7 +454,7 @@ impl HybridProfile {
                 PostHsMode::PsdHistogramMorph,
                 15,
             ),
-            // 16: gen_cg_rg_fp_psd — Generative Seed #1: Wide CPE-safe SYN+ACK + Guillotine + Full-TTL PAWS + PSD
+            // 16: gen_cg_rg_fp_psd — Generative Seed #1 (Niche 1A): Wide CPE-safe SYN+ACK + Guillotine + Full-TTL PAWS + PSD
             16 => Self::compose(
                 ConcreteStrategy::CcsAckGate,
                 ConcreteStrategy::RecordGuillotine,
@@ -445,7 +462,7 @@ impl HybridProfile {
                 PostHsMode::PsdHistogramMorph,
                 16,
             ),
-            // 17: gen_pc_cg_fp_psd — Generative Seed #2: Paced Checkerboard + ACK-Gate + Full-TTL PAWS + PSD Challenger
+            // 17: gen_pc_cg_fp_psd — Generative Seed #2 (Niche 1B): Paced Checkerboard + ACK-Gate + Full-TTL PAWS + PSD
             17 => Self::compose(
                 ConcreteStrategy::PacedCheckerboard,
                 ConcreteStrategy::CcsAckGate,
@@ -453,7 +470,7 @@ impl HybridProfile {
                 PostHsMode::PsdHistogramMorph,
                 17,
             ),
-            // 18: gen_ms_rg_bt_psd — Generative Seed #3: TSopt-free MultiSlice + Guillotine + BoundedTtl + PSD
+            // 18: gen_ms_rg_bt_psd — Generative Seed #3 (Niche 2A): TSopt-free MultiSlice + Guillotine + BoundedTtl + PSD
             18 => Self::compose(
                 ConcreteStrategy::MultiSlice,
                 ConcreteStrategy::RecordGuillotine,
@@ -461,7 +478,7 @@ impl HybridProfile {
                 PostHsMode::PsdHistogramMorph,
                 18,
             ),
-            // 19: gen_pc_jm_bt_psd — Generative Seed #4: TSopt-free PacedCheckerboard + Prime JitterMorph + BoundedTtl + PSD
+            // 19: gen_pc_jm_bt_psd — Generative Seed #4 (Niche 2B): TSopt-free PacedCheckerboard + Prime JitterMorph + BoundedTtl + PSD
             19 => Self::compose(
                 ConcreteStrategy::PacedCheckerboard,
                 ConcreteStrategy::JitterFrameMorph,
@@ -469,7 +486,7 @@ impl HybridProfile {
                 PostHsMode::PsdHistogramMorph,
                 19,
             ),
-            // 20: gen_cg_pc_nd_psd — Generative Seed #5: Zero-Decoy Wide-Gate + PacedCheckerboard + PSD (Short-IX & Windows safe)
+            // 20: gen_cg_pc_nd_psd — Generative Seed #5 (Niche 3A): Zero-Decoy Wide-Gate + PacedCheckerboard + PSD (Short-IX & Windows safe)
             20 => Self::compose(
                 ConcreteStrategy::CcsAckGate,
                 ConcreteStrategy::PacedCheckerboard,
@@ -477,7 +494,7 @@ impl HybridProfile {
                 PostHsMode::PsdHistogramMorph,
                 20,
             ),
-            // 21: gen_wc_cg_fp_jm — Generative Seed #6: Zero-loss WindowCascade + RTT-gated CCS + PAWS + Prime JitterMorph
+            // 21: gen_wc_cg_fp_jm — Generative Seed #6 (Niche 4A): Zero-loss WindowCascade + RTT-gated CCS + PAWS + Prime JitterMorph
             21 => Self::compose(
                 ConcreteStrategy::WindowCascade,
                 ConcreteStrategy::CcsAckGate,
@@ -485,7 +502,7 @@ impl HybridProfile {
                 PostHsMode::FollowStrategy(ConcreteStrategy::JitterFrameMorph),
                 21,
             ),
-            // 22: gen_jm_dr_fp_psd — Generative Seed #7: High-Entropy Prime JitterMorph + DisorderReverse + PAWS + PSD
+            // 22: gen_jm_dr_fp_psd — Generative Seed #7 (Niche 4B): High-Entropy Prime JitterMorph + DisorderReverse + PAWS + PSD
             22 => Self::compose(
                 ConcreteStrategy::JitterFrameMorph,
                 ConcreteStrategy::DisorderReverse,
@@ -493,13 +510,77 @@ impl HybridProfile {
                 PostHsMode::PsdHistogramMorph,
                 22,
             ),
-            // 23: gen_wc_ir_fp_ijm — Generative Seed #8: WindowCascade + InorderStep + Full-TTL PAWS + InorderJitterMorph
-            _ => Self::compose(
+            // 23: gen_wc_ir_fp_ijm — Generative Seed #8 (Niche 5A): WindowCascade + InorderStep + Full-TTL PAWS + InorderJitterMorph
+            23 => Self::compose(
                 ConcreteStrategy::WindowCascade,
                 ConcreteStrategy::InorderRecordStep,
                 DecoyMode::FullTtlPaws,
                 PostHsMode::InorderJitterMorph,
                 23,
+            ),
+            // 24: gen_rg_pc_fp_psd — Generative Seed #9 (Niche 1C): RecordGuillotine + PacedCheckerboard + Full-TTL PAWS + PSD
+            24 => Self::compose(
+                ConcreteStrategy::RecordGuillotine,
+                ConcreteStrategy::PacedCheckerboard,
+                DecoyMode::FullTtlPaws,
+                PostHsMode::PsdHistogramMorph,
+                24,
+            ),
+            // 25: gen_ms_cg_fp_psd — Generative Seed #10 (Niche 1D): MultiSlice + CcsAckGate + Full-TTL PAWS + PSD
+            25 => Self::compose(
+                ConcreteStrategy::MultiSlice,
+                ConcreteStrategy::CcsAckGate,
+                DecoyMode::FullTtlPaws,
+                PostHsMode::PsdHistogramMorph,
+                25,
+            ),
+            // 26: gen_cg_pc_bt_psd — Generative Seed #11 (Niche 2C): TSopt-free Wide-Gate + Checkerboard + BoundedTtl + PSD
+            26 => Self::compose(
+                ConcreteStrategy::CcsAckGate,
+                ConcreteStrategy::PacedCheckerboard,
+                DecoyMode::BoundedTtl,
+                PostHsMode::PsdHistogramMorph,
+                26,
+            ),
+            // 27: gen_ms_rg_nd_psd — Generative Seed #12 (Niche 3B): Zero-Decoy MultiSlice + Guillotine + PSD (Short-IX & Windows safe)
+            27 => Self::compose(
+                ConcreteStrategy::MultiSlice,
+                ConcreteStrategy::RecordGuillotine,
+                DecoyMode::Disabled,
+                PostHsMode::PsdHistogramMorph,
+                27,
+            ),
+            // 28: gen_pc_jm_nd_psd — Generative Seed #13 (Niche 3C): Zero-Decoy Checkerboard + Prime JitterMorph + PSD
+            28 => Self::compose(
+                ConcreteStrategy::PacedCheckerboard,
+                ConcreteStrategy::JitterFrameMorph,
+                DecoyMode::Disabled,
+                PostHsMode::PsdHistogramMorph,
+                28,
+            ),
+            // 29: gen_dr_rg_fp_psd — Generative Seed #14 (Niche 4C): DisorderReverse + Guillotine + Full-TTL PAWS + PSD
+            29 => Self::compose(
+                ConcreteStrategy::DisorderReverse,
+                ConcreteStrategy::RecordGuillotine,
+                DecoyMode::FullTtlPaws,
+                PostHsMode::PsdHistogramMorph,
+                29,
+            ),
+            // 30: gen_wc_ir_fp_psd — Generative Seed #15 (Niche 5B): PEP-Compatible WindowCascade + InorderStep + PAWS + PSD
+            30 => Self::compose(
+                ConcreteStrategy::WindowCascade,
+                ConcreteStrategy::InorderRecordStep,
+                DecoyMode::FullTtlPaws,
+                PostHsMode::PsdHistogramMorph,
+                30,
+            ),
+            // 31: gen_wc_ir_nd_psd — Generative Seed #16 (Niche 5C): TSopt-free & Zero-Decoy PEP Strict In-Order + PSD
+            _ => Self::compose(
+                ConcreteStrategy::WindowCascade,
+                ConcreteStrategy::InorderRecordStep,
+                DecoyMode::Disabled,
+                PostHsMode::PsdHistogramMorph,
+                31,
             ),
         }
     }
@@ -821,6 +902,7 @@ impl HybridProfile {
         let mut pid = self.preset_id();
 
         if pep_mode {
+            let was_sh_inorder = sh.is_strictly_inorder();
             if !matches!(
                 inb,
                 ConcreteStrategy::InorderRecordStep | ConcreteStrategy::WindowCascade
@@ -829,7 +911,16 @@ impl HybridProfile {
                 pid = 12;
             }
             sh = ConcreteStrategy::InorderRecordStep;
-            post = PostHsMode::InorderJitterMorph;
+            if !was_sh_inorder
+                || !matches!(
+                    post,
+                    PostHsMode::InorderJitterMorph
+                        | PostHsMode::PsdHistogramMorph
+                        | PostHsMode::FollowStrategy(ConcreteStrategy::InorderRecordStep)
+                )
+            {
+                post = PostHsMode::InorderJitterMorph;
+            }
             if matches!(dcy, DecoyMode::BoundedTtl) || !has_tsopt {
                 dcy = DecoyMode::Disabled;
             }
@@ -1647,21 +1738,26 @@ fn partition_range_psd_histogram(
     out: &mut [PayloadSliceSpec; MAX_RAW_SLICES],
 ) -> Option<usize> {
     // 0 = H2 framing/header block (61..137 B), 1 = Web API/asset chunk (223..509 B), 2 = Media sub-MSS (643..1187 B)
-    const MODAL_SCHEDULE: [u8; 8] = [0, 1, 2, 1, 0, 2, 1, 1];
+    // Dynamic multi-schedule table switches modal cadence across non-stationary epochs
+    const MODAL_SCHEDULES: [[u8; 8]; 3] = [
+        [0, 1, 2, 1, 0, 2, 1, 1], // Persona A: H2 Web CDN asset mix
+        [0, 1, 0, 1, 2, 1, 0, 1], // Persona B: Interactive API / JSON RPC multiplex
+        [1, 2, 1, 0, 2, 2, 1, 0], // Persona C: Chunked media / telemetry stream
+    ];
     const DETERMINISTIC_TARGETS: [usize; 3] = [97, 349, 829];
 
+    let sched = &MODAL_SCHEDULES[epoch_16k % MODAL_SCHEDULES.len()];
     let rot = if randomize {
-        (rng.range_usize(0, MODAL_SCHEDULE.len() - 1) + epoch_16k.wrapping_mul(3))
-            % MODAL_SCHEDULE.len()
+        (rng.range_usize(0, sched.len() - 1) + epoch_16k.wrapping_mul(3)) % sched.len()
     } else {
-        epoch_16k.wrapping_mul(3) % MODAL_SCHEDULE.len()
+        epoch_16k.wrapping_mul(3) % sched.len()
     };
 
     let mut cursor = start;
     let mut n = 0usize;
     while cursor < end && n < MAX_RAW_SLICES {
         let rem = end - cursor;
-        let mut mode = MODAL_SCHEDULE[(rot + n) % MODAL_SCHEDULE.len()] as usize;
+        let mut mode = sched[(rot + n) % sched.len()] as usize;
         if frame_profile == 0 && mode == 2 {
             // Compact frame profile shifts bulk sub-MSS down to mid-tier CDN chunks
             mode = 1;
@@ -2655,6 +2751,118 @@ pub fn plan_outbound_burst_shaping_hybrid(
 /// `InorderJitterMorph` (`100%` strictly ascending in-order prime-length slices for Split-TCP PEP + Anti-ETC ML),
 /// and `MicroKnobs.frame_profile` distribution morphing (`0=Compact`, `1=BrowserH2Mimic`, `2=HighThroughput`),
 /// with smooth `16 KiB` (`shaped_outbound_bytes >> 14`) intra-flow boundary & modal epoch drift.
+#[inline]
+pub const fn splitmix32(mut x: u32) -> u32 {
+    x = x.wrapping_add(0x9E37_79B9);
+    x = (x ^ (x >> 16)).wrapping_mul(0x85EB_CA6B);
+    x = (x ^ (x >> 13)).wrapping_mul(0xC2B2_AE35);
+    x ^ (x >> 16)
+}
+
+/// Computes an aperiodic, non-harmonic byte step (`9,216 ..= 42,496 B`, `~9..41.5 KiB`)
+/// for the next intra-session morphing epoch so sliding-window ACF / FFT analyzers find zero fixed period.
+#[inline]
+pub const fn next_aperiodic_epoch_step_bytes(flow_seed: u32, epoch: u16, rtt_ms: u16) -> u32 {
+    let h =
+        splitmix32(flow_seed ^ ((rtt_ms as u32) << 11) ^ (epoch as u32).wrapping_mul(0x9E37_79B9));
+    9_216 + (h % 33_281)
+}
+
+/// Computes an aperiodic temporal epoch duration (`4,200 ..= 26,800 ms`) for time-driven intra-flow drift.
+#[inline]
+pub const fn next_aperiodic_epoch_step_ms(flow_seed: u32, epoch: u16, rtt_ms: u16) -> u64 {
+    let h = splitmix32(
+        flow_seed.rotate_left(7)
+            ^ ((rtt_ms as u32).wrapping_mul(131))
+            ^ (epoch as u32).wrapping_mul(0x517C_C1B7),
+    );
+    4_200 + (h as u64 % 22_601)
+}
+
+/// Computes an aperiodic unshaped wire-speed coasting allowance (`278,528 ..= 933,888 B`, `~272..912 KiB`)
+/// between active morphing pulses on long-lived (`10+ min`) sessions.
+#[inline]
+pub const fn next_coasting_window_bytes(flow_seed: u32, pulse_idx: u16) -> u32 {
+    let h = splitmix32(flow_seed.rotate_right(9) ^ (pulse_idx as u32).wrapping_mul(0x9E37_79B9));
+    278_528 + (h % 655_361)
+}
+
+/// Computes an aperiodic re-morphing pulse budget `(18,432..=45,056 B, 14..=32 pkts)`
+/// when a long-lived (`10+ min`) session re-engages dynamic PSD shaping.
+#[inline]
+pub const fn next_remorph_pulse_budget(flow_seed: u32, pulse_idx: u16) -> (u32, u16) {
+    let h = splitmix32(flow_seed ^ 0xA5A5_5A5A ^ (pulse_idx as u32).wrapping_mul(0x85EB_CA6B));
+    let bytes = 18_432 + (h % 26_625);
+    let pkts = 14 + (((h >> 16) as u16) % 19);
+    (bytes, pkts)
+}
+
+/// Computes an aperiodic idle-to-burst silence threshold (`1,500 ..= 5,200 ms`) after which
+/// a quiet WebSocket / MTProto connection wakes up into a freshly rotated PSD persona.
+#[inline]
+pub const fn next_idle_remorph_gap_ms(flow_seed: u32, pulse_idx: u16, rtt_ms: u16) -> u16 {
+    let h = splitmix32(
+        flow_seed.rotate_left(13) ^ (rtt_ms as u32) ^ (pulse_idx as u32).wrapping_mul(0xC2B2_AE35),
+    );
+    1_500 + ((h % 3_701) as u16)
+}
+
+/// Dynamically shifts `Phase IV` (`PostHsMode`) and `MicroKnobs` (`frame_profile`, `pace_scale_pct`, `sni_cut_offset`)
+/// across dynamic epochs on long-lived sessions while strictly preserving transport invariants (`pep_mode`, `has_tsopt`, `decoy_suppressed`).
+#[inline]
+pub fn rotate_hybrid_for_dynamic_epoch(
+    hybrid: HybridProfile,
+    knobs: MicroKnobs,
+    flow_seed: u32,
+    drift_epoch: u16,
+    has_tsopt: bool,
+    pep_mode: bool,
+    decoy_suppressed: bool,
+) -> (HybridProfile, MicroKnobs) {
+    let h = splitmix32(flow_seed ^ (drift_epoch as u32).wrapping_mul(0x9E37_79B9));
+    let next_post_hs = if pep_mode || hybrid.server_hello_strategy().is_strictly_inorder() {
+        if (h & 3) == 0 {
+            PostHsMode::InorderJitterMorph
+        } else {
+            PostHsMode::PsdHistogramMorph
+        }
+    } else {
+        match h % 5 {
+            0..=2 => PostHsMode::PsdHistogramMorph,
+            3 => PostHsMode::InorderJitterMorph,
+            _ => PostHsMode::FollowStrategy(ConcreteStrategy::JitterFrameMorph),
+        }
+    };
+    let rotated_hybrid = HybridProfile::compose(
+        hybrid.inbound_strategy(),
+        hybrid.server_hello_strategy(),
+        hybrid.decoy_mode(),
+        next_post_hs,
+        hybrid.preset_id(),
+    )
+    .enforce_invariants(has_tsopt, pep_mode, decoy_suppressed);
+
+    let next_frame_profile = ((knobs.frame_profile() as u32 + 1 + (h & 1)) % 3) as u8;
+    let pace_jitter = ((h >> 8) % 25) as i16 - 12;
+    let next_pace = (knobs.pace_scale_pct() as i16 + pace_jitter).clamp(55, 220) as u8;
+    let cut_delta = (((h >> 16) % 7) as i8) - 3;
+    let next_cut = knobs
+        .sni_cut_offset()
+        .saturating_add(cut_delta)
+        .clamp(-12, 24);
+    let rotated_knobs = MicroKnobs::pack(
+        knobs.synack_win_min(),
+        knobs.synack_win_max(),
+        next_pace,
+        knobs.shaping_budget_kib(),
+        knobs.decoy_ttl_margin(),
+        next_cut,
+        next_frame_profile,
+        knobs.jitter_pct(),
+    );
+    (rotated_hybrid, rotated_knobs)
+}
+
 pub fn plan_outbound_burst_shaping_hybrid_drift(
     payload: &[u8],
     cfg: &DesyncConfig,
@@ -2663,13 +2871,26 @@ pub fn plan_outbound_burst_shaping_hybrid_drift(
     shaped_outbound_bytes: u32,
     rng: &FastRng,
 ) -> Option<SlicingPlan> {
+    let epoch = (shaped_outbound_bytes >> 14) as usize;
+    plan_outbound_burst_shaping_epoch_drift(payload, cfg, hybrid, knobs, epoch, rng)
+}
+
+/// Dynamic epoch-aware outbound burst shaping planner (`0` heap allocations).
+pub fn plan_outbound_burst_shaping_epoch_drift(
+    payload: &[u8],
+    cfg: &DesyncConfig,
+    hybrid: HybridProfile,
+    knobs: MicroKnobs,
+    epoch_idx: usize,
+    rng: &FastRng,
+) -> Option<SlicingPlan> {
     let payload_len = payload.len();
     let min_thresh = cfg.outbound_split_min_payload.max(48);
     if payload_len < min_thresh {
         return None;
     }
 
-    let epoch_16k = (shaped_outbound_bytes >> 14) as usize;
+    let epoch_16k = epoch_idx;
     let intra_drift = (epoch_16k.wrapping_mul(7)) % 19;
 
     match hybrid.post_hs_mode() {
@@ -3303,6 +3524,16 @@ mod tests {
         let pep_psd = HybridProfile::from_profile_index(15);
         assert_eq!(pep_psd.as_str(), "hybrid_pep_psd");
         assert!(pep_psd.is_pep_compatible());
+        assert_eq!(
+            pep_psd
+                .enforce_invariants(false, true, false)
+                .post_hs_mode(),
+            PostHsMode::PsdHistogramMorph
+        );
+        let gen_pep_nd = HybridProfile::from_profile_index(31);
+        assert_eq!(gen_pep_nd.as_str(), "gen_wc_ir_nd_psd");
+        assert!(gen_pep_nd.is_pep_compatible());
+        assert!(!gen_pep_nd.requires_tsopt());
 
         let cpe_shield = HybridProfile::from_profile_index(16);
         assert!(cpe_shield.uses_paws_teardown());

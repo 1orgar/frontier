@@ -120,6 +120,7 @@ pub struct MetricsRegistry {
     pub server_hello_desync: AtomicU64,
     pub outbound_burst_shaped_packets: AtomicU64,
     pub outbound_burst_shaped_bytes: AtomicU64,
+    pub long_session_drift_pulses: AtomicU64,
     pub client_two_stage_splits: AtomicU64,
     pub sni_fastpath_bypass: AtomicU64,
     pub h2_alpn_seen: AtomicU64,
@@ -137,7 +138,7 @@ pub struct MetricsRegistry {
     pub raw_inject_ok: AtomicU64,
     pub raw_inject_err: AtomicU64,
 
-    // Profile selections across all 24 profiles (12 base strategies + 4 anchors + 8 generative 4-phase hybrids)
+    // Profile selections across all 32 profiles (12 base strategies + 4 anchors + 16 generative 4-phase hybrids)
     pub strategy_selected: [AtomicU64; NUM_PROFILES],
     pub strategy_completed: [AtomicU64; NUM_PROFILES],
 
@@ -210,6 +211,7 @@ pub struct SniRoutingSnapshot {
     pub server_hello_desync: u64,
     pub outbound_burst_shaped_packets: u64,
     pub outbound_burst_shaped_bytes: u64,
+    pub long_session_drift_pulses: u64,
     pub client_two_stage_splits: u64,
     pub fastpath_bypass: u64,
     pub h2_alpn_seen: u64,
@@ -458,6 +460,7 @@ impl MetricsRegistry {
             &self.server_hello_desync,
             &self.outbound_burst_shaped_packets,
             &self.outbound_burst_shaped_bytes,
+            &self.long_session_drift_pulses,
             &self.client_two_stage_splits,
             &self.sni_fastpath_bypass,
             &self.h2_alpn_seen,
@@ -947,6 +950,7 @@ impl MetricsRegistry {
                 outbound_burst_shaped_bytes: self
                     .outbound_burst_shaped_bytes
                     .load(Ordering::Relaxed),
+                long_session_drift_pulses: self.long_session_drift_pulses.load(Ordering::Relaxed),
                 client_two_stage_splits: self.client_two_stage_splits.load(Ordering::Relaxed),
                 fastpath_bypass: self.sni_fastpath_bypass.load(Ordering::Relaxed),
                 h2_alpn_seen: self.h2_alpn_seen.load(Ordering::Relaxed),
@@ -1122,6 +1126,8 @@ impl MetricsRegistry {
              frontier_outbound_burst_shaped_packets_total {}\n\
              # TYPE frontier_outbound_burst_shaped_bytes_total counter\n\
              frontier_outbound_burst_shaped_bytes_total {}\n\
+             # TYPE frontier_long_session_drift_pulses_total counter\n\
+             frontier_long_session_drift_pulses_total {}\n\
              # TYPE frontier_client_two_stage_splits_total counter\n\
              frontier_client_two_stage_splits_total {}\n\
              # TYPE frontier_rst_guards_active gauge\n\
@@ -1150,6 +1156,7 @@ impl MetricsRegistry {
             s.sni_routing.server_hello_desync,
             s.sni_routing.outbound_burst_shaped_packets,
             s.sni_routing.outbound_burst_shaped_bytes,
+            s.sni_routing.long_session_drift_pulses,
             s.sni_routing.client_two_stage_splits,
             s.rst_guards_active,
             s.active_bans,

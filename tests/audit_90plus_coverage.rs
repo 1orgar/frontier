@@ -2524,6 +2524,13 @@ fn test_four_new_strategies_guillotine_checkerboard_paws_teardown_and_window_cas
         let mut nft_cfg = AppConfig::default();
         nft_cfg.desync.outbound_shaping_bytes = 65_536;
         nft_cfg.desync.outbound_shaping_packets = 48;
+        assert!(nft_cfg.desync.long_session_drift_enabled);
+        let nft_rendered_drift = frontier::nft::render_nft_table(&nft_cfg);
+        assert!(
+            !nft_rendered_drift.contains("tcp flags & (fin | syn | rst) == 0 ct packets >="),
+            "long_session_drift_enabled must omit blind TCP ct packets cutoff so 10+ min sessions remain supervised"
+        );
+        nft_cfg.desync.long_session_drift_enabled = false;
         let nft_rendered = frontier::nft::render_nft_table(&nft_cfg);
         assert!(nft_rendered.contains("ct packets >= 448 accept"));
 

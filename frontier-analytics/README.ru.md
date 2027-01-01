@@ -1,4 +1,4 @@
-# Frontier Analytics v1.3.2 (`frontier-analytics`)
+# Frontier Analytics v1.4.0 (`frontier-analytics`)
 
 > **Язык:** [English](README.md) · **Русский**
 
@@ -20,7 +20,7 @@
 
 1. **Zero-Impact HWM загрузка по бинарному Native TCP (`:9000`, `klickhouse`) + `hourly_strategy_rollup`**:
    - Читает только атомарно закрытые сегменты `seg-*.jsonl` и `dec-*.jsonl` из общего тома `/var/lib/frontier` (никогда не конкурируя с ядром `frontier` за `active.jsonl`).
-   - При старте автоматически выполняет идемпотентные DDL-миграции таблиц `forensic_events`, `strategy_decisions`, `hourly_strategy_rollup` (`SummingMergeTree`) и `hourly_strategy_mv` (`MergeTree`, партиционирование `toYYYYMM(ts)`, TTL хранения, `knobs_digest UInt32` и все 24 профиля).
+   - При старте автоматически выполняет идемпотентные DDL-миграции таблиц `forensic_events`, `strategy_decisions`, `hourly_strategy_rollup` (`SummingMergeTree`) и `hourly_strategy_mv` (`MergeTree`, партиционирование `toYYYYMM(ts)`, TTL хранения, `knobs_digest UInt32` и все 32 профиля).
    - Персистентный курсор `analytics-hwm.json` гарантирует отсутствие дублей при рестартах и автоочистку старых локальных сегментов после подтверждённой записи блока в ClickHouse.
 2. **Оффлайн `.mmdb` обогащение с извлечением реального BGP-префикса (`src/mmdb.rs`)**:
    - Использует локальные базы `GeoLite2-ASN.mmdb` / `dbip-asn-lite.mmdb` и `GeoLite2-Country.mmdb` (`0` внешних сетевых запросов).
@@ -29,7 +29,7 @@
    - Эндпоинт `GET /healthz` проверяет состояние без `SELECT`-запросов к ClickHouse; тяжёлые агрегации выполняются строго по запросу оператора (`POST /api/v1/query`, `POST /api/v1/export`).
    - Лог-Витерби декодирует 6 скрытых транзитных режимов провайдеров (`transparent`, `tls_record_parser`, `active_injector`, `post_hs_etc_shaper`, `split_tcp_pep`, `short_ix_no_decoy`), поглощая одиночные радиопотери LTE и находя точные точки смены политики (`change_point_ms`).
 4. **Синтез 3-уровневого ансамблевого Playbook и автопереобучение `Int8 ML` (`src/backend.rs`, `src/ml.rs`)**:
-   - Генерирует правила трёх уровней (`subnet_24`, `bgp_umbrella`, `global_preferred_strategy`) со взвешенными ансамблями `Top-3 + Canary` (включая 4-фазные гибриды), 4 уровнями стратификации QUIC (`passthrough`, `standard_decoy`, `multi_decoy`) и динамическими `MicroKnobs`.
+   - Генерирует правила трёх уровней (`subnet_24`, `bgp_umbrella`, `global_preferred_strategy`) со взвешенными ансамблями `Top-5 + Canary` по пулу из 32 профилей (`12` базовых + `4` якоря + `16` генеративных 4-фазных гибридов), 4 уровнями стратификации QUIC (`passthrough`, `standard_decoy`, `multi_decoy`) и динамическими `MicroKnobs`.
    - При регламентном `Auto-Sync` (или по кнопке `POST /api/v1/ml/train-push`) отсекает устаревшую историю до `change_point_ms`, обучает `L2`-регуляризованную `Int8 Residual MLP` под контролем Adversarial `ETC` Mimicry Discriminator (индекс дисперсии `HHI`) и атомарно заливает веса в ядро `frontier` (`PUT /api/v1/neural-model`).
 
 ---

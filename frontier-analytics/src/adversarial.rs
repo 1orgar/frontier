@@ -257,7 +257,7 @@ pub fn run_adversarial_simulation(
     }
     if temp_avg >= 28 {
         recommendations.push(
-            "Elevated lag-1 profile autocorrelation; keep Top-3 weighted ensembles + Dual-Plane Temporal Drift active."
+            "Elevated lag-1 profile autocorrelation; keep Top-5 weighted ensembles + Dynamic Long-Session Drift active."
                 .to_string(),
         );
     }

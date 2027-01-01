@@ -1,11 +1,11 @@
-# Technical Report: Perimeter Defense, 24-Profile Generative 4-Phase Hybrid Middlebox Resilience, Lossless PSD Shaping, Zero-Alloc Int8 ML, Read-Only MCP Telemetry & Retrospective Analytics Architecture — Frontier v1.3.2
+# Technical Report: Perimeter Defense, 32-Profile Generative 4-Phase Hybrid Middlebox Resilience, Dynamic Long-Session Drift, Lossless PSD Shaping, Zero-Alloc Int8 ML, Read-Only MCP Telemetry & Retrospective Analytics Architecture — Frontier v1.4.0
 
 > **Language:** **English** · [Русский](FRONTIER_REPORT.ru.md)
 
 **Frontier** is a high-performance server-side **L3/L4 Network Perimeter Defense, Middlebox Resilience & Transport Session Integrity Engine** written in Rust (Dual-Stack IPv4/IPv6). It operates transparently in front of **HAProxy** with zero client-side agents required on end-user devices.
 
 The engine addresses three interconnected challenges in enterprise edge networking and adaptive transport delivery:
-1. **Perimeter Defense, 24-Profile 4-Phase Hybrid Shaping (`S1–S12` + 4 Anchors + 8 Generative Hybrids) & 4-Tier QUIC Stratification** (TLS 1.2/1.3, post-quantum `X25519MLKEM768`, `TLS ECH 0xfe0d`, raw TLS passthrough, and QUIC/HTTP/3) driven by a directed **Causal Escalation DAG**, Phase-Targeted Causal Repair, Weighted `Top-3 + Canary` Ensembles, dynamic `MicroKnobs(u64)`, and a **Zero-Alloc `Int8 Residual NeuralEngine` (`< 120 ns`)** to maintain session continuity across heterogeneous transit middleboxes, Split-TCP PEPs, and asymmetric ECMP routes.
+1. **Perimeter Defense, 32-Profile 4-Phase Hybrid Shaping (`S1–S12` + 4 Anchors + 16 Generative Hybrids), Dynamic Long-Session Drift & 4-Tier QUIC Stratification** (TLS 1.2/1.3, multi-segment post-quantum `X25519MLKEM768` tail `ALPN h2` / `TLS ECH 0xfe0d` continuation, raw TLS passthrough, and QUIC/HTTP/3) driven by a directed **Causal Escalation DAG**, Phase-Targeted Causal Repair, Weighted `Top-5 + Canary` Ensembles, aperiodic `ActiveMorph <-> Coasting` drift across `10+ min` sessions, dynamic `MicroKnobs(u64)`, and a **Zero-Alloc `Int8 Residual NeuralEngine` (`< 140 ns`)** to maintain session continuity across heterogeneous transit middleboxes, Split-TCP PEPs, and asymmetric ECMP routes.
 2. **Active Transport Hijack & Zero-FP Scanner Mitigation (`H1–H24`)**, neutralizing forged control segments (`TCP RST`, `TCP FIN`), cleartext transit `Fatal TLS Alert` tampering (`H21`), silent transit rogue redirects (`ACK > SND.NXT`, `H16`), artificial `TCP Window` throttling (`H15`), bounded-TTL decoy overreach (`H14`), stateless raw-SYN scanners (`masscan`/`zmap` & `64->128` cloud bots, `H13`), synthetic SYN option/window/OS-contradiction probes (`H19`, `H20`, `H22`, `H23`), and undersized QUIC Initial floods (`H24`).
 3. **Conflict-Free Dual-Loop Self-Learning & Online `Int8` Retraining**: sub-millisecond autonomous kernel reflex (`reflex-state.json`) across `/24` & `/48` subnets paired with **ClickHouse Native TCP (`:9000`)** analytics (`hourly_strategy_rollup`), **`HMM + Viterbi`** 6-state carrier transit regime & `change-point` decoding, a **3-Level Cross-ASN Weighted Ensemble Playbook**, and scheduled 15-minute online `Int8` model retraining audited by an Adversarial `ETC` Mimicry Discriminator.
 
@@ -33,7 +33,7 @@ flowchart LR
     Transit["Public Transit Path (Middleboxes / PEPs / Scanners)"]
     Nft["nftables: table ip/ip6 frontier"]
     FastPath["Kernel Fast-Path (ct mark 0x40000)"]
-    NFQ["Frontier Engine (NFQUEUE 200 + SOCK_RAW · 24 Profiles + Int8 ML)"]
+    NFQ["Frontier Engine (NFQUEUE 200 + SOCK_RAW · 32 Profiles + Int8 ML)"]
     HAP["HAProxy 3.2 (L4 SNI + L7 SSL H2 / RFC 8441 + QUIC)"]
     Spool["Sealed Spool seg-*.jsonl & dec-*.jsonl"]
     Analytics["frontier-analytics (:9910 · HWM + Viterbi + Int8 Trainer)"]
@@ -63,16 +63,16 @@ flowchart LR
 | :--- | :--- | :--- |
 | `prerouting_raw` (`prerouting`) | `raw (-300)` | Drops blocked hosts/subnets (`@ban_ips`, `@ban_cidrs`) and rate-limits `SYN` bursts (`@syn_meter`: `300/min`, `burst 60`) **before** `conntrack` state allocation. |
 | `output_predefrag` (`output`) | `-401` | Matches outbound `SOCK_RAW` segments carrying `fwmark = 0x40000000` **before kernel IP defragmentation** and marks them `notrack` to prevent re-entry loops and `conntrack` collisions. |
-| `input_mangle` / `output_mangle` / `forward_mangle` | `mangle (-150)` | Bypasses trusted VPN tunnels (`wg*`, `tailscale*`, `10.0.0.0/8`, `100.64.0.0/10`, `172.28.0.0/16`) and pure `ACK` packets of verified flows (`ct mark & 0x40000 != 0`), enforces the `ct packets >= 448` ceiling for `128K Boost`, and steers handshakes plus **all `FIN/SYN/RST` control packets** into `NFQUEUE 200`. |
+| `input_mangle` / `output_mangle` / `forward_mangle` | `mangle (-150)` | Bypasses trusted VPN tunnels (`wg*`, `tailscale*`, `10.0.0.0/8`, `100.64.0.0/10`, `172.28.0.0/16`) and pure `ACK` packets of verified fast-path flows (`ct mark & 0x40000 != 0`), supervises long-lived (`10+ min`) sessions via zero-copy coasting + dynamic re-morph pulses when `long_session_drift_enabled: true` (or enforces `ct packets >= 448` when disabled), and steers handshakes plus **all `FIN/SYN/RST` control packets** into `NFQUEUE 200`. |
 | `*_post` (`input` / `output` / `forward`) | `-149` | Persists the fast-path bit in `conntrack` via bitwise OR (`ct mark set ct mark \| 0x40000`) without clobbering adjacent host routing marks. |
 
 ---
 
-## 2. 24 L3/L4 Traffic Shaping Profiles (`S1–S12` + 4 Anchors + 8 Generative 4-Phase Hybrids), `Int8 ML` & Causal Escalation DAG
+## 2. 32 L3/L4 Traffic Shaping Profiles (`S1–S12` + 4 Anchors + 16 Generative 4-Phase Hybrids), Dynamic Long-Session Drift, `Int8 ML` & Causal Escalation DAG
 
-![Frontier v1.3.2 Online Int8 NeuralEngine & 8-Slot Hybrid Synthesis](docs/assets/arch-02-ml-neural-engine.png)
+![Frontier Online Int8 NeuralEngine & Generative Hybrid Synthesis](docs/assets/arch-02-ml-neural-engine.png)
 
-`src/polymorph.rs` implements 12 orthogonal base profiles (`S1–S12`) and decomposes transport shaping into 4 independent protocol phases (`HybridProfile(u32)`: `Phase I Inbound SYN+ACK/ClientHello`, `Phase II ServerHello + CCS`, `Phase III Decoy/Control`, `Phase IV Post-Handshake 24..128 KiB Burst`) yielding `4` topological static anchors (`hybrid_pep_morph`, `hybrid_ix_guillotine`, `hybrid_bng_wide_psd`, `hybrid_pep_psd`) plus `8` dynamically evolved **Generative 4-Phase Hybrids (`gen_<p1>_<p2>_<d>_<p4>`)** governed by Champion/Challenger Wilson-LCB elitism, lossless **`PsdHistogramMorph` (`psd`)** trimodal CDN/HTTP-2 packet-size distribution shaping, **`InorderJitterMorph` (`ijm`)** strictly ascending `TCP SEQ` prime-length morphing, dual-plane **Temporal Drift** (inter-flow Weyl drift + intra-flow `16 KiB` epoch rotation), and per-socket `MicroKnobs(u64)` scored in `< 120 ns` by `src/neural.rs` (`Int8 Residual MLP`, 4-bank lock-free atomic `seqlock`, `0` `unsafe`, `0` heap allocations):
+`src/polymorph.rs` implements 12 orthogonal base profiles (`S1–S12`) and decomposes transport shaping into 4 independent protocol phases (`HybridProfile(u32)`: `Phase I Inbound SYN+ACK/ClientHello`, `Phase II ServerHello + CCS`, `Phase III Decoy/Control`, `Phase IV Post-Handshake Burst & Dynamic Drift`) yielding `4` topological static anchors (`hybrid_pep_morph`, `hybrid_ix_guillotine`, `hybrid_bng_wide_psd`, `hybrid_pep_psd`) plus `16` dynamically evolved **Generative 4-Phase Hybrids (`gen_<p1>_<p2>_<d>_<p4>`)** governed by Champion/Challenger Wilson-LCB elitism, lossless **`PsdHistogramMorph` (`psd`)** trimodal CDN/HTTP-2 packet-size distribution shaping, **`InorderJitterMorph` (`ijm`)** strictly ascending `TCP SEQ` prime-length morphing, **Dynamic Aperiodic Long-Session Drift** (inter-flow Weyl drift + non-stationary `9..42 KiB` / `4.2..26.8 s` epoch shifts + `ActiveMorph <-> Coasting` re-morphing pulses across `10+ min` tunnels), lossless multi-segment post-quantum `ClientHello` tail continuation (`32 B` stack stitch for `ALPN h2` / `TLS ECH` / `JA4`), and per-socket `MicroKnobs(u64)` scored in `< 140 ns` by `src/neural.rs` (`Int8 Residual MLP`, `38` outputs, 4-bank lock-free atomic `seqlock`, `0` `unsafe`, `0` heap allocations):
 - **Foundational Out-of-Order & SACK Profiles (`S1–S4`)**: `single_hole`, `disorder_reverse`, `dual_hole`, `multi_slice`.
 - **Structural TLS Record & Timing Profiles (`S5–S8`)**:
   - `S5: record_guillotine` — splits coalesced `ServerHello + CCS + EncryptedExtensions + Certificate` flights strictly along every `5 B` TLS Record header in an interleaved order;
@@ -129,7 +129,7 @@ Frontier cleanly separates fast local subnet reflex from long-horizon cross-carr
 
 ---
 
-## 5. Quality, Security & Test Coverage Audit (`v1.3.2`)
+## 5. Quality, Security & Test Coverage Audit (`v1.4.0`)
 
 - **Formatting & Strict Clippy (`-D warnings`)**: **`0` warnings** across all four Rust crates (`frontier`, `frontier-analytics`, `frontier-web`, `frontier-mcp`), validated `node --check static/app.js`, 100% `EN`/`RU` i18n key parity, 4-tier RBAC (`admin` / `editor` / `viewer` / `none`) + SSRF/PROXY/OIDC hardening, MCP progressive IP lockout (`HTTP 429` + `Retry-After`) + 9 deep forensic tools, Generative 4-Phase Hybrids + Lossless `PSD` Shaping + Cross-ASN Correlation + Adversarial Simulation, and valid Grafana dashboard JSON schema.
 - **Hot-Path Zero-Alloc Benchmark (`tests/zero_alloc_and_perf.rs`, `--release`)**: strictly **`0` heap allocations** on the packet processing path.

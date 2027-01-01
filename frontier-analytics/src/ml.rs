@@ -13,7 +13,7 @@ use crate::viterbi::regime_index_from_name;
 pub const NEURAL_FEATURES: usize = 16;
 pub const NEURAL_HIDDEN: usize = 24;
 pub const NEURAL_KNOB_OUTPUTS: usize = 6;
-pub const NEURAL_TOTAL_OUTPUTS: usize = NUM_PROFILES + NEURAL_KNOB_OUTPUTS; // 24 + 6 = 30
+pub const NEURAL_TOTAL_OUTPUTS: usize = NUM_PROFILES + NEURAL_KNOB_OUTPUTS; // 32 + 6 = 38
 
 const STRUCTURAL_MIMICRY_PRIORS: [u8; NUM_PROFILES] = [
     68, // 0: single_hole
@@ -40,6 +40,14 @@ const STRUCTURAL_MIMICRY_PRIORS: [u8; NUM_PROFILES] = [
     94, // 21: gen_wc_cg_fp_jm (evolved slot #6)
     96, // 22: gen_jm_dr_fp_psd (evolved slot #7, High-Entropy)
     93, // 23: gen_wc_ir_fp_ijm (evolved slot #8, PEP-compatible)
+    97, // 24: gen_rg_pc_fp_psd (evolved slot #9)
+    97, // 25: gen_ms_cg_fp_psd (evolved slot #10)
+    97, // 26: gen_cg_pc_bt_psd (evolved slot #11, TSopt-free)
+    97, // 27: gen_ms_rg_nd_psd (evolved slot #12, Short-IX & TSopt-free)
+    96, // 28: gen_pc_jm_nd_psd (evolved slot #13, Short-IX & TSopt-free)
+    96, // 29: gen_dr_rg_fp_psd (evolved slot #14, High-Entropy)
+    95, // 30: gen_wc_ir_fp_psd (evolved slot #15, PEP-compatible)
+    96, // 31: gen_wc_ir_nd_psd (evolved slot #16, PEP & TSopt-free)
 ];
 
 fn deserialize_generative_slots_u32<'de, D>(
@@ -126,23 +134,24 @@ impl QuantizedModelBundle {
 
         let base_priors: [i16; NUM_PROFILES] = [
             -20, 10, -10, 24, 38, 30, 34, 22, 24, 26, 36, 28, 35, 36, 37, 36, 37, 36, 36, 36, 36,
-            36, 36, 35,
+            36, 36, 35, 36, 36, 36, 36, 36, 36, 35, 35,
         ];
         b_out[..NUM_PROFILES].copy_from_slice(&base_priors);
 
-        for &paws_idx in &[6usize, 16, 17, 21, 22, 23] {
+        for &paws_idx in &[6usize, 16, 17, 21, 22, 23, 24, 25, 29, 30] {
             w_lin[paws_idx][1] = 26;
         }
-        for &pep_idx in &[11usize, 12, 15, 23] {
+        for &pep_idx in &[11usize, 12, 15, 23, 30, 31] {
             w_lin[pep_idx][3] = 24;
             w_lin[pep_idx][13] = 44;
         }
-        for &ix_idx in &[8usize, 13] {
+        for &ix_idx in &[8usize, 13, 20, 27, 28] {
             w_lin[ix_idx][4] = 26;
             w_lin[ix_idx][15] = 40;
         }
         for &morph_idx in &[
-            4usize, 5, 10, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
+            4usize, 5, 10, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29,
+            30, 31,
         ] {
             w_lin[morph_idx][10] = 14;
             w_lin[morph_idx][14] = 24;
@@ -154,6 +163,8 @@ impl QuantizedModelBundle {
         w_out[14][0] = 26;
         w_out[15][0] = 16;
         w_out[20][0] = 22;
+        w_out[27][0] = 22;
+        w_out[28][0] = 20;
         w_out[8][0] = 18;
         w_out[6][0] = -20;
 
@@ -162,30 +173,33 @@ impl QuantizedModelBundle {
         w_hid[1][13] = 28;
         w_out[12][1] = 30;
         w_out[15][1] = 30;
+        w_out[30][1] = 24;
+        w_out[31][1] = 26;
         w_out[11][1] = 24;
         w_out[0][1] = -28;
 
         w_hid[2][1] = 24;
         w_hid[2][10] = 24;
         w_hid[2][14] = 24;
-        for &g_idx in &[14usize, 15, 16, 17, 18, 19, 20, 21, 22, 23] {
+        for &g_idx in &[
+            14usize, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+        ] {
             w_out[g_idx][2] = 18;
         }
         w_out[10][2] = 18;
 
         w_hid[3][1] = 24;
         w_hid[3][12] = 28;
-        w_out[16][3] = 18;
-        w_out[17][3] = 18;
+        for &inj_idx in &[16usize, 17, 21, 22, 23, 24, 25, 29, 30] {
+            w_out[inj_idx][3] = 18;
+        }
         w_out[21][3] = 22;
-        w_out[22][3] = 18;
-        w_out[23][3] = 18;
 
         w_hid[4][1] = -28;
         w_hid[4][10] = 28;
-        w_out[18][4] = 24;
-        w_out[19][4] = 24;
-        w_out[20][4] = 22;
+        for &nots_idx in &[18usize, 19, 20, 26, 27, 28, 31] {
+            w_out[nots_idx][4] = 22;
+        }
         w_out[14][4] = 22;
         w_out[13][4] = 18;
 
@@ -456,14 +470,102 @@ pub fn synthesize_generative_hybrids(
         post_hs: if freeze_fails >= 4 { 13 } else { 12 },
     };
 
+    // Slot 24: Niche 1C — Structural Guillotine + Checkerboard PAWS + PSD Challenger
+    let s24_p1 = pick_distinct(&[4, 9, 5], s16_p1, &score_p1);
+    let s24_p2 = pick_distinct(&[5, 4, 9], s16_p2, &score_p2);
+    let slot24 = ParsedHybrid4Phase {
+        inbound: s24_p1,
+        server_hello: s24_p2,
+        decoy: 2,
+        post_hs: 13,
+    };
+
+    // Slot 25: Niche 1D — Multi-Slice + ACK-Gated PAWS + PSD Challenger
+    let s25_p1 = pick_distinct(&[3, 5, 4], s17_p1, &score_p1);
+    let s25_p2 = pick_distinct(&[9, 4, 10], s24_p2, &score_p2);
+    let slot25 = ParsedHybrid4Phase {
+        inbound: s25_p1,
+        server_hello: s25_p2,
+        decoy: 2,
+        post_hs: 13,
+    };
+
+    // Slot 26: Niche 2C — Wide-Gate Windows / No-TSopt #3 (`BoundedTtl` or `Disabled`) + PSD
+    let s26_p1_raw = pick_distinct(&[9, 4, 3], s18_p1, &score_p1);
+    let s26_p2 = pick_distinct(&[5, 10, 3], s18_p2, &score_p2);
+    let s26_p1 = if s18_dec == 0 && s26_p1_raw == 9 && s26_p2 == 4 {
+        4
+    } else {
+        s26_p1_raw
+    };
+    let slot26 = ParsedHybrid4Phase {
+        inbound: s26_p1,
+        server_hello: s26_p2,
+        decoy: s18_dec,
+        post_hs: 13,
+    };
+
+    // Slot 27: Niche 3B — Zero-Decoy (`nd`) Multi-Slice + Structural Guillotine + PSD (Short-IX #2)
+    let s27_p1 = pick_distinct(&[3, 4, 10], s20_p1, &score_p1);
+    let s27_p2 = pick_best(&[4, 5, 10], &score_p2);
+    let slot27 = ParsedHybrid4Phase {
+        inbound: s27_p1,
+        server_hello: s27_p2,
+        decoy: 0,
+        post_hs: 13,
+    };
+
+    // Slot 28: Niche 3C — Zero-Decoy (`nd`) Checkerboard + Prime-Morph + PSD (Short-IX #3)
+    let s28_p1 = pick_distinct(&[5, 10, 3], s27_p1, &score_p1);
+    let s28_p2 = pick_distinct(&[10, 5, 3], s27_p2, &score_p2);
+    let slot28 = ParsedHybrid4Phase {
+        inbound: s28_p1,
+        server_hello: s28_p2,
+        decoy: 0,
+        post_hs: 13,
+    };
+
+    // Slot 29: Niche 4C — DisorderReverse + Guillotine PAWS + PSD High-Entropy Challenger
+    let s29_p1 = pick_distinct(&[1, 10, 3], s22_p1, &score_p1);
+    let s29_p2 = pick_distinct(&[4, 9, 10], s22_p2, &score_p2);
+    let slot29 = ParsedHybrid4Phase {
+        inbound: s29_p1,
+        server_hello: s29_p2,
+        decoy: 2,
+        post_hs: 13,
+    };
+
+    // Slot 30: Niche 5B — PEP-Compatible Strict In-Order PAWS + PSD (`fp + psd`)
+    let s30_p1 = if narrow_elevated {
+        11
+    } else {
+        pick_best(&[7, 11], &score_p1)
+    };
+    let slot30 = ParsedHybrid4Phase {
+        inbound: s30_p1,
+        server_hello: 11,
+        decoy: 2,
+        post_hs: 13,
+    };
+
+    // Slot 31: Niche 5C — PEP-Compatible Zero-Decoy / No-TSopt Strict In-Order + PSD (`nd + psd/ijm`)
+    // Uses `inbound = 7` (`WindowCascade`) so it never collides with Anchor #1 (`11,11,0,12`) or Anchor #4 (`11,11,0,13`).
+    let slot31 = ParsedHybrid4Phase {
+        inbound: 7,
+        server_hello: 11,
+        decoy: 0,
+        post_hs: if narrow_elevated { 12 } else { 13 },
+    };
+
     let mut tuples = [
-        slot16, slot17, slot18, slot19, slot20, slot21, slot22, slot23,
+        slot16, slot17, slot18, slot19, slot20, slot21, slot22, slot23, slot24, slot25, slot26,
+        slot27, slot28, slot29, slot30, slot31,
     ];
 
-    // Champion / Challenger Elitism: if an incumbent live `gen_*` formula matching slot #0 (Niche 1A `fp+psd`)
-    // or slot #2 (Niche 2A `bt/nd+psd`) already proved itself with >= 10 clean handshakes and 0 failures
-    // in the post-change-point window and beats the challenger's factorized score, preserve the proven Champion!
-    for &(slot_k, req_dec) in &[(0usize, 2u8), (2usize, s18_dec)] {
+    // Champion / Challenger Elitism: if an incumbent live `gen_*` formula matching a niche leader
+    // already proved itself with >= 10 clean handshakes and 0 failures in the post-change-point window
+    // and beats the challenger's factorized score, preserve the proven Champion!
+    for &(slot_k, req_dec) in &[(0usize, 2u8), (2usize, s18_dec), (4usize, 0u8)] {
         let chall = tuples[slot_k];
         let chall_score = (score_p1(chall.inbound) + score_p2(chall.server_hello)) * 0.5;
         let mut best_incumbent: Option<(ParsedHybrid4Phase, f64)> = None;
@@ -494,8 +596,8 @@ pub fn synthesize_generative_hybrids(
         }
     }
 
-    // Enforce strict 8-slot pairwise uniqueness & non-collision with the 4 static anchors:
-    const FALLBACK_PHASE_PAIRS: [(usize, usize); 12] = [
+    // Enforce strict 16-slot pairwise uniqueness & non-collision with the 4 static anchors:
+    const FALLBACK_PHASE_PAIRS: [(usize, usize); 24] = [
         (9, 4),
         (5, 9),
         (3, 4),
@@ -504,10 +606,22 @@ pub fn synthesize_generative_hybrids(
         (7, 9),
         (10, 1),
         (7, 11),
+        (4, 5),
+        (3, 9),
+        (1, 4),
+        (11, 11),
         (10, 4),
         (3, 5),
         (7, 5),
         (1, 10),
+        (4, 9),
+        (5, 4),
+        (9, 10),
+        (3, 10),
+        (10, 5),
+        (9, 11),
+        (5, 11),
+        (3, 11),
     ];
     for k in 0..NUM_GEN_SLOTS {
         let collides = |cand: ParsedHybrid4Phase,
@@ -1118,8 +1232,8 @@ mod tests {
             default_generative_slots_u32, parse_hybrid_4phase, profile_index_from_name,
         };
 
-        // 1. All 24 profiles roundtrip through `parse_hybrid_4phase`, `pack_u32`/`from_packed_u32`, `format_slug`, and `profile_index_from_name`
-        assert_eq!(ALL_PROFILES.len(), 24);
+        // 1. All 32 profiles roundtrip through `parse_hybrid_4phase`, `pack_u32`/`from_packed_u32`, `format_slug`, and `profile_index_from_name`
+        assert_eq!(ALL_PROFILES.len(), 32);
         for (idx, &name) in ALL_PROFILES.iter().enumerate() {
             assert_eq!(profile_index_from_name(name), Some(idx));
             let parsed = parse_hybrid_4phase(name).expect("parse 4-phase profile");
@@ -1189,14 +1303,14 @@ mod tests {
             });
         }
         let (_, names_elitism) = synthesize_generative_hybrids(&elitism_events);
-        assert_eq!(names_elitism.len(), 8);
+        assert_eq!(names_elitism.len(), 16);
         assert_eq!(
             names_elitism
                 .iter()
                 .collect::<std::collections::HashSet<_>>()
                 .len(),
-            8,
-            "all 8 generative slots must be strictly pairwise unique: {names_elitism:?}"
+            16,
+            "all 16 generative slots must be strictly pairwise unique: {names_elitism:?}"
         );
         assert!(
             names_elitism.iter().any(|s| s == "gen_wc_rg_fp_psd"),
@@ -1239,8 +1353,8 @@ mod tests {
                 .iter()
                 .collect::<std::collections::HashSet<_>>()
                 .len(),
-            8,
-            "all 8 generative slots must remain pairwise distinct under freeze_fails>=3: {names_skew:?}"
+            16,
+            "all 16 generative slots must remain pairwise distinct under freeze_fails>=3: {names_skew:?}"
         );
 
         // 4. `resolve_live_wave_profile` maps all 8 generative niches & Playbook companion rings cover PEP/Short-IX/ETC anchors

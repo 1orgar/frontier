@@ -5,9 +5,10 @@ use serde::{Deserialize, Serialize};
 pub const NUM_STRATEGIES: usize = 12;
 pub const NUM_ANCHORS: usize = 4;
 pub const FIRST_GEN_SLOT: usize = NUM_STRATEGIES + NUM_ANCHORS; // 16
-pub const NUM_GEN_SLOTS: usize = 8;
-pub const NUM_HYBRIDS: usize = NUM_ANCHORS + NUM_GEN_SLOTS; // 12 (4 anchors + 8 generative slots)
-pub const NUM_PROFILES: usize = NUM_STRATEGIES + NUM_HYBRIDS; // 24
+pub const NUM_GEN_SLOTS: usize = 16;
+pub const NUM_HYBRIDS: usize = NUM_ANCHORS + NUM_GEN_SLOTS; // 20 (4 anchors + 16 generative slots)
+pub const NUM_PROFILES: usize = NUM_STRATEGIES + NUM_HYBRIDS; // 32
+pub const MAX_ENSEMBLE_SLOTS: usize = 5;
 pub const ALL_STRATEGIES_MASK: u16 = 0x0FFF;
 pub const ANTI_FREEZE_MASK: u16 = 0x0FF8;
 
@@ -51,6 +52,14 @@ pub const ALL_PROFILES: [&str; NUM_PROFILES] = [
     "gen_wc_cg_fp_jm",
     "gen_jm_dr_fp_psd",
     "gen_wc_ir_fp_ijm",
+    "gen_rg_pc_fp_psd",
+    "gen_ms_cg_fp_psd",
+    "gen_cg_pc_bt_psd",
+    "gen_ms_rg_nd_psd",
+    "gen_pc_jm_nd_psd",
+    "gen_dr_rg_fp_psd",
+    "gen_wc_ir_fp_psd",
+    "gen_wc_ir_nd_psd",
 ];
 
 pub const STRATEGY_SHORT_CODES: [&str; NUM_STRATEGIES] = [
@@ -274,7 +283,13 @@ pub fn profile_index_from_name(name: &str) -> Option<usize> {
             Some(15)
         }
     } else if parsed.server_hello == 11 {
-        Some(23)
+        if parsed.decoy == 1 {
+            Some(31)
+        } else if parsed.post_hs >= 13 {
+            Some(30)
+        } else {
+            Some(23)
+        }
     } else if parsed.decoy == 0 {
         if parsed.inbound == 9 {
             if parsed.server_hello == 4 {
@@ -282,17 +297,29 @@ pub fn profile_index_from_name(name: &str) -> Option<usize> {
             } else {
                 Some(20)
             }
+        } else if parsed.inbound == 3 {
+            Some(27)
+        } else if parsed.inbound == 5 {
+            Some(28)
         } else {
             Some(13)
         }
     } else if parsed.decoy == 1 {
-        if parsed.server_hello == 10 {
+        if parsed.inbound == 9 {
+            Some(26)
+        } else if parsed.server_hello == 10 {
             Some(19)
         } else {
             Some(18)
         }
     } else if parsed.inbound == 9 {
         Some(16)
+    } else if parsed.inbound == 4 {
+        Some(24)
+    } else if parsed.inbound == 3 {
+        Some(25)
+    } else if parsed.inbound == 1 {
+        Some(29)
     } else if parsed.inbound == 5 {
         Some(17)
     } else if parsed.inbound == 10 || parsed.server_hello == 1 {
@@ -823,6 +850,48 @@ pub fn choose_timeline_step_ms(from_ms: Option<u64>, to_ms: Option<u64>) -> u64 
 pub struct EnsembleSlot {
     pub profile: String,
     pub weight_pct: u8,
+}
+
+/// Proportionally rescales `1..=MAX_ENSEMBLE_SLOTS` ensemble weights so their exact sum equals `budget_pct`
+/// while preserving every member at `>= 5%` share.
+pub fn rescale_ensemble_to_budget(slots: &mut [EnsembleSlot], budget_pct: u8) {
+    if slots.is_empty() {
+        return;
+    }
+    if slots.len() == 1 {
+        slots[0].weight_pct = budget_pct;
+        return;
+    }
+    let min_each: u16 = if (slots.len() as u16) * 5 <= budget_pct as u16 {
+        5
+    } else {
+        1
+    };
+    let raw_sum: u32 = slots.iter().map(|s| s.weight_pct.max(1) as u32).sum();
+    let mut assigned: i32 = 0;
+    for s in slots.iter_mut() {
+        let scaled = (((s.weight_pct.max(1) as u32) * (budget_pct as u32) + (raw_sum / 2))
+            / raw_sum)
+            .max(min_each as u32) as u8;
+        s.weight_pct = scaled;
+        assigned += scaled as i32;
+    }
+    let mut diff = (budget_pct as i32) - assigned;
+    if diff > 0 {
+        slots[0].weight_pct = slots[0].weight_pct.saturating_add(diff as u8);
+    } else if diff < 0 {
+        for s in slots.iter_mut() {
+            if diff == 0 {
+                break;
+            }
+            let removable = s.weight_pct.saturating_sub(min_each as u8) as i32;
+            if removable > 0 {
+                let take = removable.min(-diff);
+                s.weight_pct -= take as u8;
+                diff += take;
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

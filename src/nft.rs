@@ -77,6 +77,9 @@ fn render_family_table(
     let bypass_flag = if cfg.nfqueue.fail_open { " bypass" } else { "" };
     let fwmark = cfg.nfqueue.fwmark;
     let ct_mark = cfg.nfqueue.ct_bypass_mark;
+    let keep_long_session_queue = cfg.desync.long_session_drift_enabled
+        && cfg.desync.outbound_shaping_bytes > 0
+        && cfg.desync.outbound_shaping_packets > 0;
     let min_shaping_ceiling =
         if cfg.desync.outbound_shaping_bytes > 0 && cfg.desync.outbound_shaping_packets > 0 {
             // Account for 128 KiB boost (`96` outbound packets) + bidirectional H2/WS ACKs
@@ -204,9 +207,17 @@ fn render_family_table(
     let udp_ceiling = cfg.quic.packet_ceiling.max(8);
     let _ = writeln!(
         s,
-        "        tcp flags & (fin | syn | rst | ack) == ack ct mark & {ct_mark:#x} != 0 accept\n\
-         \x20       tcp flags & (fin | syn | rst) == 0 ct packets >= {ceiling} accept\n\
-         \x20       meta mark & {fwmark:#x} == 0 {addr_kw} daddr {{ {ips_set} }} tcp dport {{ {ports_set} }} queue num {qnum}{bypass_flag}\n\
+        "        tcp flags & (fin | syn | rst | ack) == ack ct mark & {ct_mark:#x} != 0 accept"
+    );
+    if !keep_long_session_queue {
+        let _ = writeln!(
+            s,
+            "        tcp flags & (fin | syn | rst) == 0 ct packets >= {ceiling} accept"
+        );
+    }
+    let _ = writeln!(
+        s,
+        "        meta mark & {fwmark:#x} == 0 {addr_kw} daddr {{ {ips_set} }} tcp dport {{ {ports_set} }} queue num {qnum}{bypass_flag}\n\
          \x20       meta mark & {fwmark:#x} == 0 {addr_kw} saddr {{ {ips_set} }} tcp sport {{ {ports_set} }} queue num {qnum}{bypass_flag}"
     );
     match cfg.quic.mode {
@@ -258,9 +269,17 @@ fn render_family_table(
         }
         let _ = writeln!(
             s,
-            "        tcp flags & (fin | syn | rst | ack) == ack ct mark & {ct_mark:#x} != 0 accept\n\
-             \x20       tcp flags & (fin | syn | rst) == 0 ct packets >= {ceiling} accept\n\
-             \x20       meta mark & {fwmark:#x} == 0 {addr_kw} daddr {{ {ips_set} }} tcp dport {{ {ports_set} }} queue num {qnum}{bypass_flag}"
+            "        tcp flags & (fin | syn | rst | ack) == ack ct mark & {ct_mark:#x} != 0 accept"
+        );
+        if !keep_long_session_queue {
+            let _ = writeln!(
+                s,
+                "        tcp flags & (fin | syn | rst) == 0 ct packets >= {ceiling} accept"
+            );
+        }
+        let _ = writeln!(
+            s,
+            "        meta mark & {fwmark:#x} == 0 {addr_kw} daddr {{ {ips_set} }} tcp dport {{ {ports_set} }} queue num {qnum}{bypass_flag}"
         );
         match cfg.quic.mode {
             QuicMode::Protect => {
@@ -301,9 +320,17 @@ fn render_family_table(
         }
         let _ = writeln!(
             s,
-            "        tcp flags & (fin | syn | rst | ack) == ack ct mark & {ct_mark:#x} != 0 accept\n\
-             \x20       tcp flags & (fin | syn | rst) == 0 ct packets >= {ceiling} accept\n\
-             \x20       meta mark & {fwmark:#x} == 0 {addr_kw} saddr {{ {ips_set} }} tcp sport {{ {ports_set} }} queue num {qnum}{bypass_flag}"
+            "        tcp flags & (fin | syn | rst | ack) == ack ct mark & {ct_mark:#x} != 0 accept"
+        );
+        if !keep_long_session_queue {
+            let _ = writeln!(
+                s,
+                "        tcp flags & (fin | syn | rst) == 0 ct packets >= {ceiling} accept"
+            );
+        }
+        let _ = writeln!(
+            s,
+            "        meta mark & {fwmark:#x} == 0 {addr_kw} saddr {{ {ips_set} }} tcp sport {{ {ports_set} }} queue num {qnum}{bypass_flag}"
         );
         if cfg.quic.mode == QuicMode::Protect {
             let _ = writeln!(

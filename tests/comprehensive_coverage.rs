@@ -152,7 +152,7 @@ fn test_engine_all_branches_probers_stalls_blackholes_and_safety_valve() {
     );
     assert_eq!(
         engine.process_packet(&mut unknown_srv_data, &mut scratch, 15, |_, _| true),
-        NfVerdict::Accept
+        NfVerdict::AcceptWithMark { mark: 0x40000 }
     );
 
     // 5. Unknown inbound packet -> Accept
@@ -604,6 +604,7 @@ fn test_config_formats_validation_errors_and_all_patch_fields() {
         outbound_shaping_bytes: Some(65_536),
         outbound_shaping_packets: Some(48),
         outbound_split_min_payload: Some(160),
+        long_session_drift_enabled: Some(false),
         clamped_ack_window: Some(3),
         clamped_ack_window_min: Some(1),
         clamped_ack_window_max: Some(5),

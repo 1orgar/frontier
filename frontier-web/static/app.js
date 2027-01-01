@@ -78,7 +78,7 @@
     "ov.th_hs": "Рукопожатий",
     "ov.th_last": "Последняя активность",
     "ov.sni_empty": "Ожидание TLS-рукопожатий...",
-    "ov.s4_title": "24 профиля L3/L4-шейпинга (12 базовых + 12 гибридов) и 24 детектора",
+    "ov.s4_title": "32 профиля L3/L4-шейпинга (12 базовых + 20 гибридов) и 24 детектора",
     "ov.strat_matrix": "Матрица базовых и 4-фазных гибридных профилей",
     "ov.ucb1_dist": "Ансамбли + Int8 ML + Каузальный DAG",
     "ov.anom_title": "Детекторы транспортных аномалий и спуфинга",
@@ -182,6 +182,7 @@
     "cfg.lbl_hend": "Hole End (Б)",
     "cfg.lbl_wsb": "Шейпинг исходящего залпа (Б, 0=выкл)",
     "cfg.lbl_wsp": "Лимит пакетов шейпинга",
+    "cfg.chk_lsdrift": "Динамический дрейф эпох на 10+ мин сессиях (<code>long_session_drift_enabled</code>)",
     "cfg.sec_sni": "Маршрутизация доменов TLS SNI",
     "cfg.sec_for": "Форензика и ротация сегментов (seg / dec)",
     "cfg.lbl_fdisk": "Квота архива на диске (МБ)",
@@ -212,7 +213,7 @@
     "an.kpi_spool": "Локальный буфер ядра",
     "an.kpi_pb_mode": "Режим Playbook ↗",
     "an.tab_exp": "Срез и Дашборд",
-    "an.tab_exp_sub": "Фильтры ClickHouse, таймлайн и 24 профиля",
+    "an.tab_exp_sub": "Фильтры ClickHouse, таймлайн и 32 профиля",
     "an.tab_pb": "Playbook стратегий",
     "an.tab_pb_sub": "3-уровневый Cross-ASN Warm-Start, BGP & пины",
     "an.tab_pass": "Паспорта и журнал dec",
@@ -224,7 +225,7 @@
     "an.q_frz": "🧊 Заморозки 16–24 КиБ (H7)",
     "an.q_rst": "⚡ Инжекции RST / FIN",
     "an.q_h14": "🧬 Детекторы H14–H18 (TTL/rwnd/ACK)",
-    "an.q_cmp": "🏆 Сравнение 24 профилей",
+    "an.q_cmp": "🏆 Сравнение 32 профилей",
     "an.q_scan": "🤖 Внешние сканеры (:443)",
     "an.period": "Период:",
     "an.p1h": "1 ЧАС",
@@ -242,7 +243,7 @@
     "an.f_os": "Клиентская ОС (TCP SYN)",
     "an.opt_all_os": "Все ОС",
     "an.f_strat": "Профиль шейпинга",
-    "an.opt_all_strat": "Все 24 профиля (12 базовых + 4 якоря + 8 генеративных)",
+    "an.opt_all_strat": "Все 32 профиля (12 базовых + 4 якоря + 16 генеративных)",
     "an.f_scope": "Срез событий",
     "an.sc_clients": "Клиентские сессии (без внешних сканеров)",
     "an.sc_all": "Все события (клиенты + сканеры)",
@@ -263,7 +264,7 @@
     "pb.quic_auto": "QUIC: авто",
     "an.f_grp": "Группировка отчёта",
     "an.gb_asn": "По операторам связи (ASN)",
-    "an.gb_strat": "По 24 профилям шейпинга",
+    "an.gb_strat": "По 32 профилям шейпинга",
     "an.gb_sub": "По клиентским подсетям (/24 и /48)",
     "an.gb_sni": "По целевым доменам (SNI)",
     "an.gb_os": "По клиентским ОС",
@@ -298,8 +299,8 @@
     "an.grp_empty": "Нет данных по выбранному фильтру",
     "an.vit_title": "Декодированные режимы транзита операторов и точки смены политики (HMM + Viterbi)",
     "an.vit_sub": "6-состояний лог-Витерби (поглощает одиночные радиопотери LTE)",
-    "an.pat_title": "Кросс-ASN волны, паттерны и матрица 24 профилей на срезе",
-    "an.mat_title": "Матрица 24 профилей на срезе",
+    "an.pat_title": "Кросс-ASN волны, паттерны и матрица 32 профилей на срезе",
+    "an.mat_title": "Матрица 32 профилей на срезе",
     "an.mat_sub": "Только клиентские рукопожатия",
     "an.th_prof": "Профиль",
     "an.frz_title": "Пороги заморозки (H7) и кластеры ΔTTL",
@@ -326,7 +327,7 @@
     "pb.btn_ml_push": "Обучить и залить Int8 ML",
     "pb.btn_apply": "Применить Playbook во Frontier",
     "pb.ml_kicker1": "Int8 Residual MLP (L1-кэш · < 120 нс)",
-    "pb.ml_sub1": "0 Б аллокаций в пакетном тракте · 24 профиля + 6 MicroKnobs",
+    "pb.ml_sub1": "0 Б аллокаций в пакетном тракте · 32 профиля + 6 MicroKnobs",
     "pb.ml_kicker2": "Adversarial ETC Mimicry Score",
     "pb.ml_sub2": "Естественность статистического профиля и защита от монокультуры",
     "pb.ml_kicker3": "Точки смены Viterbi & Ротации ансамблей",
@@ -1607,6 +1608,7 @@ desync:
   outbound_shaping_bytes: ${d.outbound_shaping_bytes ?? 65536}
   outbound_shaping_packets: ${d.outbound_shaping_packets ?? 48}
   outbound_split_min_payload: ${d.outbound_split_min_payload ?? 160}
+  long_session_drift_enabled: ${d.long_session_drift_enabled !== false}
   outbound_shaping_ttl: "${d.outbound_shaping_ttl || "60s"}"
   clamped_ack_window: ${d.clamped_ack_window ?? 2}
   clamped_ack_window_min: ${d.clamped_ack_window_min ?? 1}
@@ -2028,6 +2030,9 @@ observability:
     $("cfg-hole-end").value = cfg.desync.hole_end ?? 200;
     $("cfg-ws-bytes").value = cfg.desync.outbound_shaping_bytes ?? 65536;
     $("cfg-ws-pkts").value = cfg.desync.outbound_shaping_packets ?? 48;
+    if ($("cfg-long-session-drift")) {
+      $("cfg-long-session-drift").checked = cfg.desync.long_session_drift_enabled !== false;
+    }
 
     $("cfg-sni-domains").value = (cfg.desync.sni_domains || []).join("\n");
     $("cfg-bypass-domains").value = (cfg.desync.bypass_sni_domains || []).join("\n");
@@ -2125,6 +2130,9 @@ observability:
       hole_end: Number($("cfg-hole-end").value),
       outbound_shaping_bytes: Number($("cfg-ws-bytes").value),
       outbound_shaping_packets: Number($("cfg-ws-pkts").value),
+      long_session_drift_enabled: $("cfg-long-session-drift")
+        ? $("cfg-long-session-drift").checked
+        : true,
       sni_domains: parseLines("cfg-sni-domains"),
       bypass_sni_domains: parseLines("cfg-bypass-domains"),
       quic_mode: $("cfg-quic-mode").value,
@@ -2659,7 +2667,7 @@ observability:
     const an = st.anomalies || {};
     const raw = st.raw_injections || {};
 
-    $("hdr-version").textContent = "v" + (hl.version || "1.3.2");
+    $("hdr-version").textContent = "v" + (hl.version || "1.4.0");
     const ramPatched = Boolean(hl.ram_patched);
     const ramCnt = Number(hl.ram_patches_count || 0);
     const ramBadge = $("ram-patch-badge");
@@ -2739,8 +2747,8 @@ observability:
       $("lbl-active-mode").textContent =
         d.config.desync.strategy === "polymorphic"
           ? tr(
-              `Mode: polymorphic · ${enCnt}/12 base + 4 anchors + 8 generative + PSD + Int8 ML`,
-              `Режим: polymorphic · ${enCnt}/12 базовых + 4 якоря + 8 генеративных + PSD + Int8 ML`
+              `Mode: polymorphic · ${enCnt}/12 base + 4 anchors + 16 generative + PSD + Int8 ML`,
+              `Режим: polymorphic · ${enCnt}/12 базовых + 4 якоря + 16 генеративных + PSD + Int8 ML`
             )
           : `${tr("Mode", "Режим")}: ${d.config.desync.strategy}`;
       if (!configLoadedOnce) {

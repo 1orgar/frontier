@@ -12,8 +12,8 @@ use crate::config::{HeuristicsConfig, QuicProfile};
 use crate::neural::{NeuralEngine, SocketContext, ViterbiRegime};
 use crate::packet::TcpOsClass;
 use crate::polymorph::{
-    ALL_STRATEGIES_MASK, ANTI_FREEZE_MASK, ConcreteStrategy, FastRng, HybridProfile, MicroKnobs,
-    MicroKnobsConfig, NUM_PROFILES, NUM_STRATEGIES,
+    ALL_STRATEGIES_MASK, ANTI_FREEZE_MASK, ConcreteStrategy, FastRng, HybridProfile,
+    MAX_ENSEMBLE_SLOTS, MicroKnobs, MicroKnobsConfig, NUM_PROFILES, NUM_STRATEGIES,
 };
 
 const MAX_TRACKED_SUBNETS: usize = 2048;
@@ -499,7 +499,7 @@ fn expand_decision_slot(slot: &CompactDecisionSlot) -> StrategyDecisionRecord {
     }
 }
 
-/// Weighted co-optimal member inside a `PlaybookRule` strategy ensemble (`Top-3 + Canary`).
+/// Weighted co-optimal member inside a `PlaybookRule` strategy ensemble (`Top-5 + Canary`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct EnsembleSlot {
     pub profile: String,
@@ -526,7 +526,7 @@ pub struct PlaybookRule {
     pub allowed_strategies_mask: u16,
     #[serde(default)]
     pub preferred_strategy: Option<String>,
-    /// Weighted co-optimal strategy/hybrid ensemble (`2..=3` members) defeating statistical monoculture & enabling soft-failover.
+    /// Weighted co-optimal strategy/hybrid ensemble (`2..=5` members) defeating statistical monoculture & enabling soft-failover.
     #[serde(default)]
     pub ensemble: Vec<EnsembleSlot>,
     /// Canary exploration budget (`0..=10%`, typically `2%`) refreshing unvetoed profiles in ClickHouse.
@@ -602,8 +602,8 @@ struct CompiledPlaybookRule {
     allowed_mask: u16,
     preferred: Option<ConcreteStrategy>,
     preferred_hybrid: Option<HybridProfile>,
-    ensemble_profiles: [HybridProfile; 3],
-    ensemble_weights: [u8; 3],
+    ensemble_profiles: [HybridProfile; MAX_ENSEMBLE_SLOTS],
+    ensemble_weights: [u8; MAX_ENSEMBLE_SLOTS],
     ensemble_len: u8,
     canary_pct: u8,
     regime: ViterbiRegime,
@@ -1732,10 +1732,10 @@ impl HeuristicsEngine {
             };
             let preferred = preferred_hybrid.map(HybridProfile::primary_strategy);
 
-            let mut ensemble_profiles = [HybridProfile::default(); 3];
-            let mut ensemble_weights = [0u8; 3];
+            let mut ensemble_profiles = [HybridProfile::default(); MAX_ENSEMBLE_SLOTS];
+            let mut ensemble_weights = [0u8; MAX_ENSEMBLE_SLOTS];
             let mut ensemble_len = 0usize;
-            for slot in rule.ensemble.iter().take(3) {
+            for slot in rule.ensemble.iter().take(MAX_ENSEMBLE_SLOTS) {
                 if slot.weight_pct == 0 {
                     continue;
                 }
@@ -2342,7 +2342,7 @@ impl HeuristicsEngine {
             }
         }
 
-        // Tier 2: Weighted Strategy Ensemble (`Top-3 + Canary`) with Soft-Failover, Live Generative Slots & Inter-Flow Temporal Drift
+        // Tier 2: Weighted Strategy Ensemble (`Top-5 + Canary`) with Soft-Failover, Live Generative Slots & Inter-Flow Temporal Drift
         if cfg.enabled
             && cfg.subnet_bandit
             && !local_fresher
@@ -2350,8 +2350,8 @@ impl HeuristicsEngine {
             && rule.ensemble_len > 0
         {
             // Softmax / Boltzmann Canary exploration (`1..=25%`) over physically valid profiles
-            // outside the active Top-3 ensemble (including live evolved generative slots `16..24`!)
-            let count = (rule.ensemble_len as usize).min(3);
+            // outside the active Top-5 ensemble (including live evolved generative slots `16..32`!)
+            let count = (rule.ensemble_len as usize).min(MAX_ENSEMBLE_SLOTS);
             if rule.canary_pct > 0 && ((nonce % 100) as u8) < rule.canary_pct && all_twelve_open {
                 let mut adj_logits = [i32::MIN; NUM_PROFILES];
                 let mut max_logit = i32::MIN;
@@ -2419,8 +2419,8 @@ impl HeuristicsEngine {
             }
 
             // Soft-Failover + 180s Failed-Phase Cooldown + ML Socket Context + Inter-Flow Temporal Drift (`0` heap allocs)
-            const DRIFT_WAVE_PCT: [u32; 3] = [112, 100, 88];
-            let mut eff_w = [0u32; 3];
+            const DRIFT_WAVE_PCT: [u32; MAX_ENSEMBLE_SLOTS] = [115, 108, 100, 92, 85];
+            let mut eff_w = [0u32; MAX_ENSEMBLE_SLOTS];
             let mut strict_non_cd_w = 0u32;
             let mut hybrid_escape_w = 0u32;
             let mut total_w = 0u32;
@@ -2438,7 +2438,7 @@ impl HeuristicsEngine {
                     continue; // Hard physical incompatibility (e.g. PAWS without TSopt or OOO on PEP)
                 }
                 let context_mult = (100 + logit.clamp(-60, 120)) as u32;
-                let wave_mult = DRIFT_WAVE_PCT[((drift_seq as usize) + i) % 3];
+                let wave_mult = DRIFT_WAVE_PCT[((drift_seq as usize) + i) % MAX_ENSEMBLE_SLOTS];
                 let w = (rule.ensemble_weights[i] as u32)
                     .saturating_mul(context_mult)
                     .saturating_mul(wave_mult)
@@ -4525,7 +4525,7 @@ impl HeuristicsEngine {
                     for &hp in rule
                         .ensemble_profiles
                         .iter()
-                        .take((rule.ensemble_len as usize).min(3))
+                        .take((rule.ensemble_len as usize).min(MAX_ENSEMBLE_SLOTS))
                     {
                         if hp.is_hybrid() {
                             item.active_hybrid = Some(hp.to_slug_string());
@@ -5432,6 +5432,77 @@ mod tests {
         assert!(
             seen_digests.len() >= 3,
             "Inter-Flow Temporal Drift must vary MicroKnobs across consecutive flows"
+        );
+    }
+
+    #[test]
+    fn test_top5_weighted_ensemble_playbook_across_32_profile_hybrid_pool() {
+        let h = HeuristicsEngine::new();
+        let neural = NeuralEngine::new();
+        let cfg = HeuristicsConfig::default();
+
+        let pb = StrategyPlaybook {
+            version: 7,
+            generated_unix_ms: 1_798_000_000_000,
+            based_on_dec_hwm: 0,
+            source: "test_top5_v140".into(),
+            global_allowed_mask: 0,
+            global_preferred_strategy: Some("gen_cg_rg_fp_psd".into()),
+            rules: vec![PlaybookRule {
+                cidr: "198.51.100.0/24".into(),
+                preferred_strategy: Some("gen_cg_rg_fp_psd".into()),
+                ensemble: vec![
+                    EnsembleSlot {
+                        profile: "gen_cg_rg_fp_psd".into(),
+                        weight_pct: 26,
+                    },
+                    EnsembleSlot {
+                        profile: "gen_ms_cg_fp_psd".into(),
+                        weight_pct: 22,
+                    },
+                    EnsembleSlot {
+                        profile: "gen_rg_pc_fp_psd".into(),
+                        weight_pct: 20,
+                    },
+                    EnsembleSlot {
+                        profile: "gen_dr_rg_fp_psd".into(),
+                        weight_pct: 18,
+                    },
+                    EnsembleSlot {
+                        profile: "gen_wc_ir_nd_psd".into(),
+                        weight_pct: 14,
+                    },
+                ],
+                sample_count: 120,
+                win_rate_pct: 97.5,
+                ..PlaybookRule::default()
+            }],
+        };
+        h.apply_playbook(pb, false, None).unwrap();
+
+        let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 42));
+        let mut distinct_hybrids = std::collections::HashSet::new();
+        for i in 0..80u64 {
+            let dec = h.recommend_hybrid_route_ctx(
+                ip,
+                TcpOsClass::LinuxAndroid,
+                true,
+                true,
+                54,
+                7,
+                22,
+                true,
+                false,
+                &cfg,
+                ALL_STRATEGIES_MASK,
+                &neural,
+                50_000 + i * 25,
+            );
+            distinct_hybrids.insert(dec.hybrid.to_slug_string());
+        }
+        assert!(
+            distinct_hybrids.len() >= 4,
+            "Top-5 ensemble must distribute flows across >= 4 distinct 32-pool hybrids, got {distinct_hybrids:?}"
         );
     }
 }
