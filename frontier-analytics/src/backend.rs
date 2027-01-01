@@ -1284,12 +1284,10 @@ pub fn evaluate_query_on_slice(
                 }
             }
             GroupByDim::Strategy => {
-                let k = if ev.strategy.is_empty() {
-                    "none".to_string()
-                } else {
-                    ev.strategy.clone()
-                };
-                (k.clone(), k)
+                if ev.strategy.is_empty() {
+                    continue;
+                }
+                (ev.strategy.clone(), ev.strategy.clone())
             }
             GroupByDim::Subnet => (ev.subnet.clone(), ev.subnet.clone()),
             GroupByDim::Sni => {

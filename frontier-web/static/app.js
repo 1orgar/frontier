@@ -1191,7 +1191,10 @@
       activateMainTab("analytics");
       activateAnalyticsSubtab("explorer");
       if ($("an-f-subnet")) $("an-f-subnet").value = sub;
-      if ($("an-f-groupby")) $("an-f-groupby").value = "strategy";
+      if ($("an-f-groupby")) {
+        $("an-f-groupby").value = "strategy";
+        anAutoSwitchedGroupBy = true;
+      }
       executeAnalyticsQuery();
       return;
     }
@@ -3300,7 +3303,12 @@ observability:
     );
   }
 
+  let anAutoSwitchedGroupBy = false;
+
   async function onOpenAnalyticsTab() {
+    if (!lastAnalyticsRes && !anAutoSwitchedGroupBy && $("an-f-groupby")) {
+      $("an-f-groupby").value = "asn";
+    }
     if (!analyticsFacetsLoaded) {
       await Promise.all([loadAnalyticsFacets(false), loadPlaybookBundle(false)]);
       analyticsFacetsLoaded = true;
@@ -3388,6 +3396,10 @@ observability:
     const osRaw = ($("an-f-os")?.value || "").trim();
     const stratRaw = ($("an-f-strategy")?.value || "").trim();
     const scope = $("an-f-scope")?.value || "clients";
+    if (anAutoSwitchedGroupBy && !subRaw && !asnRaw && $("an-f-groupby")) {
+      $("an-f-groupby").value = "asn";
+      anAutoSwitchedGroupBy = false;
+    }
     const groupBy = $("an-f-groupby")?.value || "asn";
     const lim = limitOverride || Number($("an-f-limit")?.value || 100);
 
@@ -3605,7 +3617,28 @@ observability:
     drawAnalyticsTimelineChart();
   }
 
+  function updateGroupedTableHeader(groupBy) {
+    const th = $("anres-th-grp");
+    const h2 = $("anres-group-title");
+    const labels = {
+      asn: tr("Carrier / ASN", "Оператор связи / ASN"),
+      strategy: tr("Shaping Profile", "Профиль шейпинга"),
+      subnet: tr("Client Subnet (/24 · /48)", "Подсеть клиента (/24 · /48)"),
+      sni: tr("Target Domain (SNI)", "Целевой домен (SNI)"),
+      os: tr("Client OS", "Клиентская ОС"),
+      timeline: tr("Hourly Bucket", "Часовой интервал"),
+      ttl_clusters: tr("ΔTTL Cluster", "Кластер ΔTTL"),
+      scanner_sigs: tr("Scanner Signature", "Сигнатура сканера"),
+    };
+    const colLbl = labels[groupBy] || tr("Segment / Carrier ASN", "Срез / Оператор ASN");
+    if (th) th.textContent = colLbl;
+    if (h2) {
+      h2.textContent = `${tr("Grouped Slice Breakdown", "Результаты группировки по выборке")} · ${colLbl}`;
+    }
+  }
+
   function renderGroupedTableRows(res) {
+    updateGroupedTableHeader(res.group_by || "asn");
     const grouped = Array.isArray(res.grouped_rows) ? res.grouped_rows : [];
     const tbody = $("anres-grouped-tbody");
     if (!tbody) return;
@@ -4589,8 +4622,13 @@ observability:
       if ($("an-f-scope")) $("an-f-scope").value = "scanners";
       if ($("an-f-groupby")) $("an-f-groupby").value = "scanner_sigs";
     }
+    anAutoSwitchedGroupBy = false;
     activateAnalyticsSubtab("explorer");
     executeAnalyticsQuery();
+  });
+
+  $("an-f-groupby")?.addEventListener("change", () => {
+    anAutoSwitchedGroupBy = false;
   });
 
   // Обработчики конструктора запросов и Playbook
@@ -4618,6 +4656,7 @@ observability:
     if ($("an-f-strategy")) $("an-f-strategy").value = "";
     if ($("an-f-scope")) $("an-f-scope").value = "clients";
     if ($("an-f-groupby")) $("an-f-groupby").value = "asn";
+    anAutoSwitchedGroupBy = false;
   });
 
   $("btn-an-export-jsonl")?.addEventListener("click", () => exportAnalyticsSlice("jsonl"));
@@ -4890,7 +4929,10 @@ observability:
       const asn = asnBtn.getAttribute("data-an-filter-asn") || "";
       if ($("an-f-asn")) {
         $("an-f-asn").value = asn;
-        if ($("an-f-groupby")) $("an-f-groupby").value = "subnet";
+        if ($("an-f-groupby")) {
+          $("an-f-groupby").value = "subnet";
+          anAutoSwitchedGroupBy = true;
+        }
         executeAnalyticsQuery();
       }
       return;
@@ -5020,6 +5062,7 @@ observability:
 
   (async () => {
     applyLocale(currentLang);
+    if ($("an-f-groupby")) $("an-f-groupby").value = "asn";
     const params = new URLSearchParams(window.location.search);
     const authErr = params.get("auth_error");
     if (authErr) {

@@ -1070,7 +1070,7 @@
           <button type="button" class="btn-ghost" data-an-preset="strategies_cmp" data-i18n="an.q_cmp">🏆 32-Profile Benchmark</button>
           <button type="button" class="btn-ghost" data-an-preset="scanners" data-i18n="an.q_scan">🤖 External Scanners (:443)</button>
         </div>
-        <form id="an-query-form" class="an-filter-form">
+        <form id="an-query-form" class="an-filter-form" autocomplete="off">
           <div class="an-period-row">
             <span class="muted" data-i18n="an.period">Window:</span>
             <div class="seg-group" id="an-period-presets">
@@ -1172,8 +1172,8 @@
             </label>
             <label class="field">
               <span data-i18n="an.f_grp">Group By</span>
-              <select id="an-f-groupby">
-                <option value="asn" data-i18n="an.gb_asn">By Carrier (ASN)</option>
+              <select id="an-f-groupby" autocomplete="off">
+                <option value="asn" data-i18n="an.gb_asn" selected>By Carrier (ASN)</option>
                 <option value="strategy" data-i18n="an.gb_strat">By 32 Shaping Profiles</option>
                 <option value="subnet" data-i18n="an.gb_sub">By Client Subnet (/24 &amp; /48)</option>
                 <option value="sni" data-i18n="an.gb_sni">By Target Domain (SNI)</option>
@@ -1281,7 +1281,7 @@
             <table class="data-table mono-table">
               <thead>
                 <tr>
-                  <th data-i18n="an.th_grp">Segment / Carrier ASN</th>
+                  <th id="anres-th-grp" data-i18n="an.th_grp">Segment / Carrier ASN</th>
                   <th data-i18n="an.th_cc">Country</th>
                   <th data-i18n="an.th_bgp">Subnets / BGP Prefix</th>
                   <th data-i18n="an.th_tot">Total</th>
@@ -1659,6 +1659,6 @@
     </div>
   </div>
 
-  <script src="/app.js?v=1.4.0"></script>
+  <script src="/app.js?v=1.4.0-fix1"></script>
 </body>
 </html>

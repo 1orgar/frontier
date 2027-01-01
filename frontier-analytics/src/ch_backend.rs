@@ -454,7 +454,7 @@ struct StrategyMatrixChRow {
     fail: u64,
     samples: u64,
     retrans_sum: u64,
-    rtt_sum: u64,
+    total_rtt_sum: u64,
     rtt_cnt: u64,
 }
 
@@ -500,7 +500,7 @@ struct GroupedAggChRow {
     pre_sni_fail: u64,
     anomalies: u64,
     scanners: u64,
-    rtt_sum: u64,
+    total_rtt_sum: u64,
     rtt_cnt: u64,
     retrans_sum: u64,
     s0: u64,
@@ -577,7 +577,7 @@ pub fn build_strategy_matrix_sql(where_ev: &str) -> String {
          countIf({SQL_IS_FAIL}) AS fail, \
          count() AS samples, \
          sum(toUInt64(retransmits)) AS retrans_sum, \
-         sumIf(toUInt64(syn_rtt_ms), syn_rtt_ms > 0) AS rtt_sum, \
+         sumIf(toUInt64(syn_rtt_ms), syn_rtt_ms > 0) AS total_rtt_sum, \
          countIf(syn_rtt_ms > 0) AS rtt_cnt \
          FROM forensic_events \
          WHERE ({where_ev}) AND strategy != '' AND NOT ({SQL_IS_SCAN}) \
@@ -630,6 +630,11 @@ pub fn build_grouped_sql(where_ev: &str, group_by: GroupByDim) -> String {
     } else {
         "(fail + anomalies) DESC, total DESC"
     };
+    let strat_guard = if group_by == GroupByDim::Strategy {
+        " AND strategy != ''"
+    } else {
+        ""
+    };
     format!(
         "SELECT {key_expr} AS raw_key, \
          max(toString(as_org)) AS aux_org, \
@@ -641,7 +646,7 @@ pub fn build_grouped_sql(where_ev: &str, group_by: GroupByDim) -> String {
          countIf(({SQL_IS_FAIL}) AND sni = '') AS pre_sni_fail, \
          countIf(is_anomaly > 0) AS anomalies, \
          countIf({SQL_IS_SCAN}) AS scanners, \
-         sumIf(toUInt64(syn_rtt_ms), syn_rtt_ms > 0) AS rtt_sum, \
+         sumIf(toUInt64(syn_rtt_ms), syn_rtt_ms > 0) AS total_rtt_sum, \
          countIf(syn_rtt_ms > 0) AS rtt_cnt, \
          sum(toUInt64(retransmits)) AS retrans_sum, \
          countIf({SQL_IS_OK} AND strategy = 'single_hole') AS s0, \
@@ -673,7 +678,7 @@ pub fn build_grouped_sql(where_ev: &str, group_by: GroupByDim) -> String {
          uniqExactIf(subnet, subnet != '') AS subnets_cnt, \
          arraySlice(groupUniqArray(subnet), 1, 16) AS top_subnets \
          FROM forensic_events \
-         WHERE {where_ev} \
+         WHERE ({where_ev}){strat_guard} \
          GROUP BY raw_key \
          ORDER BY {order_clause} \
          LIMIT 128"
@@ -695,6 +700,11 @@ pub fn build_rollup_grouped_sql(where_ru: &str, group_by: GroupByDim) -> Option<
     } else {
         "(fail + anomalies) DESC, total DESC"
     };
+    let strat_guard = if group_by == GroupByDim::Strategy {
+        " AND strategy != ''"
+    } else {
+        ""
+    };
     Some(format!(
         "SELECT {key_expr} AS raw_key, \
          max(toString(as_org)) AS aux_org, \
@@ -706,7 +716,7 @@ pub fn build_rollup_grouped_sql(where_ru: &str, group_by: GroupByDim) -> Option<
          sumIf(events, ({SQL_ROLLUP_IS_FAIL}) AND sni = '') AS pre_sni_fail, \
          sumIf(events, {SQL_ROLLUP_IS_ANOMALY}) AS anomalies, \
          sumIf(events, {SQL_IS_SCAN}) AS scanners, \
-         sum(rtt_sum) AS rtt_sum, \
+         sum(rtt_sum) AS total_rtt_sum, \
          sumIf(events, rtt_sum > 0) AS rtt_cnt, \
          sum(retransmits_sum) AS retrans_sum, \
          sumIf(events, {SQL_IS_OK} AND strategy = 'single_hole') AS s0, \
@@ -738,7 +748,7 @@ pub fn build_rollup_grouped_sql(where_ru: &str, group_by: GroupByDim) -> Option<
          uniqExactIf(subnet, subnet != '') AS subnets_cnt, \
          arraySlice(groupUniqArray(subnet), 1, 16) AS top_subnets \
          FROM hourly_strategy_rollup \
-         WHERE {where_ru} \
+         WHERE ({where_ru}){strat_guard} \
          GROUP BY raw_key \
          ORDER BY {order_clause} \
          LIMIT 128"
@@ -831,7 +841,7 @@ pub fn build_rollup_strategy_matrix_sql(where_ru: &str) -> String {
          sumIf(events, {SQL_ROLLUP_IS_FAIL}) AS fail, \
          sum(events) AS samples, \
          sum(retransmits_sum) AS retrans_sum, \
-         sum(rtt_sum) AS rtt_sum, \
+         sum(rtt_sum) AS total_rtt_sum, \
          sumIf(events, rtt_sum > 0) AS rtt_cnt \
          FROM hourly_strategy_rollup \
          WHERE ({where_ru}) AND strategy != '' AND NOT ({SQL_IS_SCAN}) \
@@ -1233,7 +1243,7 @@ fn map_strategy_matrix_rows(rows: Vec<StrategyMatrixChRow>) -> Vec<StrategyPerfR
             acc.fail = acc.fail.saturating_add(r.fail);
             acc.samples = acc.samples.saturating_add(r.samples);
             acc.retrans_sum = acc.retrans_sum.saturating_add(r.retrans_sum);
-            acc.rtt_sum = acc.rtt_sum.saturating_add(r.rtt_sum);
+            acc.rtt_sum = acc.rtt_sum.saturating_add(r.total_rtt_sum);
             acc.rtt_cnt = acc.rtt_cnt.saturating_add(r.rtt_cnt);
         } else if crate::models::is_hybrid_profile_name(&r.strat_name) {
             let acc = custom_gen.entry(r.strat_name).or_default();
@@ -1241,7 +1251,7 @@ fn map_strategy_matrix_rows(rows: Vec<StrategyMatrixChRow>) -> Vec<StrategyPerfR
             acc.fail = acc.fail.saturating_add(r.fail);
             acc.samples = acc.samples.saturating_add(r.samples);
             acc.retrans_sum = acc.retrans_sum.saturating_add(r.retrans_sum);
-            acc.rtt_sum = acc.rtt_sum.saturating_add(r.rtt_sum);
+            acc.rtt_sum = acc.rtt_sum.saturating_add(r.total_rtt_sum);
             acc.rtt_cnt = acc.rtt_cnt.saturating_add(r.rtt_cnt);
         }
     }
@@ -1410,7 +1420,7 @@ fn map_grouped_rows(rows: Vec<GroupedAggChRow>, group_by: GroupByDim) -> Vec<Gro
                 win_rate_pct,
                 tls_sni_win_rate_pct,
                 avg_rtt_ms: r
-                    .rtt_sum
+                    .total_rtt_sum
                     .checked_div(r.rtt_cnt)
                     .map_or(0, |v| v.min(u16::MAX as u64) as u16),
                 avg_retransmits: if r.total > 0 {
@@ -2035,7 +2045,7 @@ mod tests {
                 fail: 5,
                 samples: 50,
                 retrans_sum: 10,
-                rtt_sum: 1000,
+                total_rtt_sum: 1000,
                 rtt_cnt: 50,
             },
             &[
@@ -2044,7 +2054,7 @@ mod tests {
                 ("fail", Type::UInt64),
                 ("samples", Type::UInt64),
                 ("retrans_sum", Type::UInt64),
-                ("rtt_sum", Type::UInt64),
+                ("total_rtt_sum", Type::UInt64),
                 ("rtt_cnt", Type::UInt64),
             ],
         );
@@ -2105,7 +2115,7 @@ mod tests {
                 pre_sni_fail: 1,
                 anomalies: 4,
                 scanners: 1,
-                rtt_sum: 400,
+                total_rtt_sum: 400,
                 rtt_cnt: 20,
                 retrans_sum: 5,
                 s0: 1,
@@ -2148,7 +2158,7 @@ mod tests {
                 ("pre_sni_fail", Type::UInt64),
                 ("anomalies", Type::UInt64),
                 ("scanners", Type::UInt64),
-                ("rtt_sum", Type::UInt64),
+                ("total_rtt_sum", Type::UInt64),
                 ("rtt_cnt", Type::UInt64),
                 ("retrans_sum", Type::UInt64),
                 ("s0", Type::UInt64),
@@ -2373,11 +2383,16 @@ mod tests {
         let ru_where = build_rollup_where_sql(&long_req);
         assert!(ru_where.contains("hour_ms >= 3600000"));
         assert!(ru_where.contains("hybrid_cpe_shield"));
-        assert!(build_rollup_strategy_matrix_sql(&ru_where).contains("hourly_strategy_rollup"));
+        let ru_mat_sql = build_rollup_strategy_matrix_sql(&ru_where);
+        let ru_grp_sql = build_rollup_grouped_sql(&ru_where, GroupByDim::Asn).unwrap();
+        assert!(ru_mat_sql.contains("hourly_strategy_rollup"));
+        assert!(!ru_mat_sql.contains("AS rtt_sum"));
+        assert!(ru_grp_sql.contains("hourly_strategy_rollup"));
+        assert!(!ru_grp_sql.contains("AS rtt_sum"));
         assert!(
-            build_rollup_grouped_sql(&ru_where, GroupByDim::Asn)
+            build_rollup_grouped_sql(&ru_where, GroupByDim::Strategy)
                 .unwrap()
-                .contains("hourly_strategy_rollup")
+                .contains("strategy != ''")
         );
         assert!(build_rollup_grouped_sql(&ru_where, GroupByDim::TtlClusters).is_none());
         assert!(build_viterbi_frames_sql("1 = 1").contains("etc_mit_ok"));
