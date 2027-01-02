@@ -1086,6 +1086,58 @@ async fn test_analytics_server_error_branches_filters_and_binary_cli() {
             && r.preferred_strategy.as_deref() == Some("inorder_record_step")
     }));
 
+    // Verify Level-3 `global_preferred_strategy` evaluates all 32 `ALL_PROFILES` hybrids,
+    // resists cold-start echo-chamber micro-ASNs on `disorder_reverse`, and enforces `ANTI_FREEZE_MASK`
+    // when >= 2 carriers observe post-handshake `byte_budget_freeze`
+    let mut echo_inputs = Vec::new();
+    for i in 0..10u32 {
+        echo_inputs.push(frontier_analytics::backend::PlaybookStatInput {
+            hour_ms: ts_now,
+            subnet: format!("198.18.{i}.0/24"),
+            asn: 65100 + i,
+            as_org: format!("Micro Transit {i}"),
+            country: "DE".into(),
+            bgp_prefix: format!("198.18.{i}.0/24"),
+            strategy: "disorder_reverse".into(),
+            ok: 2,
+            fail: 0,
+            freezes: 0,
+        });
+    }
+    for (idx, (asn, cidr, bgp)) in [
+        (64511u32, "198.51.100.0/24", "198.51.0.0/16"),
+        (64512u32, "203.0.113.0/24", "203.0.112.0/20"),
+        (64513u32, "192.0.2.0/24", "192.0.0.0/21"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        echo_inputs.push(frontier_analytics::backend::PlaybookStatInput {
+            hour_ms: ts_now,
+            subnet: cidr.into(),
+            asn,
+            as_org: format!("Established Carrier {idx}"),
+            country: "RU".into(),
+            bgp_prefix: bgp.into(),
+            strategy: "gen_cg_rg_fp_psd".into(),
+            ok: 45,
+            fail: 0,
+            freezes: if idx < 2 { 2 } else { 0 },
+        });
+    }
+    let anti_echo_pb =
+        frontier_analytics::backend::build_playbook_from_stats(&echo_inputs, 10, 99, ts_now);
+    assert_eq!(
+        anti_echo_pb.global_allowed_mask & 0x0007,
+        0,
+        "cross-carrier freezes must prune non-shaping arms 0..2 from global_allowed_mask"
+    );
+    assert_eq!(
+        anti_echo_pb.global_preferred_strategy.as_deref(),
+        Some("gen_cg_rg_fp_psd"),
+        "proven 4-phase PSD hybrid across established carriers must beat micro-ASN cold-start echo"
+    );
+
     // Verify H14..H18 retrospective pattern cards in `synthesize_slice_patterns`
     let h14_18_patterns = frontier_analytics::backend::synthesize_slice_patterns(
         &frontier_analytics::models::QuerySummary::default(),

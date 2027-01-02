@@ -620,6 +620,7 @@ struct CompiledPlaybookState {
     based_on_dec_hwm: u64,
     global_allowed_mask: u16,
     global_preferred: Option<ConcreteStrategy>,
+    global_preferred_hybrid: Option<HybridProfile>,
     lpm_rules: Vec<CompiledPlaybookRule>,
 }
 
@@ -1692,7 +1693,7 @@ impl HeuristicsEngine {
             }
         }
 
-        let global_preferred = match incoming
+        let global_preferred_hybrid = match incoming
             .global_preferred_strategy
             .as_deref()
             .map(str::trim)
@@ -1700,11 +1701,11 @@ impl HeuristicsEngine {
         {
             Some(name) => Some(
                 HybridProfile::from_name(name)
-                    .map(HybridProfile::primary_strategy)
                     .ok_or_else(|| format!("unknown global_preferred_strategy `{name}`"))?,
             ),
             None => None,
         };
+        let global_preferred = global_preferred_hybrid.map(HybridProfile::primary_strategy);
         let global_allowed_mask = if (incoming.global_allowed_mask & ALL_STRATEGIES_MASK) == 0 {
             ALL_STRATEGIES_MASK
         } else {
@@ -1815,6 +1816,7 @@ impl HeuristicsEngine {
         guard.based_on_dec_hwm = hwm;
         guard.global_allowed_mask = global_allowed_mask;
         guard.global_preferred = global_preferred;
+        guard.global_preferred_hybrid = global_preferred_hybrid;
         guard.lpm_rules = compiled_rules;
         Ok(out)
     }
@@ -1838,6 +1840,7 @@ impl HeuristicsEngine {
         u64,
         u16,
         Option<ConcreteStrategy>,
+        Option<HybridProfile>,
     ) {
         let guard = self.playbook.read().unwrap();
         let hwm = guard.based_on_dec_hwm;
@@ -1847,14 +1850,15 @@ impl HeuristicsEngine {
             guard.global_allowed_mask
         };
         let g_pref = guard.global_preferred;
+        let g_pref_hybrid = guard.global_preferred_hybrid;
         for &rule in &guard.lpm_rules {
             if (rule.expires_unix_ms == 0 || rule.expires_unix_ms > now_unix)
                 && rule.net.contains(ip)
             {
-                return (Some(rule), hwm, g_mask, g_pref);
+                return (Some(rule), hwm, g_mask, g_pref, g_pref_hybrid);
             }
         }
-        (None, hwm, g_mask, g_pref)
+        (None, hwm, g_mask, g_pref, g_pref_hybrid)
     }
 
     /// Periodically decays stale anomaly scores across all tracked subnets, evicts `> 72h` silent subnets,
@@ -1901,7 +1905,7 @@ impl HeuristicsEngine {
         };
         let ip = client_ip.into();
         let now_unix = now_unix_ms();
-        let (pb_match, pb_hwm, global_mask, global_pref) = self.match_playbook_hot(ip, now_unix);
+        let (pb_match, pb_hwm, global_mask, global_pref, _) = self.match_playbook_hot(ip, now_unix);
 
         // Explicit manual operator pin always wins if enabled
         if let Some(rule) = pb_match
@@ -2061,7 +2065,7 @@ impl HeuristicsEngine {
         } else {
             enabled_mask & ALL_STRATEGIES_MASK
         };
-        let (pb_match, pb_hwm, global_mask, global_pref) =
+        let (pb_match, pb_hwm, global_mask, global_pref, global_pref_hybrid) =
             self.match_playbook_hot(client_ip, now_unix);
 
         let prefix = SubnetKey::from_ip(client_ip);
@@ -2513,6 +2517,15 @@ impl HeuristicsEngine {
             && (veto_mask & hp.phases_mask()) == 0
         {
             hp
+        } else if pb_match.is_none()
+            && !local_fresher
+            && let Some(g_hp) = global_pref_hybrid
+            && g_hp.is_hybrid()
+            && all_twelve_open
+            && (veto_mask & g_hp.phases_mask()) == 0
+            && ucb_fallback_strat == g_hp.primary_strategy()
+        {
+            g_hp
         } else {
             HybridProfile::uniform(ucb_fallback_strat)
         };
@@ -2559,7 +2572,7 @@ impl HeuristicsEngine {
     ) -> (MicroKnobs, bool, bool, bool) {
         let nonce = self.rng.next_u64();
         let now_unix = now_unix_ms();
-        let (pb_match, _, _, _) = self.match_playbook_hot(client_ip, now_unix);
+        let (pb_match, _, _, _, _) = self.match_playbook_hot(client_ip, now_unix);
         let prefix = SubnetKey::from_ip(client_ip);
         let (pep_mode, boost_128k, decoy_suppressed, avg_rtt_ms) = {
             let mut guard = self.inner.lock().unwrap();
@@ -3376,7 +3389,7 @@ impl HeuristicsEngine {
     #[inline]
     pub fn has_byte_freeze_boost(&self, client_ip: IpAddr) -> bool {
         let now_unix = now_unix_ms();
-        if let (Some(rule), _, _, _) = self.match_playbook_hot(client_ip, now_unix)
+        if let (Some(rule), _, _, _, _) = self.match_playbook_hot(client_ip, now_unix)
             && rule.force_128k_boost
         {
             return true;
@@ -3719,7 +3732,7 @@ impl HeuristicsEngine {
         now_ms: u64,
     ) -> QuicProfile {
         let now_unix = now_unix_ms();
-        let (pb_match, _, _, _) = self.match_playbook_hot(client_ip, now_unix);
+        let (pb_match, _, _, _, _) = self.match_playbook_hot(client_ip, now_unix);
         if let Some(ref rule) = pb_match
             && rule.operator_pinned
             && let Some(qp) = rule.quic_profile
@@ -4446,7 +4459,7 @@ impl HeuristicsEngine {
             (
                 pb.raw.version,
                 active,
-                pb.global_preferred.map(|s| s.as_str().to_string()),
+                pb.global_preferred_hybrid.map(|hp| hp.to_slug_string()),
             )
         };
         let guard = self.inner.lock().unwrap();
@@ -4514,7 +4527,7 @@ impl HeuristicsEngine {
                 .and_then(|m| m.ip.parse::<IpAddr>().ok())
                 .or_else(|| item.subnet.split('/').next()?.parse::<IpAddr>().ok());
             if let Some(ip) = probe_ip {
-                let (pb_match, _, _, _) = self.match_playbook_hot(ip, now_unix);
+                let (pb_match, pb_hwm, _, _, g_pref_hybrid) = self.match_playbook_hot(ip, now_unix);
                 if let Some(rule) = pb_match {
                     if let Some(hp) = rule.preferred_hybrid
                         && hp.is_hybrid()
@@ -4535,6 +4548,14 @@ impl HeuristicsEngine {
                     if item.active_hybrid.is_some() {
                         continue;
                     }
+                } else if item.last_dec_seq <= pb_hwm
+                    && let Some(g_hp) = g_pref_hybrid
+                    && g_hp.is_hybrid()
+                    && (item.local_veto_mask & g_hp.phases_mask()) == 0
+                    && item.preferred_strategy == g_hp.primary_strategy()
+                {
+                    item.active_hybrid = Some(g_hp.to_slug_string());
+                    continue;
                 }
             }
             if item.pep_mode && item.byte_freeze_boost {
@@ -5504,5 +5525,106 @@ mod tests {
             distinct_hybrids.len() >= 4,
             "Top-5 ensemble must distribute flows across >= 4 distinct 32-pool hybrids, got {distinct_hybrids:?}"
         );
+    }
+
+    #[test]
+    fn test_level3_unseen_asn_cold_starts_on_4phase_hybrid_with_invariants_and_reflex_override() {
+        use crate::polymorph::{DecoyMode, PostHsMode};
+
+        let h = HeuristicsEngine::new();
+        let neural = NeuralEngine::new();
+        let cfg = HeuristicsConfig::default();
+
+        let pb = StrategyPlaybook {
+            version: 11,
+            generated_unix_ms: now_unix_ms(),
+            based_on_dec_hwm: 0,
+            source: "frontier-analytics".into(),
+            global_allowed_mask: 0x0FF8, // ANTI_FREEZE_MASK
+            global_preferred_strategy: Some("gen_cg_rg_fp_psd".into()),
+            rules: Vec::new(),
+        };
+        h.apply_playbook(pb, false, None).unwrap();
+
+        // 1. Unseen ASN with TSopt enabled -> gets full 4-phase `gen_cg_rg_fp_psd` (Phase IV PSD active!)
+        let unseen_ip = IpAddr::V4(Ipv4Addr::new(198, 18, 42, 10));
+        let dec_ts = h.recommend_hybrid_route_ctx(
+            unseen_ip,
+            TcpOsClass::LinuxAndroid,
+            true,
+            true,
+            54,
+            7,
+            24,
+            true,
+            false,
+            &cfg,
+            ALL_STRATEGIES_MASK,
+            &neural,
+            10_000,
+        );
+        assert_eq!(dec_ts.hybrid.to_slug_string(), "gen_cg_rg_fp_psd");
+        assert_eq!(dec_ts.hybrid.post_hs_mode(), PostHsMode::PsdHistogramMorph);
+
+        // 2. Snapshot reports full 4-phase `global_preferred_strategy` and `active_hybrid`
+        let snap = h.snapshot();
+        assert_eq!(
+            snap.global_preferred_strategy.as_deref(),
+            Some("gen_cg_rg_fp_psd")
+        );
+        assert_eq!(
+            snap.top_subnets[0].active_hybrid.as_deref(),
+            Some("gen_cg_rg_fp_psd")
+        );
+
+        // 3. Unseen ASN without TSopt (Windows 11) -> `enforce_invariants` downgrades FullTtlPaws -> BoundedTtl
+        // while preserving CcsAckGate + RecordGuillotine + PsdHistogramMorph!
+        let dec_nots = h.recommend_hybrid_route_ctx(
+            unseen_ip,
+            TcpOsClass::Windows,
+            false,
+            true,
+            118,
+            8,
+            24,
+            true,
+            false,
+            &cfg,
+            ALL_STRATEGIES_MASK,
+            &neural,
+            10_050,
+        );
+        assert_eq!(dec_nots.hybrid.decoy_mode(), DecoyMode::BoundedTtl);
+        assert_eq!(
+            dec_nots.hybrid.post_hs_mode(),
+            PostHsMode::PsdHistogramMorph
+        );
+
+        // 4. Local H14 decoy overreach reflex immediately overrides L3 hybrid to decoy-free mode
+        assert!(h.observe_decoy_overreach(
+            Ipv4Addr::new(198, 18, 42, 10),
+            ConcreteStrategy::CcsAckGate,
+            6,
+            8,
+            4,
+            &cfg,
+            10_100,
+        ));
+        let dec_after_reflex = h.recommend_hybrid_route_ctx(
+            unseen_ip,
+            TcpOsClass::LinuxAndroid,
+            true,
+            true,
+            58,
+            7,
+            4,
+            true,
+            false,
+            &cfg,
+            ALL_STRATEGIES_MASK,
+            &neural,
+            10_150,
+        );
+        assert_eq!(dec_after_reflex.hybrid.decoy_mode(), DecoyMode::Disabled);
     }
 }

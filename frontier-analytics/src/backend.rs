@@ -7,12 +7,12 @@ use std::time::Instant;
 use crate::correlation::{detect_cross_asn_correlations, resolve_live_wave_profile};
 use crate::mmdb::MmdbEnricher;
 use crate::models::{
-    ALL_PROFILES, ALL_STRATEGIES, ALL_STRATEGIES_MASK, ANTI_FREEZE_MASK, AsnFacet,
-    CarrierRegimeReport, DecisionChRow, DiscoveredPattern, EnsembleSlot, FREEZE_BUCKET_LABELS,
-    FacetsResponse, ForensicChRow, FreezeBucketRow, GroupByDim, GroupedRow, HwmChRow, HwmState,
-    KindCountRow, MAX_ENSEMBLE_SLOTS, MicroKnobsConfig, NUM_PROFILES, NUM_STRATEGIES,
-    PlaybookConfig, PlaybookRule, QueryRequest, QueryResponse, QuerySummary, StrategyPerfRow,
-    StrategyPlaybook, TimelineBucket, TtlClusterRow, choose_timeline_step_ms, classify_ttl_delta,
+    ALL_PROFILES, ALL_STRATEGIES_MASK, ANTI_FREEZE_MASK, AsnFacet, CarrierRegimeReport,
+    DecisionChRow, DiscoveredPattern, EnsembleSlot, FREEZE_BUCKET_LABELS, FacetsResponse,
+    ForensicChRow, FreezeBucketRow, GroupByDim, GroupedRow, HwmChRow, HwmState, KindCountRow,
+    MAX_ENSEMBLE_SLOTS, MicroKnobsConfig, NUM_PROFILES, NUM_STRATEGIES, PlaybookConfig,
+    PlaybookRule, QueryRequest, QueryResponse, QuerySummary, StrategyPerfRow, StrategyPlaybook,
+    TimelineBucket, TtlClusterRow, choose_timeline_step_ms, classify_ttl_delta,
     freeze_bucket_index, is_effective_failure_event, is_hybrid_profile_name, is_ok_kind,
     is_pre_3whs_scanner_probe, is_pre_sni_failure_event, is_scanner_kind, now_unix_ms,
     parse_hybrid_4phase, profile_index_from_name, rescale_ensemble_to_budget,
@@ -668,18 +668,16 @@ pub fn build_playbook_from_stats(
     }
 
     // Level 3: Cross-ASN Consensus Prior across independent ASNs/carriers
+    // 1) Compute `global_allowed_mask` over the 12 base strategies + cross-carrier freeze guard (`ANTI_FREEZE_MASK`)
     let mut global_allowed_mask = ALL_STRATEGIES_MASK;
-    let mut global_preferred_strategy: Option<String> = None;
-    let mut best_consensus_score = -1.0f64;
+    let mut carrier_keys: Vec<&String> = by_carrier.keys().collect();
+    carrier_keys.sort();
 
-    for (idx, &strat_name) in ALL_STRATEGIES.iter().enumerate() {
+    for idx in 0..NUM_STRATEGIES {
         let mut winning_carriers = 0usize;
         let mut failing_carriers = 0usize;
-        let mut sum_wok = 0.0f64;
-        let mut sum_wfail = 0.0f64;
-        let mut sum_tries = 0u64;
-
-        for c_acc in by_carrier.values() {
+        for &ck in &carrier_keys {
+            let c_acc = &by_carrier[ck];
             let tries = c_acc.raw_tries[idx];
             if tries == 0 {
                 continue;
@@ -687,9 +685,6 @@ pub fn build_playbook_from_stats(
             let wok = c_acc.w_ok[idx];
             let wfail = c_acc.w_fail[idx];
             let wtot = wok + wfail;
-            sum_wok += wok;
-            sum_wfail += wfail;
-            sum_tries = sum_tries.saturating_add(tries);
             if tries >= 2 && wtot > 0.01 && (wok / wtot) >= 0.75 {
                 winning_carriers += 1;
             }
@@ -697,23 +692,141 @@ pub fn build_playbook_from_stats(
                 failing_carriers += 1;
             }
         }
-
         if failing_carriers >= 2 && failing_carriers > winning_carriers {
             global_allowed_mask &= !(1u16 << idx);
         }
-
-        if sum_tries >= threshold.min(5) && (global_allowed_mask & (1u16 << idx)) != 0 {
-            let bayesian = (sum_wok + 1.0) / (sum_wok + sum_wfail * 2.0 + 2.0);
-            // Weight multi-ASN breadth alongside global win-rate so cross-carrier winners lead warm-start!
-            let consensus_score = (winning_carriers as f64) * 0.35 + bayesian;
-            if consensus_score > best_consensus_score && bayesian >= 0.55 {
-                best_consensus_score = consensus_score;
-                global_preferred_strategy = Some(strat_name.to_string());
-            }
-        }
+    }
+    let freeze_carriers = by_carrier.values().filter(|c| c.freezes > 0).count();
+    if freeze_carriers >= 2 && (global_allowed_mask & ANTI_FREEZE_MASK) != 0 {
+        // Post-handshake 16..64 KiB byte-budget freeze is active across >= 2 carriers:
+        // exclude non-shaping legacy arms `0..2` (`single_hole`, `disorder_reverse`, `dual_hole`) from global cold-start.
+        global_allowed_mask &= ANTI_FREEZE_MASK;
     }
     if global_allowed_mask == 0 {
         global_allowed_mask = ANTI_FREEZE_MASK;
+    }
+
+    // 2) Elect `global_preferred_strategy` across all 32 `ALL_PROFILES` + observed `custom_gen` 4-phase hybrids,
+    // suppressing cold-start echo-chamber micro-ASNs (`< threshold` total samples) and favoring Phase IV PSD/IJM
+    // shapers when network-wide post-handshake freezes are observed.
+    let mut global_preferred_strategy: Option<String> = None;
+    let mut best_consensus_score = -1.0f64;
+
+    let mut evaluate_candidate =
+        |cand_name: &str, base_idx: usize, fixed_idx: Option<usize>, custom_slug: Option<&str>| {
+            if (global_allowed_mask & (1u16 << base_idx)) == 0 {
+                return;
+            }
+            let mut weighted_winning_carriers = 0.0f64;
+            let mut established_winners = 0usize;
+            let mut failing_carriers = 0usize;
+            let mut sum_wok = 0.0f64;
+            let mut sum_wfail = 0.0f64;
+            let mut sum_tries = 0u64;
+
+            for &ck in &carrier_keys {
+                let c_acc = &by_carrier[ck];
+                let (wok, wfail, tries) = if let Some(slug) = custom_slug {
+                    c_acc.custom_gen.get(slug).copied().unwrap_or((0.0, 0.0, 0))
+                } else if let Some(p_idx) = fixed_idx {
+                    (
+                        c_acc.w_ok[p_idx],
+                        c_acc.w_fail[p_idx],
+                        c_acc.raw_tries[p_idx],
+                    )
+                } else {
+                    (0.0, 0.0, 0)
+                };
+                if tries == 0 {
+                    continue;
+                }
+                let wtot = wok + wfail;
+                sum_wok += wok;
+                sum_wfail += wfail;
+                sum_tries = sum_tries.saturating_add(tries);
+                let c_total = c_acc.raw_ok.saturating_add(c_acc.raw_fail);
+                if tries >= 2 && wtot > 0.01 && (wok / wtot) >= 0.75 {
+                    if c_total >= threshold {
+                        let credit = ((tries as f64) / (threshold.max(4) as f64))
+                            .sqrt()
+                            .clamp(0.65, 1.35);
+                        weighted_winning_carriers += credit;
+                        established_winners += 1;
+                    } else {
+                        // Micro-ASN below `min_samples` (typically echoing previous cold-start default)
+                        weighted_winning_carriers += 0.15;
+                    }
+                }
+                if tries >= 3 && wtot > 0.01 && (wfail / wtot) > 0.45 {
+                    failing_carriers += 1;
+                }
+            }
+
+            if sum_tries < threshold.min(5)
+                || (failing_carriers >= 2 && (failing_carriers as f64) >= weighted_winning_carriers)
+            {
+                return;
+            }
+            let bayesian = (sum_wok + 1.0) / (sum_wok + sum_wfail * 2.0 + 2.0);
+            if bayesian < 0.55 {
+                return;
+            }
+
+            let is_hybrid = is_hybrid_profile_name(cand_name);
+            let parsed = parse_hybrid_4phase(cand_name);
+            let has_dedicated_post_hs_morph =
+                parsed.is_some_and(|p| p.post_hs >= 12 || (is_hybrid && p.post_hs == 10));
+            let freeze_bonus = if freeze_carriers > 0 {
+                if has_dedicated_post_hs_morph {
+                    0.28
+                } else if (ANTI_FREEZE_MASK & (1u16 << base_idx)) != 0 {
+                    0.08
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+            let hybrid_bonus = if is_hybrid && established_winners >= 1 {
+                0.12
+            } else {
+                0.0
+            };
+            let net_breadth =
+                (weighted_winning_carriers - (failing_carriers as f64) * 0.50).max(0.0);
+            let consensus_score = net_breadth * 0.35 + bayesian + freeze_bonus + hybrid_bonus;
+            if consensus_score > best_consensus_score {
+                best_consensus_score = consensus_score;
+                global_preferred_strategy = Some(cand_name.to_string());
+            }
+        };
+
+    for (idx, &prof_name) in ALL_PROFILES.iter().enumerate() {
+        let base_idx = map_hybrid_to_base_strategy_idx(idx);
+        evaluate_candidate(prof_name, base_idx, Some(idx), None);
+    }
+
+    let mut custom_slugs = std::collections::BTreeSet::new();
+    for &ck in &carrier_keys {
+        for slug in by_carrier[ck].custom_gen.keys() {
+            custom_slugs.insert(slug.as_str());
+        }
+    }
+    for slug in custom_slugs {
+        let base_idx = parse_hybrid_4phase(slug)
+            .map(|p| {
+                if p.post_hs >= 12
+                    && (p.server_hello < 3 || p.server_hello == 4)
+                    && p.inbound >= 3
+                    && p.inbound != 4
+                {
+                    p.inbound.min(NUM_STRATEGIES - 1)
+                } else {
+                    p.server_hello.min(NUM_STRATEGIES - 1)
+                }
+            })
+            .unwrap_or(4);
+        evaluate_candidate(slug, base_idx, None, Some(slug));
     }
 
     rules.sort_by(|a, b| {
