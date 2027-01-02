@@ -25,7 +25,7 @@
 - **`frontier-web`** (`0` Linux capabilities) выступает защищённым **OIDC (PKCE S256) / HS256 JWT + 4-уровневым RBAC (`admin` / `editor` / `viewer` / `none`)** BFF-контроллером со 100% оффлайн `.mmdb` GeoIP (`mtime` hot-reload), `SSE`-стримом и автовыбором локали `EN` / `RU` по региону браузера (`EN` по умолчанию).
 - **`frontier-mcp`** (`0` Linux capabilities) предоставляет строго **Read-Only** сервис Model Context Protocol (`Streamable HTTP` `POST /mcp` на `:9920` + `--stdio`): 9 `readOnlyHint: true` инструментов (включая автоматический root-cause анализ инцидентов и таймлайн деградаций), 4 промпта, 3 ресурса, автоотделение абонентского `Win-Rate` от шума сканеров, расчёт дельт между проверками и прогрессивная блокировка IP при подборе токена (`AuthBruteForceGuard`, `HTTP 429` + `Retry-After`).
 
-![Общая топология компонентов и пакетный тракт Frontier v1.3.2](docs/assets/arch-01-system-topology.ru.png)
+![Общая топология компонентов и пакетный тракт Frontier v1.4.0](docs/assets/arch-01-system-topology.ru.png)
 
 ```mermaid
 flowchart LR
@@ -108,7 +108,7 @@ flowchart LR
 2. **Контур 2 — 3-уровневый Cross-ASN Playbook (`playbook.json`, синтезируется `frontier-analytics`)**:
    - **Уровень 1 (`subnet_24` / `operator_pin`)**: точные правила `/24`, `/48` и бессрочные ручные `/32` пины.
    - **Уровень 2 (`bgp_umbrella`)**: родительский BGP-префикс оператора (`/12..23` из `asn.mmdb`), объединяющий статистику разрозненных мобильных `/24` CGNAT-пулов — новая `/24` известного оператора сразу наследует рабочий профиль своей AS через Longest Prefix Match.
-   - **Уровень 3 (`global_preferred_strategy` + `global_allowed_mask`)**: Cross-ASN консенсус по независимым сетям для прогрева ранее не встречавшихся `AS`.
+   - **Уровень 3 (`global_preferred_strategy` + `global_allowed_mask`)**: Cross-ASN консенсус по всем `32` профилям (с подавлением эхо-камеры микро-ASN `< min_samples`, автоприменением `ANTI_FREEZE_MASK = 0x0FF8` при межсетевых заморозках и полным 4-фазным `HybridProfile` во `frontier`) для прогрева ранее не встречавшихся `AS` с `Phase IV PSD`-защитой с первого пакета.
    - **Сохранение остаточного TTL правил**: при регламентном `Auto-Sync` неизменившиеся правила сохраняют исходный `expires_unix_ms` и корректно истекают через `48ч` без бесконечного продления неактивных подсетей.
 3. **Бесконфликтный 4-уровневый приоритет в `HeuristicsEngine`**:
    $$\text{Operator Pin} \succ \text{Local 6h Veto / Causal Override (Reflex)} \succ \text{Playbook LPM (/24} \to \text{BGP} \to \text{Global)} \succ \text{12-Arm UCB1}$$

@@ -12,11 +12,11 @@ Standalone headless retrospective analytics, **`HMM + Viterbi` regime decoder**,
 
 ## Core Architectural Principles
 
-![Frontier v1.3.2 Online Int8 NeuralEngine & 8-Slot Hybrid Synthesis](../docs/assets/arch-02-ml-neural-engine.png)
+![Frontier v1.4.0 Online Int8 NeuralEngine & 16-Slot Hybrid Synthesis](../docs/assets/arch-02-ml-neural-engine.png)
 
-![Frontier v1.3.2 Regional Carrier Regime Decoder (HMM + Viterbi)](../docs/assets/arch-03-hmm-viterbi.png)
+![Frontier v1.4.0 Regional Carrier Regime Decoder (HMM + Viterbi)](../docs/assets/arch-03-hmm-viterbi.png)
 
-![Frontier v1.3.2 Analytics, Cross-ASN Waves & 3-Level Playbook](../docs/assets/arch-04-analytics-playbook.png)
+![Frontier v1.4.0 Analytics, Cross-ASN Waves & 3-Level Playbook](../docs/assets/arch-04-analytics-playbook.png)
 
 1. **Zero-Impact HWM Ingestion over Binary Native TCP (`:9000`, `klickhouse`) + `hourly_strategy_rollup`**:
    - Reads only atomically sealed `seg-*.jsonl` and `dec-*.jsonl` files from the shared `/var/lib/frontier` spool volume (never contending with the `frontier` packet daemon over `active.jsonl`).
@@ -29,7 +29,7 @@ Standalone headless retrospective analytics, **`HMM + Viterbi` regime decoder**,
    - `GET /healthz` reports liveness without executing `SELECT` queries on ClickHouse; analytical aggregations run strictly on operator request (`POST /api/v1/query`, `POST /api/v1/export`).
    - Decodes 6 hidden carrier transit regimes (`transparent`, `tls_record_parser`, `active_injector`, `post_hs_etc_shaper`, `split_tcp_pep`, `short_ix_no_decoy`) via a log-space Viterbi trellis, absorbing single LTE radio drops while pinpointing exact policy `change_point_ms` timestamps.
 4. **3-Level Weighted Ensemble Playbook & Scheduled Online `Int8` Retraining (`src/backend.rs`, `src/ml.rs`)**:
-   - Generates three hierarchical rule tiers (`subnet_24`, `bgp_umbrella`, `global_preferred_strategy`) equipped with Weighted `Top-5 + Canary` strategy/hybrid ensembles across the 32-profile pool (`12` base + `4` anchors + `16` generative hybrids), 4-Tier QUIC stratification (`passthrough`, `standard_decoy`, `multi_decoy`), and dynamic `MicroKnobs` hints.
+   - Generates three hierarchical rule tiers (`subnet_24`, `bgp_umbrella`, and 32-profile Cross-ASN `global_preferred_strategy` with `< min_samples` echo suppression + `ANTI_FREEZE_MASK = 0x0FF8`) equipped with Weighted `Top-5 + Canary` strategy/hybrid ensembles across the 32-profile pool (`12` base + `4` anchors + `16` generative hybrids), 4-Tier QUIC stratification (`passthrough`, `standard_decoy`, `multi_decoy`), and dynamic `MicroKnobs` hints.
    - During scheduled `Auto-Sync` (or on-demand `POST /api/v1/ml/train-push`), truncates pre-`change_point_ms` stale rows, trains an `L2`-regularized `Int8 Residual MLP` audited by an Adversarial `ETC` Mimicry Discriminator (`HHI` dispersion), and hot-pushes weights to `frontier` (`PUT /api/v1/neural-model`).
 
 ---

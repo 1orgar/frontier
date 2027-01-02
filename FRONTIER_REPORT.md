@@ -25,7 +25,7 @@ The stack runs as four isolated least-privilege containers (`read_only: true`, `
 - **`frontier-web`** (`0` Linux capabilities) serves as an **OIDC (PKCE S256) / HS256 JWT + 4-Tier RBAC (`admin` / `editor` / `viewer` / `none`)** BFF control console with 100% offline `.mmdb` GeoIP (`mtime` hot-reload), live `SSE` telemetry, and automatic browser-region `EN`/`RU` localization (`EN` default).
 - **`frontier-mcp`** (`0` Linux capabilities) serves a strictly **Read-Only** Model Context Protocol (`Streamable HTTP` `POST /mcp` on `:9920` + `--stdio`) telemetry and intelligence server (9 `readOnlyHint: true` tools including automated carrier root-cause diagnosis & timeline spike detection, 4 prompts, 3 resources, Subscriber-vs-Scanner Win-Rate separation, check-to-check deltas, and `AuthBruteForceGuard` `HTTP 429` progressive lockout).
 
-![Frontier v1.3.2 System Component Topology & Hot Packet Pipeline](docs/assets/arch-01-system-topology.png)
+![Frontier v1.4.0 System Component Topology & Hot Packet Pipeline](docs/assets/arch-01-system-topology.png)
 
 ```mermaid
 flowchart LR
@@ -97,9 +97,9 @@ When a transport failure detector fires, the engine applies a 6-hour `u16` bitma
 
 ## 3. Dual-Loop Self-Learning: Kernel Reflex (`dec`) & 3-Level Cross-ASN Playbook
 
-![Frontier v1.3.2 Regional Carrier Regime Decoder (HMM + Viterbi)](docs/assets/arch-03-hmm-viterbi.png)
+![Frontier v1.4.0 Regional Carrier Regime Decoder (HMM + Viterbi)](docs/assets/arch-03-hmm-viterbi.png)
 
-![Frontier v1.3.2 Analytics, Cross-ASN Waves & 3-Level Playbook](docs/assets/arch-04-analytics-playbook.png)
+![Frontier v1.4.0 Analytics, Cross-ASN Waves & 3-Level Playbook](docs/assets/arch-04-analytics-playbook.png)
 
 Frontier cleanly separates fast local subnet reflex from long-horizon cross-carrier ClickHouse synthesis:
 
@@ -108,7 +108,7 @@ Frontier cleanly separates fast local subnet reflex from long-horizon cross-carr
 2. **Loop 2 — 3-Level Cross-ASN Playbook (`playbook.json`, synthesized by `frontier-analytics`)**:
    - **Tier 1 (`subnet_24` / `operator_pin`)**: exact `/24`, `/48`, and permanent `/32` operator pins.
    - **Tier 2 (`bgp_umbrella`)**: parent carrier BGP supernet (`/12..23` extracted from `asn.mmdb`), pooling telemetry across fragmented mobile `/24` CGNAT pools so unseen `/24` subnets inside a known ISP immediately inherit a proven profile via Longest Prefix Match.
-   - **Tier 3 (`global_preferred_strategy` + `global_allowed_mask`)**: Cross-ASN consensus across independent networks for zero-penalty warm-start on previously unseen ASNs.
+   - **Tier 3 (`global_preferred_strategy` + `global_allowed_mask`)**: Cross-ASN consensus across all `32` profiles (suppressing `< min_samples` micro-ASN cold-start echo, applying `ANTI_FREEZE_MASK = 0x0FF8` on cross-carrier post-handshake freezes, and resolving the full 4-phase `HybridProfile` in `frontier`) for zero-penalty Phase IV `PSD` warm-start on previously unseen ASNs.
    - **Monotonic Rule TTL Preservation**: scheduled `Auto-Sync` updates preserve remaining rule expiration timestamps (`expires_unix_ms`) for unchanged rules so stale policies naturally age out after `48h`.
 3. **Conflict-Free 4-Tier Precedence in `HeuristicsEngine`**:
    $$\text{Operator Pin} \succ \text{Local 6h Veto / Causal Override (Reflex)} \succ \text{Playbook LPM (/24} \to \text{BGP} \to \text{Global)} \succ \text{12-Arm UCB1}$$

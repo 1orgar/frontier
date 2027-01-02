@@ -12,7 +12,7 @@
 
 ## Ключевые архитектурные принципы
 
-![Онлайн-нейросеть Int8 NeuralEngine и синтез 8 гибридов](../docs/assets/arch-02-ml-neural-engine.ru.png)
+![Онлайн-нейросеть Int8 NeuralEngine и синтез 16 гибридов](../docs/assets/arch-02-ml-neural-engine.ru.png)
 
 ![Региональный декодер режимов операторов HMM + Viterbi](../docs/assets/arch-03-hmm-viterbi.ru.png)
 
@@ -29,7 +29,7 @@
    - Эндпоинт `GET /healthz` проверяет состояние без `SELECT`-запросов к ClickHouse; тяжёлые агрегации выполняются строго по запросу оператора (`POST /api/v1/query`, `POST /api/v1/export`).
    - Лог-Витерби декодирует 6 скрытых транзитных режимов провайдеров (`transparent`, `tls_record_parser`, `active_injector`, `post_hs_etc_shaper`, `split_tcp_pep`, `short_ix_no_decoy`), поглощая одиночные радиопотери LTE и находя точные точки смены политики (`change_point_ms`).
 4. **Синтез 3-уровневого ансамблевого Playbook и автопереобучение `Int8 ML` (`src/backend.rs`, `src/ml.rs`)**:
-   - Генерирует правила трёх уровней (`subnet_24`, `bgp_umbrella`, `global_preferred_strategy`) со взвешенными ансамблями `Top-5 + Canary` по пулу из 32 профилей (`12` базовых + `4` якоря + `16` генеративных 4-фазных гибридов), 4 уровнями стратификации QUIC (`passthrough`, `standard_decoy`, `multi_decoy`) и динамическими `MicroKnobs`.
+   - Генерирует правила трёх уровней (`subnet_24`, `bgp_umbrella` и 32-профильный Cross-ASN `global_preferred_strategy` с подавлением эхо-камеры микро-ASN `< min_samples` + `ANTI_FREEZE_MASK = 0x0FF8`) со взвешенными ансамблями `Top-5 + Canary` по пулу из 32 профилей (`12` базовых + `4` якоря + `16` генеративных 4-фазных гибридов), 4 уровнями стратификации QUIC (`passthrough`, `standard_decoy`, `multi_decoy`) и динамическими `MicroKnobs`.
    - При регламентном `Auto-Sync` (или по кнопке `POST /api/v1/ml/train-push`) отсекает устаревшую историю до `change_point_ms`, обучает `L2`-регуляризованную `Int8 Residual MLP` под контролем Adversarial `ETC` Mimicry Discriminator (индекс дисперсии `HHI`) и атомарно заливает веса в ядро `frontier` (`PUT /api/v1/neural-model`).
 
 ---
